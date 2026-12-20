@@ -274,7 +274,7 @@ pub fn parse_lrc(text: &str) -> LyricsDoc {
     let mut lines = Vec::new();
     let mut synced = false;
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = strip_lyric_marks(raw);
         if line.is_empty() {
             continue;
         }
@@ -289,7 +289,7 @@ pub fn parse_lrc(text: &str) -> LyricsDoc {
             while rest.starts_with('[') {
                 if let Some(end) = rest.find(']') {
                     let tag = &rest[1..end];
-                    rest = &rest[end + 1..];
+                    rest = strip_lyric_marks(&rest[end + 1..]);
                     if let Some(t) = parse_lrc_time(tag) {
                         times.push(t);
                     } else {
@@ -483,6 +483,12 @@ fn strip_residual_tags(s: &str) -> String {
         i += s[i..].chars().next().unwrap().len_utf8();
     }
     out
+}
+
+fn strip_lyric_marks(text: &str) -> &str {
+    text.trim_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}')
+    })
 }
 
 fn parse_lrc_time(tag: &str) -> Option<f64> {
@@ -2092,6 +2098,13 @@ FILE "disc.flac" WAVE
         assert_eq!(doc.lines.len(), 2);
         assert_eq!(doc.lines[0].text, "故事的小黄花");
         assert!((doc.lines[0].time - 29.26).abs() < 0.001);
+    }
+
+    #[test]
+    fn timed_id_tag_after_bom_is_not_a_lyric_line() {
+        let doc = parse_lrc("[00:00.00]\u{feff}[id:$00000000]\n[00:21.89]好花不常开\n");
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].text, "好花不常开");
     }
 
     #[test]

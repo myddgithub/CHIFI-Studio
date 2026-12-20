@@ -565,6 +565,16 @@ pub fn load() -> Option<AppState> {
             eprintln!("textfix: could not save repaired library: {e:#}");
         }
     }
+    // Older imports left the artist empty when the filename had only a title.
+    // The surrounding folders often name the artist, so fill those rows once.
+    let filled = crate::library::fill_missing_artists(&mut state.library);
+    let sidecar = crate::album_meta::apply_sidecar_to_library(&mut state.library);
+    let stripped = crate::library::strip_saved_track_prefixes(&mut state.library);
+    if filled || sidecar || stripped {
+        if let Err(e) = save(&state) {
+            eprintln!("folder metadata: could not save library: {e:#}");
+        }
+    }
     if let Some(session) = load_session() {
         apply_session(&mut state, session);
     }

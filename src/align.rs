@@ -84,6 +84,41 @@ impl AlignFile {
     }
 }
 
+/// SOFA sometimes collapses a syllable to a few milliseconds, so the next
+/// character is painted on top of it. Give each character a minimum span by
+/// borrowing time from the following syllable, without moving later lines.
+pub fn repair_collapsed_syllables(syllables: &mut [AlignedSyllable]) {
+    const MIN_SECS: f64 = 0.14;
+    const KEEP_SECS: f64 = 0.04;
+    for i in 0..syllables.len() {
+        let start = syllables[i].start_secs;
+        let mut end = syllables[i].end_secs.max(start);
+        let next_start = syllables.get(i + 1).map(|next| next.start_secs);
+        let too_short = end - start < MIN_SECS;
+        let next_too_close = next_start.is_some_and(|next| next + 1e-6 < start + MIN_SECS);
+        if !too_short && !next_too_close {
+            syllables[i].end_secs = end;
+            continue;
+        }
+        if i + 1 < syllables.len() {
+            let limit = syllables[i + 1].end_secs.max(syllables[i + 1].start_secs);
+            let room = (limit - start).max(0.0);
+            let take = MIN_SECS.min((room - KEEP_SECS).max(KEEP_SECS));
+            let boundary = (start + take).min(limit - KEEP_SECS).max(start);
+            end = boundary.max(start);
+            if syllables[i + 1].start_secs < boundary {
+                syllables[i + 1].start_secs = boundary;
+            }
+            if syllables[i + 1].end_secs < syllables[i + 1].start_secs {
+                syllables[i + 1].end_secs = syllables[i + 1].start_secs;
+            }
+        } else if too_short {
+            end = start + MIN_SECS;
+        }
+        syllables[i].end_secs = end.max(start);
+    }
+}
+
 impl AlignedSyllable {
     pub fn pinyin_tone(&self) -> String {
         match self.tone {
@@ -128,11 +163,12 @@ pub fn load(path: &Path) -> Result<Option<AlignFile>, String> {
         return Ok(None);
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let align: AlignFile =
+    let mut align: AlignFile =
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
     if align.version != ALIGN_VERSION {
         return Err(format!("unsupported align version {}", align.version));
     }
+    repair_collapsed_syllables(&mut align.syllables);
     Ok(Some(align))
 }
 
@@ -312,6 +348,7 @@ pub fn parse_textgrid(text: &str) -> Result<AlignFile, String> {
         return Err("TextGrid syllable tier has no labeled intervals".into());
     }
     assign_lines(&mut syllables, line_tier);
+    repair_collapsed_syllables(&mut syllables);
     Ok(AlignFile {
         version: ALIGN_VERSION,
         source_stem: "vocals".into(),
@@ -1272,6 +1309,29 @@ item []:
         assert_eq!(align.syllables[0].tone, Some(3));
         assert_eq!(align.syllables[1].text, "城");
         assert_eq!(align.syllables[1].tone, Some(2));
+    }
+
+    #[test]
+    fn collapsed_syllable_is_separated_from_the_next_character() {
+        let mut syllables = vec![
+            AlignedSyllable {
+                text: "喝".into(),
+                start_secs: 53.15,
+                end_secs: 53.165,
+                ..AlignedSyllable::default()
+            },
+            AlignedSyllable {
+                text: "完".into(),
+                start_secs: 53.165,
+                end_secs: 53.867,
+                ..AlignedSyllable::default()
+            },
+        ];
+        repair_collapsed_syllables(&mut syllables);
+        assert!(syllables[0].end_secs - syllables[0].start_secs >= 0.12);
+        assert!(syllables[1].start_secs - syllables[0].start_secs >= 0.12);
+        assert!((syllables[1].end_secs - 53.867).abs() < 1e-9);
+        assert!(syllables[1].end_secs > syllables[1].start_secs);
     }
 
     #[test]

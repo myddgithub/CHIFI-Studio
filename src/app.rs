@@ -16,6 +16,7 @@ use crate::m3u;
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, SpecRangePersist, VizModePersist};
+use crate::album_meta::{self, AlbumHit};
 use crate::align::{self, AlignFile};
 use crate::score::{self, ScoreFile};
 use crate::score_export::{self, StaffExport};
@@ -248,6 +249,13 @@ pub struct HiFiApp {
     mark_anchor: Option<usize>,
     cue_marked: BTreeSet<usize>,
     cue_mark_anchor: Option<usize>,
+    playlist_edit_open: bool,
+    playlist_edit_cue: bool,
+    playlist_edit_ids: Vec<usize>,
+    playlist_edit_title: String,
+    playlist_edit_artist: String,
+    playlist_edit_title_mixed: bool,
+    playlist_edit_artist_mixed: bool,
     convert_open: bool,
     convert_jobs: Vec<crate::transcode::ConvertSource>,
     convert_format: crate::transcode::ConvertFormat,
@@ -259,6 +267,16 @@ pub struct HiFiApp {
     convert_bitrate: u16,
     convert_dir: Option<PathBuf>,
     convert_rx: Option<mpsc::Receiver<ConvertMsg>>,
+    album_meta_open: bool,
+    album_meta_folder: Option<PathBuf>,
+    album_meta_artist: String,
+    album_meta_album: String,
+    album_meta_hits: Vec<AlbumHit>,
+    album_meta_selected: Option<usize>,
+    album_meta_status: String,
+    album_meta_search_rx: Option<mpsc::Receiver<Result<Vec<AlbumHit>, String>>>,
+    album_meta_tracks_rx: Option<mpsc::Receiver<Result<(usize, Vec<album_meta::AlbumTrackMeta>), String>>>,
+    album_meta_apply_rx: Option<mpsc::Receiver<Result<album_meta::ApplyReport, String>>>,
     last_snap_path: Option<PathBuf>,
     /// Previous-frame gapless_armed — falling edge re-primes after a seamless swap.
     prev_gapless_armed: bool,
@@ -539,6 +557,10 @@ pub struct HiFiApp {
     lyrics_offsets: HashMap<String, f64>,
     /// True until a duration-aware online lookup has been issued (or local hit).
     lyrics_need_duration_retry: bool,
+    lyrics_manual_open: bool,
+    lyrics_manual_title: String,
+    lyrics_manual_artist: String,
+    lyrics_manual_source: LyricsPick,
     lyrics_rx: mpsc::Receiver<LyricsMsg>,
     lyrics_tx: mpsc::Sender<LyricsMsg>,
     /// UPnP / DLNA discovery results (settings panel).
@@ -620,7 +642,11 @@ impl HiFiApp {
                             "Click selects a track. Double-click plays it. Ctrl or Shift selects more than one track.",
                             "While the pointer is over the library folders: Up and Down move the selection, Right expands a folder or enters the first child, Left collapses the folder or moves to the parent.",
                             "Search, Favorites, and right-click Remove from library are available. Removing a track does not delete the file.",
+                            "If the filename has no artist, import uses the track folder and its parent folder.",
+                            "Import drops a leading track number such as 01、, 01., 01 -, or (01). Titles already saved in the library are cleaned the same way.",
                             "Right-click a track to search Google for title + artist, or to search the album.",
+                            "Right-click a library folder to search Google from the folder name, or to look up album metadata and save it to the files and the playlist.",
+                            "Right-click one or more playlist tracks to edit or batch-edit the title and artist.",
                             "Open or save M3U / M3U8 from the top bar, or drop a playlist on the window. Saved lists use UTF-8; old ANSI M3U files can still be read.",
                             "Open or drop a CUE to list its tracks. A single-image album can pick up a neighbouring CUE automatically.",
                             "CUE tracks can be queued or played next. The whole album can be added to or removed from Favorites.",
@@ -686,6 +712,7 @@ impl HiFiApp {
                             "Right-click the staff to open it in a separate window. The height stays the same, the width starts at 75% of the screen, and the window can be resized.",
                             "After selecting a range on the staff, right-click to delete the pitch curve in that range, show only the selection, or clear the selection.",
                             "After an alignment is loaded, each character is drawn under the staff at its aligned time. A character held across several notes gets a continuation line. Pinyin with tone numbers, such as xiao3, can be shown as well.",
+                            "Alignment skips an ID tag, the song title, and credit lines such as lyricist and composer. A syllable squeezed almost to nothing is moved apart from the next character so the two glyphs do not overlap on the staff.",
                         ],
                     ),
                     (
@@ -730,6 +757,7 @@ impl HiFiApp {
                             "Timed lyrics highlight line by line. Enhanced LRC with word times highlights the current word.",
                             "Automatic search checks local LRC, LRCLIB, NetEase, QQ Music, Kugou, Kuwo and lyrics.ovh.",
                             "Right-click the lyrics to choose a source. A successful search is saved beside the audio as LRC.",
+                            "Manual search lets you type a title and artist and choose a source, even after lyrics are already loaded.",
                             "If no lyrics are found, the lyric area shows the current output sample rate.",
                             "±0.5 s shifts the timing; right-click those buttons for ±0.1 s. A− / A+ sets the font size from 12 to 36.",
                         ],
@@ -782,7 +810,11 @@ impl HiFiApp {
                             "单击选中曲目，双击播放。Ctrl 或 Shift 可多选。",
                             "指针在资料库文件夹上时：上下键移动选中，右键打开折叠或进入第一个子文件夹，左键收起；已经收起时回到上一级。",
                             "可以搜索、加入最爱。右键「从曲库移除」不会删除文件。",
+                            "导入时若文件名没有艺人，会参考所在文件夹和上一级文件夹。",
+                            "导入时去掉文件名开头的曲序号，例如 01、、01.、01 - 和（01）。已保存在曲库里的标题也会去掉这类序号。",
                             "右键曲目可用「标题+艺人」做 Google 检索，也可检索专辑。",
+                            "右键资料库文件夹可按文件夹信息做 Google 检索，也可检索专辑元数据并保存到本地和播放列表。",
+                            "播放列表可单选或多选后右键，修改或批量修改标题和艺人。",
                             "顶栏可打开或保存 M3U / M3U8，也可把列表拖进窗口。保存使用 UTF-8，旧的 ANSI M3U 仍可读取。",
                             "打开或拖入 CUE 会列出分轨。没有自动分轨的单镜像专辑会读取同目录的 CUE。",
                             "CUE 分轨可加入队列或下一首播放。整张专辑可加入或取消最爱。",
@@ -848,6 +880,7 @@ impl HiFiApp {
                             "右键五线谱可单独窗口显示。高度保持不变，宽度先到屏幕的 75%，之后可以调整宽高。",
                             "在五线谱上拖出选区后，右键可删除该区域的音高曲线、只显示选中区域，或清除选区。",
                             "读入对齐后，五线谱下方按时间显示每个字。一字多音时字后画延音线。也可再显示拼音和声调，例如 xiao3。",
+                            "对齐会跳过歌词开头的编号、歌名，以及词、曲等署名。被压成极短的字会和下一个字拉开，避免谱面上两个字叠在一起。",
                         ],
                     ),
                     (
@@ -892,6 +925,7 @@ impl HiFiApp {
                             "带时间的歌词逐行高亮。带逐词时间的增强 LRC 会高亮当前词。",
                             "自动模式会查本地 LRC、LRCLIB、网易云、QQ 音乐、酷狗、酷我和 lyrics.ovh。",
                             "右键歌词可指定来源。查找成功后会在音频旁边保存为 LRC。",
+                            "「自主检索」可填写标题和艺人，并选择来源。已有本地或在线歌词时也可以再查。",
                             "找不到歌词时，歌词区显示当前输出采样率。",
                             "±0.5 秒调整时间轴，右键这两个按钮则是 ±0.1 秒。A− / A+ 把字号调到 12–36。",
                         ],
@@ -1313,6 +1347,13 @@ impl HiFiApp {
             mark_anchor: None,
             cue_marked: BTreeSet::new(),
             cue_mark_anchor: None,
+            playlist_edit_open: false,
+            playlist_edit_cue: false,
+            playlist_edit_ids: Vec::new(),
+            playlist_edit_title: String::new(),
+            playlist_edit_artist: String::new(),
+            playlist_edit_title_mixed: false,
+            playlist_edit_artist_mixed: false,
             convert_open: false,
             convert_jobs: Vec::new(),
             convert_format: crate::transcode::ConvertFormat::Flac,
@@ -1322,6 +1363,16 @@ impl HiFiApp {
             convert_bitrate: 320,
             convert_dir: None,
             convert_rx: None,
+            album_meta_open: false,
+            album_meta_folder: None,
+            album_meta_artist: String::new(),
+            album_meta_album: String::new(),
+            album_meta_hits: Vec::new(),
+            album_meta_selected: None,
+            album_meta_status: String::new(),
+            album_meta_search_rx: None,
+            album_meta_tracks_rx: None,
+            album_meta_apply_rx: None,
             last_snap_path: None,
             prev_gapless_armed: false,
             shuffle: false,
@@ -1494,6 +1545,10 @@ impl HiFiApp {
             lyrics_offset_secs: 0.0,
             lyrics_offsets,
             lyrics_need_duration_retry: false,
+            lyrics_manual_open: false,
+            lyrics_manual_title: String::new(),
+            lyrics_manual_artist: String::new(),
+            lyrics_manual_source: LyricsPick::Auto,
             lyrics_rx,
             lyrics_tx,
             upnp_devices: Vec::new(),
@@ -1777,6 +1832,646 @@ impl HiFiApp {
         let url = crate::transcode::google_search_url(title, artist);
         Self::open_path_in_os(Path::new(&url));
         self.status_line = self.tr().tf("google_opened", query);
+    }
+
+    fn open_playlist_edit(&mut self, cue: bool, clicked: usize) {
+        let ids: Vec<usize> = if cue {
+            if self.cue_marked.contains(&clicked) && self.cue_marked.len() > 1 {
+                self.cue_marked.iter().copied().collect()
+            } else {
+                vec![clicked]
+            }
+        } else if self.marked.contains(&clicked) && self.marked.len() > 1 {
+            self.marked.iter().copied().collect()
+        } else {
+            vec![clicked]
+        };
+        let mut titles = Vec::new();
+        let mut artists = Vec::new();
+        if cue {
+            let Some(sheet) = self.cue.as_ref() else {
+                return;
+            };
+            for &id in &ids {
+                let Some(track) = sheet.tracks.get(id) else {
+                    continue;
+                };
+                titles.push(track.title.clone());
+                let artist = if track.performer.trim().is_empty() {
+                    sheet.performer.clone()
+                } else {
+                    track.performer.clone()
+                };
+                artists.push(artist);
+            }
+        } else {
+            for &id in &ids {
+                let Some(track) = self.library.tracks.get(id) else {
+                    continue;
+                };
+                titles.push(track.title.clone());
+                artists.push(track.artist.clone());
+            }
+        }
+        if titles.is_empty() {
+            return;
+        }
+        let title_mixed = titles.iter().any(|title| title != &titles[0]);
+        let artist_mixed = artists.iter().any(|artist| artist != &artists[0]);
+        self.playlist_edit_cue = cue;
+        self.playlist_edit_ids = ids;
+        self.playlist_edit_title = if title_mixed {
+            String::new()
+        } else {
+            titles[0].clone()
+        };
+        self.playlist_edit_artist = if artist_mixed {
+            String::new()
+        } else {
+            artists[0].clone()
+        };
+        self.playlist_edit_title_mixed = title_mixed;
+        self.playlist_edit_artist_mixed = artist_mixed;
+        self.playlist_edit_open = true;
+    }
+
+    fn apply_playlist_edit(&mut self) {
+        let ids = self.playlist_edit_ids.clone();
+        let title = self.playlist_edit_title.trim().to_string();
+        let artist = self.playlist_edit_artist.trim().to_string();
+        let batch = ids.len() > 1;
+        let change_title = !title.is_empty() || (!batch && !self.playlist_edit_title_mixed);
+        let change_artist = !artist.is_empty() || (!batch && !self.playlist_edit_artist_mixed);
+        if !change_title && !change_artist {
+            self.playlist_edit_open = false;
+            return;
+        }
+        let mut changed = 0usize;
+        if self.playlist_edit_cue {
+            if let Some(sheet) = self.cue.as_mut() {
+                for id in ids {
+                    let Some(track) = sheet.tracks.get_mut(id) else {
+                        continue;
+                    };
+                    if change_title {
+                        track.title = title.clone();
+                    }
+                    if change_artist {
+                        track.performer = artist.clone();
+                    }
+                    changed += 1;
+                }
+            }
+        } else {
+            for id in ids {
+                let Some(track) = self.library.tracks.get_mut(id) else {
+                    continue;
+                };
+                if change_title {
+                    track.title = title.clone();
+                }
+                if change_artist {
+                    track.artist = artist.clone();
+                }
+                // Keep a later tag probe from putting the old file tags back.
+                track.tags_probed = true;
+                changed += 1;
+            }
+            if changed > 0 {
+                self.library.note_tracks_changed();
+                self.invalidate_list_view();
+                self.mark_persist();
+            }
+        }
+        if changed > 0 {
+            let current_edited = if self.playlist_edit_cue {
+                self.cue_index
+                    .is_some_and(|index| self.playlist_edit_ids.contains(&index))
+            } else {
+                self.selected
+                    .is_some_and(|index| self.playlist_edit_ids.contains(&index))
+            };
+            if current_edited {
+                if let Some(query) = self.lyrics_query.as_mut() {
+                    if change_title {
+                        query.title = title;
+                    }
+                    if change_artist {
+                        query.artist = artist;
+                    }
+                }
+            }
+            self.status_line = self.tr().tf("playlist_edit_done", changed);
+        }
+        self.playlist_edit_open = false;
+    }
+
+    fn playlist_edit_window(&mut self, ctx: &egui::Context) {
+        if !self.playlist_edit_open {
+            return;
+        }
+        let tr = self.tr();
+        let mut open = true;
+        let mut save = false;
+        let count = self.playlist_edit_ids.len();
+        egui::Window::new(tr.t("playlist_edit_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(tr.t("playlist_edit_hint"));
+                if count > 1 {
+                    ui.label(tr.tf("playlist_edit_batch", count));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(tr.t("lyrics_manual_song"));
+                    ui.text_edit_singleline(&mut self.playlist_edit_title);
+                });
+                if self.playlist_edit_title_mixed {
+                    ui.label(
+                        egui::RichText::new(tr.t("playlist_edit_mixed"))
+                            .color(theme::TEXT_DIM())
+                            .small(),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label(tr.t("lyrics_manual_artist"));
+                    ui.text_edit_singleline(&mut self.playlist_edit_artist);
+                });
+                if self.playlist_edit_artist_mixed {
+                    ui.label(
+                        egui::RichText::new(tr.t("playlist_edit_mixed"))
+                            .color(theme::TEXT_DIM())
+                            .small(),
+                    );
+                }
+                ui.add_space(6.0);
+                if ui.button(tr.t("playlist_edit_save")).clicked() {
+                    save = true;
+                }
+            });
+        if !open {
+            self.playlist_edit_open = false;
+        }
+        if save {
+            self.apply_playlist_edit();
+        }
+    }
+
+    fn google_search_folder(&mut self, folder: &Path) {
+        let query = crate::library::folder_search_query(folder);
+        if query.trim().is_empty() {
+            self.status_line = self.tr().t("google_folder_empty");
+            return;
+        }
+        let url = format!(
+            "https://www.google.com/search?q={}",
+            urlencoding::encode(&query)
+        );
+        Self::open_path_in_os(Path::new(&url));
+        self.status_line = self.tr().tf("google_opened", query);
+    }
+
+    fn open_album_meta(&mut self, folder: PathBuf) {
+        let (artist, album) = crate::library::folder_album_guess(&folder);
+        self.album_meta_folder = Some(folder);
+        self.album_meta_artist = artist;
+        self.album_meta_album = album;
+        self.album_meta_hits.clear();
+        self.album_meta_selected = None;
+        self.album_meta_status.clear();
+        self.album_meta_open = true;
+        self.start_album_meta_search();
+    }
+
+    fn start_album_meta_search(&mut self) {
+        if self.album_meta_search_rx.is_some() || self.album_meta_apply_rx.is_some() {
+            return;
+        }
+        let artist = self.album_meta_artist.clone();
+        let album = self.album_meta_album.clone();
+        let (tx, rx) = mpsc::channel();
+        self.album_meta_search_rx = Some(rx);
+        self.album_meta_status = self.tr().t("album_meta_searching");
+        self.album_meta_hits.clear();
+        self.album_meta_selected = None;
+        std::thread::Builder::new()
+            .name("album-meta-search".into())
+            .spawn(move || {
+                let _ = tx.send(album_meta::search_albums(&artist, &album));
+            })
+            .ok();
+    }
+
+    fn poll_album_meta(&mut self) {
+        if let Some(rx) = self.album_meta_search_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(hits)) => {
+                    self.album_meta_status = self.tr().tf("album_meta_hits", hits.len());
+                    self.album_meta_hits = hits;
+                }
+                Ok(Err(err)) => {
+                    self.album_meta_status = self.tr().tf("album_meta_failed", err);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.album_meta_search_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.album_meta_status = self.tr().t("album_meta_failed_plain");
+                }
+            }
+        }
+        if let Some(rx) = self.album_meta_tracks_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok((index, tracks))) => {
+                    if let Some(hit) = self.album_meta_hits.get_mut(index) {
+                        hit.tracks = tracks;
+                    }
+                    self.album_meta_status = self.tr().t("album_meta_tracks_ready");
+                }
+                Ok(Err(err)) => {
+                    self.album_meta_status = self.tr().tf("album_meta_failed", err);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.album_meta_tracks_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.album_meta_apply_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(report)) => {
+                    self.album_meta_status = self
+                        .tr()
+                        .tf2("album_meta_saved", report.playlist, report.tagged);
+                    self.status_line = self.album_meta_status.clone();
+                    self.invalidate_list_view();
+                    self.mark_persist();
+                }
+                Ok(Err(err)) => {
+                    self.album_meta_status = self.tr().tf("album_meta_failed", err);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.album_meta_apply_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+    }
+
+    fn request_album_tracks(&mut self, index: usize) {
+        let Some(hit) = self.album_meta_hits.get(index).cloned() else {
+            return;
+        };
+        if !hit.tracks.is_empty() || self.album_meta_tracks_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.album_meta_tracks_rx = Some(rx);
+        self.album_meta_status = self.tr().t("album_meta_loading_tracks");
+        std::thread::Builder::new()
+            .name("album-meta-tracks".into())
+            .spawn(move || {
+                let result = album_meta::load_tracks(&hit).map(|tracks| (index, tracks));
+                let _ = tx.send(result);
+            })
+            .ok();
+    }
+
+    fn apply_album_meta(&mut self) {
+        let Some(folder) = self.album_meta_folder.clone() else {
+            return;
+        };
+        let Some(index) = self.album_meta_selected else {
+            self.album_meta_status = self.tr().t("album_meta_pick");
+            return;
+        };
+        let Some(hit) = self.album_meta_hits.get(index).cloned() else {
+            return;
+        };
+        if hit.tracks.is_empty() {
+            self.request_album_tracks(index);
+            self.album_meta_status = self.tr().t("album_meta_need_tracks");
+            return;
+        }
+        if self.album_meta_apply_rx.is_some() {
+            return;
+        }
+        let tracks: Vec<(usize, PathBuf, String)> = self
+            .library
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| {
+                crate::library::folder_contains(Path::new(&track.folder), &folder)
+            })
+            .map(|(idx, track)| (idx, track.path.clone(), track.title.clone()))
+            .collect();
+        if tracks.is_empty() {
+            self.album_meta_status = self.tr().t("album_meta_no_tracks");
+            return;
+        }
+        // Update the playlist immediately so the list matches the chosen album.
+        let mut sidecar_tracks = Vec::new();
+        let mut playlist = 0usize;
+        for (idx, path, title) in &tracks {
+            let matched = album_meta::match_track(path, title, &hit.tracks);
+            let new_title = matched
+                .map(|item| item.title.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| title.clone());
+            let new_artist = matched
+                .map(|item| item.artist.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| hit.artist.clone());
+            if let Some(track) = self.library.tracks.get_mut(*idx) {
+                track.title = new_title.clone();
+                if !new_artist.trim().is_empty() {
+                    track.artist = new_artist.clone();
+                }
+                if !hit.album.trim().is_empty() {
+                    track.album = hit.album.clone();
+                }
+                track.tags_probed = true;
+                playlist += 1;
+            }
+            sidecar_tracks.push(album_meta::SidecarTrack {
+                file: path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                title: new_title,
+                artist: new_artist,
+                album: hit.album.clone(),
+            });
+        }
+        self.library.note_tracks_changed();
+        self.invalidate_list_view();
+        self.mark_persist();
+
+        let sidecar = album_meta::AlbumSidecar {
+            artist: hit.artist.clone(),
+            album: hit.album.clone(),
+            year: hit.year.clone(),
+            source: hit.source.clone(),
+            tracks: sidecar_tracks.clone(),
+        };
+        let jobs: Vec<(PathBuf, String, String, String)> = tracks
+            .iter()
+            .zip(sidecar_tracks.iter())
+            .map(|((_, path, _), item)| {
+                (
+                    path.clone(),
+                    item.title.clone(),
+                    item.artist.clone(),
+                    item.album.clone(),
+                )
+            })
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        self.album_meta_apply_rx = Some(rx);
+        self.album_meta_status = self.tr().t("album_meta_saving");
+        std::thread::Builder::new()
+            .name("album-meta-save".into())
+            .spawn(move || {
+                let sidecar_path = match album_meta::write_sidecar(&folder, &sidecar) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                };
+                let mut tagged = 0usize;
+                let mut tag_errors = 0usize;
+                for (path, title, artist, album) in jobs {
+                    match album_meta::write_file_tags(&path, &title, &artist, &album) {
+                        Ok(()) => tagged += 1,
+                        Err(_) => tag_errors += 1,
+                    }
+                }
+                let _ = tx.send(Ok(album_meta::ApplyReport {
+                    playlist,
+                    tagged,
+                    sidecar: sidecar_path,
+                    tag_errors,
+                }));
+            })
+            .ok();
+    }
+
+    fn album_meta_window(&mut self, ctx: &egui::Context) {
+        if !self.album_meta_open {
+            return;
+        }
+        let tr = self.tr();
+        let mut open = true;
+        let mut search = false;
+        let mut apply = false;
+        let mut pick: Option<usize> = None;
+        egui::Window::new(tr.t("album_meta_title"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(tr.t("album_meta_hint"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(tr.t("album_meta_artist"));
+                    ui.text_edit_singleline(&mut self.album_meta_artist);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr.t("album_meta_album"));
+                    ui.text_edit_singleline(&mut self.album_meta_album);
+                });
+                if ui.button(tr.t("album_meta_search")).clicked() {
+                    search = true;
+                }
+                if !self.album_meta_status.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&self.album_meta_status)
+                            .color(theme::TEXT_DIM())
+                            .small(),
+                    );
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for (index, hit) in self.album_meta_hits.iter().enumerate() {
+                            let year = if hit.year.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {}", hit.year)
+                            };
+                            let label = format!(
+                                "{} — {}{} · {}",
+                                hit.artist, hit.album, year, hit.source
+                            );
+                            if ui
+                                .selectable_label(self.album_meta_selected == Some(index), label)
+                                .clicked()
+                            {
+                                pick = Some(index);
+                            }
+                        }
+                    });
+                if let Some(index) = self.album_meta_selected {
+                    if let Some(hit) = self.album_meta_hits.get(index) {
+                        if !hit.tracks.is_empty() {
+                            ui.label(tr.tf("album_meta_track_count", hit.tracks.len()));
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                if ui.button(tr.t("album_meta_save")).clicked() {
+                    apply = true;
+                }
+            });
+        if !open {
+            self.album_meta_open = false;
+        }
+        if search {
+            self.start_album_meta_search();
+        }
+        if let Some(index) = pick {
+            self.album_meta_selected = Some(index);
+            self.request_album_tracks(index);
+        }
+        if apply {
+            self.apply_album_meta();
+        }
+    }
+
+    fn open_lyrics_manual(&mut self) {
+        let (title, artist) = if let Some(query) = self.lyrics_query.as_ref() {
+            (query.title.clone(), query.artist.clone())
+        } else if let Some(track) = self
+            .selected
+            .and_then(|index| self.library.tracks.get(index))
+        {
+            (track.title.clone(), track.artist.clone())
+        } else {
+            (String::new(), String::new())
+        };
+        self.lyrics_manual_title = title;
+        self.lyrics_manual_artist = artist;
+        if !matches!(self.lyrics_manual_source, LyricsPick::Auto | LyricsPick::Online(_)) {
+            self.lyrics_manual_source = LyricsPick::Auto;
+        }
+        self.lyrics_manual_open = true;
+    }
+
+    fn start_lyrics_manual(&mut self) {
+        let title = self.lyrics_manual_title.trim().to_string();
+        if title.is_empty() {
+            self.lyrics_status = self.tr().t("lyrics_manual_need_title");
+            return;
+        }
+        let (mut query, local_path) = match (
+            self.lyrics_query.clone(),
+            self.lyrics_local_path.clone(),
+        ) {
+            (Some(query), Some(path)) => (query, path),
+            _ => {
+                let Some(track) = self
+                    .selected
+                    .and_then(|index| self.library.tracks.get(index))
+                    .cloned()
+                else {
+                    return;
+                };
+                let query = lyrics::LyricsQuery::from_track(&track);
+                (query, track.path.clone())
+            }
+        };
+        query.title = title;
+        query.artist = self.lyrics_manual_artist.trim().to_string();
+        let pick = match self.lyrics_manual_source {
+            LyricsPick::Online(provider) => LyricsPick::Online(provider),
+            _ => LyricsPick::Auto,
+        };
+        self.lyrics_manual_open = false;
+        self.begin_lyrics_online(query, local_path, pick);
+    }
+
+    /// Online lookup that skips the local LRC, so a manual search can replace
+    /// lyrics that were already found.
+    fn begin_lyrics_online(
+        &mut self,
+        query: lyrics::LyricsQuery,
+        local_path: PathBuf,
+        pick: LyricsPick,
+    ) {
+        self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
+        let key = query.key.clone();
+        self.lyrics_key = Some(key);
+        self.lyrics_query = Some(query);
+        self.lyrics_local_path = Some(local_path);
+        self.lyrics_pick = pick;
+        self.lyrics = LyricsDoc::default();
+        self.lyrics_track_relative = false;
+        self.lyrics_status = self.tr().t("lyrics_loading");
+        self.lyrics_need_duration_retry = true;
+    }
+
+    fn lyrics_manual_window(&mut self, ctx: &egui::Context) {
+        if !self.lyrics_manual_open {
+            return;
+        }
+        let tr = self.tr();
+        let mut open = true;
+        let mut search = false;
+        egui::Window::new(tr.t("lyrics_manual_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(tr.t("lyrics_manual_hint"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(tr.t("lyrics_manual_song"));
+                    ui.text_edit_singleline(&mut self.lyrics_manual_title);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr.t("lyrics_manual_artist"));
+                    ui.text_edit_singleline(&mut self.lyrics_manual_artist);
+                });
+                let source_label = match self.lyrics_manual_source {
+                    LyricsPick::Online(provider) => tr.t(provider.label_key()),
+                    _ => tr.t("lyrics_source_auto"),
+                };
+                egui::ComboBox::from_label(tr.t("lyrics_manual_source"))
+                    .selected_text(source_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.lyrics_manual_source,
+                            LyricsPick::Auto,
+                            tr.t("lyrics_source_auto"),
+                        );
+                        for provider in lyrics::LyricsProvider::ALL {
+                            ui.selectable_value(
+                                &mut self.lyrics_manual_source,
+                                LyricsPick::Online(provider),
+                                tr.t(provider.label_key()),
+                            );
+                        }
+                    });
+                ui.add_space(6.0);
+                if ui.button(tr.t("lyrics_manual_go")).clicked() {
+                    search = true;
+                }
+            });
+        if !open {
+            self.lyrics_manual_open = false;
+        }
+        if search {
+            self.start_lyrics_manual();
+        }
     }
 
     fn mark_click(
@@ -2508,8 +3203,9 @@ impl HiFiApp {
                 // the existing filename-derived fallback untouched. Apply once;
                 // old library entries have tags_probed=false (serde default).
                 if info.tags_probed && !t.tags_probed {
-                    if !info.title.is_empty() && info.title != t.title {
-                        t.title = info.title.clone();
+                    let tag_title = crate::library::strip_track_prefix(&info.title).to_string();
+                    if !tag_title.is_empty() && tag_title != t.title {
+                        t.title = tag_title;
                         list_dirty = true;
                     }
                     if !info.artist.is_empty() && info.artist != t.artist {
@@ -3062,6 +3758,8 @@ impl HiFiApp {
         let google_track = tr.t("google_track");
         let google_album = tr.t("google_album");
         let convert_menu = tr.t("convert_menu");
+        let playlist_edit = tr.t("playlist_edit");
+        let mut edit_cue: Option<usize> = None;
         let cue_order: Vec<usize> = (0..sheet.tracks.len()).collect();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -3144,6 +3842,10 @@ impl HiFiApp {
                         }
                         if ui.button(&convert_menu).clicked() {
                             convert_cue = true;
+                            ui.close_menu();
+                        }
+                        if ui.button(&playlist_edit).clicked() {
+                            edit_cue = Some(i);
                             ui.close_menu();
                         }
                     });
@@ -3314,6 +4016,9 @@ impl HiFiApp {
         if convert_cue {
             let jobs = self.convert_sources_for_cue();
             self.open_convert_dialog(jobs);
+        }
+        if let Some(i) = edit_cue {
+            self.open_playlist_edit(true, i);
         }
         if let Some(add) = sheet_fav_toggle {
             let stars = if add { 5 } else { 0 };
@@ -4569,6 +5274,8 @@ impl HiFiApp {
             self.reveal_library_folder(folder);
         }
         if n > 0 {
+            crate::library::fill_missing_artists(&mut self.library);
+            album_meta::apply_sidecar_to_library(&mut self.library);
             self.status_line = self.tr().tf("imported_files", n);
             self.mark_persist();
             self.flush_persist_if_dirty();
@@ -6033,12 +6740,16 @@ impl HiFiApp {
         remove_folder_label: &str,
         queue_folder_label: &str,
         convert_folder_label: &str,
+        google_folder_label: &str,
+        album_meta_label: &str,
         reveal: Option<&Path>,
         tree_sel: Option<&Path>,
         scroll_to_sel: &mut bool,
         remove: &mut Option<PathBuf>,
         queue: &mut Option<PathBuf>,
         convert: &mut Option<PathBuf>,
+        google: &mut Option<PathBuf>,
+        album_meta: &mut Option<PathBuf>,
     ) {
         const INDENT: f32 = 14.0;
         const TOGGLE_W: f32 = 16.0;
@@ -6112,6 +6823,14 @@ impl HiFiApp {
                         *convert = Some(node.path.clone());
                         ui.close_menu();
                     }
+                    if ui.button(google_folder_label).clicked() {
+                        *google = Some(node.path.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button(album_meta_label).clicked() {
+                        *album_meta = Some(node.path.clone());
+                        ui.close_menu();
+                    }
                     if ui.button(remove_folder_label).clicked() {
                         *remove = Some(node.path.clone());
                         ui.close_menu();
@@ -6131,12 +6850,16 @@ impl HiFiApp {
                     remove_folder_label,
                     queue_folder_label,
                     convert_folder_label,
+                    google_folder_label,
+                    album_meta_label,
                     reveal,
                     tree_sel,
                     scroll_to_sel,
                     remove,
                     queue,
                     convert,
+                    google,
+                    album_meta,
                 );
             }
         }
@@ -6337,9 +7060,13 @@ impl HiFiApp {
         let remove_label = self.tr().t("lib_remove_folder");
         let queue_label = self.tr().t("queue_folder_add");
         let convert_label = self.tr().t("convert_folder_menu");
+        let google_folder_label = self.tr().t("google_folder");
+        let album_meta_label = self.tr().t("album_meta_menu");
         let mut remove_folder: Option<PathBuf> = None;
         let mut queue_folder: Option<PathBuf> = None;
         let mut convert_folder: Option<PathBuf> = None;
+        let mut google_folder: Option<PathBuf> = None;
+        let mut album_meta_folder: Option<PathBuf> = None;
         let filter_before = self.lib_filter.clone();
         let tree_sel = self.lib_tree_sel.clone();
         Self::show_folder_tree(
@@ -6351,12 +7078,16 @@ impl HiFiApp {
             &remove_label,
             &queue_label,
             &convert_label,
+            &google_folder_label,
+            &album_meta_label,
             reveal.as_deref(),
             tree_sel.as_deref(),
             &mut self.scroll_lib_to_folder,
             &mut remove_folder,
             &mut queue_folder,
             &mut convert_folder,
+            &mut google_folder,
+            &mut album_meta_folder,
         );
         if let LibFilter::Folder(folder) = self.lib_filter.clone() {
             self.lib_tree_sel = Some(folder.clone());
@@ -6381,6 +7112,12 @@ impl HiFiApp {
                 self.convert_dir = Some(folder);
             }
             self.open_convert_dialog(jobs);
+        }
+        if let Some(folder) = google_folder {
+            self.google_search_folder(&folder);
+        }
+        if let Some(folder) = album_meta_folder {
+            self.open_album_meta(folder);
         }
         self.library_hover = ui.rect_contains_pointer(ui.clip_rect());
         if self.folder_reveal.is_some() {
@@ -8897,6 +9634,7 @@ impl HiFiApp {
                 }),
         );
         let mut picked = None;
+        let mut manual_open = false;
         panel_response
             .on_hover_text(source_hint)
             .context_menu(|ui| {
@@ -8929,9 +9667,20 @@ impl HiFiApp {
                         ui.close_menu();
                     }
                 }
+                ui.separator();
+                let manual = egui::RichText::new(tr.t("lyrics_manual"))
+                    .size(menu_font)
+                    .color(menu_text);
+                if ui.button(manual).clicked() {
+                    manual_open = true;
+                    ui.close_menu();
+                }
             });
         if let Some(pick) = picked {
             self.request_lyrics_pick(pick);
+        }
+        if manual_open {
+            self.open_lyrics_manual();
         }
         ui.painter().rect_filled(rect, 2.0, theme::BG_PANEL());
         ui.painter()
@@ -8952,6 +9701,13 @@ impl HiFiApp {
                             .color(theme::TEXT_DIM())
                             .small(),
                     );
+                }
+                if ui
+                    .small_button(tr.t("lyrics_manual"))
+                    .on_hover_text(tr.t("lyrics_manual_hint"))
+                    .clicked()
+                {
+                    manual_open = true;
                 }
                 // Timeline nudge: 向前 = earlier (+), 向后 = later (−). Right-click ±0.1s.
                 if self.lyrics.synced && !self.lyrics.lines.is_empty() {
@@ -9197,6 +9953,9 @@ impl HiFiApp {
                     }
                 });
         });
+        if manual_open && !self.lyrics_manual_open {
+            self.open_lyrics_manual();
+        }
     }
 
     fn staff_context_menu(&mut self, resp: &egui::Response, ctx: &egui::Context) {
@@ -9608,6 +10367,7 @@ impl eframe::App for HiFiApp {
         }
         self.poll_cover_jobs(ctx);
         self.poll_duration_probes();
+        self.poll_album_meta();
         self.poll_upnp();
         self.poll_output_device_list();
         let snap = self.engine.snapshot();
@@ -10809,8 +11569,10 @@ impl eframe::App for HiFiApp {
                         let google_track = tr.t("google_track");
                         let google_album = tr.t("google_album");
                         let convert_menu = tr.t("convert_menu");
+                        let playlist_edit = tr.t("playlist_edit");
                         let mut google_query: Option<(String, String)> = None;
                         let mut convert_marked = false;
+                        let mut edit_track: Option<usize> = None;
                         let mut list_scroll =
                             egui::ScrollArea::vertical().auto_shrink([false, false]);
                         if self.scroll_track_frames > 0 {
@@ -10881,6 +11643,10 @@ impl eframe::App for HiFiApp {
                                         }
                                         if ui.button(&remove_track_label).clicked() {
                                             remove_track = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(&playlist_edit).clicked() {
+                                            edit_track = Some(idx);
                                             ui.close_menu();
                                         }
                                         ui.separator();
@@ -11135,6 +11901,9 @@ impl eframe::App for HiFiApp {
                         if convert_marked {
                             let jobs = self.convert_sources_for_marks();
                             self.open_convert_dialog(jobs);
+                        }
+                        if let Some(idx) = edit_track {
+                            self.open_playlist_edit(false, idx);
                         }
                         if let Some((idx, add)) = album_fav_toggle {
                             let stars = if add { 5 } else { 0 };
@@ -11599,6 +12368,9 @@ impl eframe::App for HiFiApp {
 
         self.poll_convert();
         self.convert_window(ctx);
+        self.album_meta_window(ctx);
+        self.lyrics_manual_window(ctx);
+        self.playlist_edit_window(ctx);
         self.install_window(ctx);
         self.sofa_install_window(ctx);
         self.show_staff_popout(ctx);
@@ -12756,17 +13528,22 @@ fn draw_staff_band(
         if let Some(align) = align {
             let lyric_y = rect.bottom() - if show_pinyin_tone { 18.0 } else { 10.0 };
             let page_end = page_start + page_secs.max(0.05);
+            let mut last_lyric_right = f32::NEG_INFINITY;
             for syllable in &align.syllables {
                 let (start, end) = align.syllable_time(syllable);
                 if end < page_start || start >= page_end {
                     continue;
                 }
-                let x = plot.left()
+                let mut x = plot.left()
                     + ((start - page_start) / page_secs.max(0.05)) as f32 * plot.width();
                 let x_end = plot.left()
                     + ((end.min(page_end) - page_start) / page_secs.max(0.05)) as f32
                         * plot.width();
                 if start >= page_start {
+                    if x < last_lyric_right + 1.0 {
+                        x = last_lyric_right + 1.0;
+                    }
+                    last_lyric_right = x + 14.0;
                     painter.text(
                         egui::pos2(x, lyric_y),
                         egui::Align2::LEFT_CENTER,

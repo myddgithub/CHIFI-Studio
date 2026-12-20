@@ -21,6 +21,11 @@ PAD_SECS = 0.40
 SILENCE = {"", "sp", "ap", "sil", "pau", "<eps>", "eps", "br", "cl"}
 LRC_TIME = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 CJK = re.compile(r"[\u3400-\u9fff]")
+INVISIBLE = dict.fromkeys(map(ord, "\ufeff\u200b\u200c\u200d\u2060\u00a0"), None)
+CREDIT = re.compile(r"^(作词|作曲|词|曲|编曲|演唱|歌手|专辑|制作人|制作|监制|出品)[:：]")
+SPOKEN = re.compile(r"^白[:：]\s*")
+TITLE_LINE = re.compile(r"^.+\s+[-–—]\s+.+$")
+MIN_SLICE_SECS = 0.60
 
 
 def log(message: str) -> None:
@@ -74,13 +79,38 @@ def slice_wav(src: Path, dest: Path, start: float, end: float) -> None:
         out.writeframes(payload)
 
 
+def clean_lyric_body(text: str) -> str:
+    """Drop BOM and other invisible marks, then any leftover [id:]/[ti:] tags."""
+    text = text.translate(INVISIBLE).strip()
+    while text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            break
+        text = text[end + 1 :].translate(INVISIBLE).strip()
+    return text
+
+
+def lyric_text_for_align(text: str) -> str | None:
+    """Keep sung or spoken words. Drop LRC headers, credits, and title cards."""
+    text = clean_lyric_body(text)
+    if not text or (text.startswith("[") and text.endswith("]")):
+        return None
+    if CREDIT.match(text) or TITLE_LINE.match(text):
+        return None
+    text = SPOKEN.sub("", text).strip()
+    if not text or not CJK.search(text):
+        return None
+    return text
+
+
 def parse_lyrics(text: str, duration: float, shift: float) -> list[dict]:
     lines = []
     synced = False
     for raw in text.splitlines():
+        raw = raw.translate(INVISIBLE)
         stamps = list(LRC_TIME.finditer(raw))
-        body = LRC_TIME.sub("", raw).strip()
-        if not body or body.startswith("[") and body.endswith("]"):
+        body = lyric_text_for_align(LRC_TIME.sub("", raw))
+        if not body:
             continue
         if stamps:
             synced = True
@@ -133,6 +163,8 @@ def padded_bounds(segments: list[dict], duration: float) -> list[tuple[float, fl
         if index + 1 < len(segments):
             next_start = segments[index + 1]["start"]
             end = min(end, (segment["end"] + next_start) * 0.5)
+        if end - start < MIN_SLICE_SECS:
+            end = min(duration, start + MIN_SLICE_SECS)
         if end <= start:
             end = min(duration, start + 0.2)
         bounds.append((start, end))
@@ -313,7 +345,37 @@ def run_sofa(args: argparse.Namespace, work: Path) -> None:
         raise SystemExit(f"SOFA exited with {completed.returncode}")
 
 
+def repair_collapsed_syllables(syllables: list[dict]) -> None:
+    """Give a collapsed syllable enough time that the next character is not painted on top of it."""
+    min_secs = 0.14
+    keep_secs = 0.04
+    for index, syllable in enumerate(syllables):
+        start = float(syllable["start_secs"])
+        end = max(float(syllable["end_secs"]), start)
+        next_start = float(syllables[index + 1]["start_secs"]) if index + 1 < len(syllables) else None
+        too_short = end - start < min_secs
+        next_too_close = next_start is not None and next_start + 1e-6 < start + min_secs
+        if not too_short and not next_too_close:
+            syllable["end_secs"] = end
+            continue
+        if index + 1 < len(syllables):
+            nxt = syllables[index + 1]
+            limit = max(float(nxt["end_secs"]), float(nxt["start_secs"]))
+            room = max(limit - start, 0.0)
+            take = min(min_secs, max(room - keep_secs, keep_secs))
+            boundary = min(max(start + take, start), limit - keep_secs)
+            end = max(boundary, start)
+            if float(nxt["start_secs"]) < boundary:
+                nxt["start_secs"] = boundary
+            if float(nxt["end_secs"]) < float(nxt["start_secs"]):
+                nxt["end_secs"] = nxt["start_secs"]
+        elif too_short:
+            end = start + min_secs
+        syllable["end_secs"] = max(end, start)
+
+
 def write_outputs(path_align: Path, path_grid: Path, syllables: list[dict], duration: float) -> None:
+    repair_collapsed_syllables(syllables)
     align = {
         "version": 1,
         "source_stem": "vocals",
@@ -418,7 +480,8 @@ def main() -> None:
     for segment in prepared:
         grid = work / "TextGrid" / f"{segment['stem']}.TextGrid"
         if not grid.is_file():
-            raise SystemExit(f"missing SOFA output {grid}")
+            log(f"skip {segment['stem']}: missing SOFA output")
+            continue
         tiers = parse_textgrid(grid)
         words = [item for item in tiers.get("words", []) if not is_silence(item["text"])]
         phones = tiers.get("phones", [])

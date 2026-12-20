@@ -2,6 +2,7 @@
 // Helper APIs are kept for tests and experiments; keep the build log clean.
 #![allow(dead_code)]
 
+mod album_meta;
 mod align;
 mod app;
 mod brand;

@@ -988,6 +988,7 @@ fn push_lyrics(
     let lyric_y = plot_bottom + lyric_font;
     let hold_y = lyric_y - lyric_font * 3.0 / 11.0;
     let hold_dx = lyric_font * 12.0 / 11.0;
+    let mut last_lyric_right = f32::NEG_INFINITY;
     for syllable in &align.syllables {
         let (syl_start, syl_end) = align.syllable_time(syllable);
         if syl_end < start_secs || syl_start >= end_secs {
@@ -1006,8 +1007,13 @@ fn push_lyrics(
             }
             continue;
         }
-        let x = plot_left + ((syl_start - start_secs) / row_secs) as f32 * plot_w;
+        let mut x = plot_left + ((syl_start - start_secs) / row_secs) as f32 * plot_w;
         let x_end = plot_left + ((syl_end.min(end_secs) - start_secs) / row_secs) as f32 * plot_w;
+        let glyph_w = lyric_font * 1.05;
+        if x < last_lyric_right + 1.0 {
+            x = last_lyric_right + 1.0;
+        }
+        last_lyric_right = x + glyph_w;
         let melisma = syllable_is_melisma(score, syl_start, syl_end);
         svg.push_str(&format!(
             "<text class=\"lyric\" x=\"{x:.1}\" y=\"{lyric_y:.1}\" fill=\"{INK}\" font-size=\"{lyric_font:.1}\" font-family=\"Microsoft YaHei,Segoe UI,sans-serif\">{}</text>\n",

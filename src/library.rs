@@ -65,7 +65,7 @@ pub struct Track {
 impl Track {
     pub fn from_path(path: PathBuf) -> Self {
         let file_name = os_to_string(path.file_stem());
-        let (artist, title) = split_artist_title(&file_name);
+        let (mut artist, title) = split_artist_title(&file_name);
         let parent = path.parent();
         let folder = parent
             .map(|p| p.to_string_lossy().into_owned())
@@ -77,6 +77,11 @@ impl Track {
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
+        // Filename artist wins. Otherwise the folder, and its parent, often
+        // carry the artist: `邓丽君/邓丽君极品之选/01 - 小城故事`.
+        if artist.trim().is_empty() {
+            artist = artist_hint_from_path(&path);
+        }
         Self {
             path,
             title,
@@ -175,6 +180,188 @@ impl Track {
     }
 }
 
+/// Artist guessed from the folders around a track. Empty when the folders
+/// look like a library category, a disc, or an album rather than a person.
+pub fn artist_hint_from_path(path: &Path) -> String {
+    let Some(folder) = path.parent() else {
+        return String::new();
+    };
+    let folder_name = folder
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(artist) = artist_from_album_folder(&folder_name) {
+        return artist;
+    }
+    if let Some(parent) = folder.parent().and_then(|p| p.file_name()) {
+        let parent = parent.to_string_lossy();
+        if usable_artist_name(&parent) {
+            return parent.trim().to_string();
+        }
+    }
+    if usable_artist_name(&folder_name) && !albumish_folder(&folder_name) {
+        return folder_name.trim().to_string();
+    }
+    String::new()
+}
+
+/// Fill an empty playlist artist from the surrounding folders. Leaves a
+/// filename or tag artist untouched. Returns true when anything changed.
+pub fn fill_missing_artists(library: &mut Library) -> bool {
+    let mut changed = false;
+    for track in &mut library.tracks {
+        if !track.artist.trim().is_empty() {
+            continue;
+        }
+        let hint = artist_hint_from_path(&track.path);
+        if hint.is_empty() {
+            continue;
+        }
+        track.artist = hint;
+        changed = true;
+    }
+    if changed {
+        library.note_tracks_changed();
+    }
+    changed
+}
+
+/// Query text for a folder Google search: parent artist plus the folder name.
+pub fn folder_search_query(folder: &Path) -> String {
+    let name = folder
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| folder.to_string_lossy().into_owned());
+    let name = name.trim();
+    let parent = folder
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if usable_artist_name(&parent) && !name.contains(parent.trim()) {
+        format!("{} {}", parent.trim(), name)
+    } else {
+        name.to_string()
+    }
+}
+
+/// Prefill for an album metadata search: `(artist, album)`.
+pub fn folder_album_guess(folder: &Path) -> (String, String) {
+    let name = folder
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(artist) = artist_from_album_folder(&name) {
+        let album = name
+            .split_once(" - ")
+            .or_else(|| name.split_once(" – "))
+            .or_else(|| name.split_once(" — "))
+            .map(|(_, album)| album.trim().to_string())
+            .unwrap_or_else(|| name.clone());
+        return (artist, album);
+    }
+    let parent = folder
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let artist = if usable_artist_name(&parent) {
+        parent.trim().to_string()
+    } else if usable_artist_name(&name) && !albumish_folder(&name) {
+        name.trim().to_string()
+    } else {
+        String::new()
+    };
+    (artist, name)
+}
+
+fn artist_from_album_folder(folder_name: &str) -> Option<String> {
+    let cleaned = folder_name.trim();
+    for sep in [" - ", " – ", " — "] {
+        if let Some((artist, album)) = cleaned.split_once(sep) {
+            let artist = artist.trim();
+            let album = album.trim();
+            if usable_artist_name(artist) && !album.is_empty() {
+                return Some(artist.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn usable_artist_name(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return false;
+    }
+    if name.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = name.to_lowercase();
+    const GENERIC: &[&str] = &[
+        "music",
+        "songs",
+        "audio",
+        "download",
+        "downloads",
+        "flac",
+        "wav",
+        "mp3",
+        "dsd",
+        "dsf",
+        "dff",
+        "ape",
+        "cd",
+        "disc",
+        "album",
+        "albums",
+        "various",
+        "various artists",
+        "va",
+        "unknown",
+        "new folder",
+        "音乐",
+        "无损",
+        "无损音乐",
+        "华语",
+        "国语",
+        "粤语",
+        "欧美",
+        "日语",
+        "韩语",
+        "古典",
+        "流行",
+        "专辑",
+        "新建文件夹",
+        "下载",
+    ];
+    if GENERIC.iter().any(|item| lower == *item) {
+        return false;
+    }
+    if lower.starts_with("cd") && lower[2..].chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if lower.starts_with("disc") && lower[4..].trim().chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    true
+}
+
+fn albumish_folder(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if name.contains('(') || name.contains('（') || name.contains('[') {
+        return true;
+    }
+    if name.chars().any(|c| c.is_ascii_digit()) && name.chars().count() > 8 {
+        return true;
+    }
+    const MARKS: &[&str] = &[
+        "sacd", "album", "live", "greatest", "best", "collection", "精选", "全集", "演唱会",
+        "专辑", "周年",
+    ];
+    MARKS.iter().any(|mark| lower.contains(mark))
+}
+
 fn split_artist_title(file_name: &str) -> (String, String) {
     // A leading track number is not an artist: "01 - Wildfire" must not become
     // artist "01". Embedded tags are preferred when present; this is the
@@ -192,44 +379,134 @@ fn split_artist_title(file_name: &str) -> (String, String) {
     (String::new(), cleaned.trim().to_string())
 }
 
-/// Drop a leading track index such as `01 - `, `1. `, `01、` or `01 `.
+/// Drop a leading track index such as `01 - `, `1. `, `01、`, `01.` or `01 `.
 /// Only strips when the number is followed by punctuation or (for a
 /// zero-padded number) whitespace, so titles like `7 Years` / `24K Magic`
 /// keep their leading number. Returns the original string when unsure.
-fn strip_track_prefix(name: &str) -> &str {
-    let bytes = name.as_bytes();
-    let mut digits_end = 0;
-    while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
-        digits_end += 1;
-    }
-    if digits_end == 0 || digits_end >= bytes.len() {
-        return name;
-    }
-    let digits = &name[..digits_end];
-    let zero_padded = digits.len() > 1 && digits.starts_with('0');
-    let mut start = digits_end;
-    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    if start >= bytes.len() {
-        return name;
-    }
-    let first = name[start..].chars().next().unwrap();
-    let punctuation = matches!(first, '.' | ')' | ']' | '_' | '-' | '–' | '—' | '－' | '、');
-    if punctuation {
-        start += first.len_utf8();
-        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
-            start += 1;
+pub fn strip_track_prefix(name: &str) -> &str {
+    let trimmed = name.trim();
+    let mut chars = trimmed.char_indices().peekable();
+    let mut opened = None;
+    if let Some((_, ch)) = chars.peek().copied() {
+        opened = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '（' => Some('）'),
+            '【' => Some('】'),
+            _ => None,
+        };
+        if opened.is_some() {
+            chars.next();
         }
-        if start >= bytes.len() {
+    }
+    let mut digits = 0usize;
+    let mut zero_padded = false;
+    let mut saw_digit = false;
+    while let Some((_, ch)) = chars.peek().copied() {
+        if let Some(digit) = track_digit(ch) {
+            if !saw_digit {
+                zero_padded = digit == 0;
+                saw_digit = true;
+            }
+            digits += 1;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if digits == 0 || digits > 3 {
+        return name;
+    }
+    if zero_padded && digits < 2 {
+        zero_padded = false;
+    }
+    while chars.peek().is_some_and(|(_, ch)| ch.is_whitespace()) {
+        chars.next();
+    }
+    let Some((punct_at, punct)) = chars.peek().copied() else {
+        return name;
+    };
+    if let Some(close) = opened {
+        if punct != close {
             return name;
         }
-        return &name[start..];
+        chars.next();
+        while chars.peek().is_some_and(|(_, ch)| ch.is_whitespace()) {
+            chars.next();
+        }
+        let rest_at = chars.peek().map(|(at, _)| *at).unwrap_or(trimmed.len());
+        if rest_at >= trimmed.len() {
+            return name;
+        }
+        return trimmed[rest_at..].trim();
     }
-    if start > digits_end && zero_padded {
-        return &name[start..];
+    if is_track_punct(punct) {
+        chars.next();
+        while chars.peek().is_some_and(|(_, ch)| ch.is_whitespace()) {
+            chars.next();
+        }
+        let rest_at = chars.peek().map(|(at, _)| *at).unwrap_or(trimmed.len());
+        if rest_at >= trimmed.len() {
+            return name;
+        }
+        return trimmed[rest_at..].trim();
+    }
+    if zero_padded && punct_at > 0 && trimmed[..punct_at].chars().last().is_some_and(char::is_whitespace)
+    {
+        return trimmed[punct_at..].trim();
     }
     name
+}
+
+fn track_digit(ch: char) -> Option<u8> {
+    if ch.is_ascii_digit() {
+        return Some(ch as u8 - b'0');
+    }
+    // Fullwidth digits, common in Chinese filenames.
+    if ('０'..='９').contains(&ch) {
+        return Some(ch as u32 as u8 - '０' as u8);
+    }
+    None
+}
+
+fn is_track_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | '．'
+            | '。'
+            | '、'
+            | '､'
+            | ','
+            | '，'
+            | ':'
+            | '：'
+            | ')'
+            | ']'
+            | '）'
+            | '】'
+            | '_'
+            | '-'
+            | '–'
+            | '—'
+            | '－'
+    )
+}
+
+/// Remove a leading track number from playlist titles that still carry one.
+/// Titles such as `7 Years` stay unchanged. Returns true when anything changed.
+pub fn strip_saved_track_prefixes(library: &mut Library) -> bool {
+    let mut changed = false;
+    for track in &mut library.tracks {
+        let cleaned = strip_track_prefix(&track.title).to_string();
+        if cleaned != track.title && !cleaned.is_empty() {
+            track.title = cleaned;
+            changed = true;
+        }
+    }
+    if changed {
+        library.note_tracks_changed();
+    }
+    changed
 }
 
 fn os_to_string(s: Option<&OsStr>) -> String {
@@ -933,11 +1210,46 @@ mod tests {
     }
 
     #[test]
+    fn folder_parent_supplies_artist_when_filename_has_none() {
+        let track = Track::from_path(PathBuf::from(
+            "Z:/无损音乐/华语/邓丽君/邓丽君极品之选2(环球SACD天碟) dsf/01 - 小城故事.dff",
+        ));
+        assert_eq!(track.title, "小城故事");
+        assert_eq!(track.artist, "邓丽君");
+    }
+
+    #[test]
+    fn filename_artist_beats_folder_hint() {
+        let track = Track::from_path(PathBuf::from("D:/Music/邓丽君/John Mayer - Wildfire.flac"));
+        assert_eq!(track.artist, "John Mayer");
+        assert_eq!(track.title, "Wildfire");
+    }
+
+    #[test]
+    fn category_folder_is_not_treated_as_artist() {
+        assert_eq!(
+            artist_hint_from_path(Path::new("D:/无损音乐/华语/01 - 小城故事.flac")),
+            ""
+        );
+        assert_eq!(
+            folder_album_guess(Path::new("D:/Music/邓丽君/Abbey")),
+            ("邓丽君".into(), "Abbey".into())
+        );
+    }
+
+    #[test]
     fn filename_track_prefix_is_not_an_artist() {
         assert_eq!(split_artist_title("01 - Wildfire"), ("".into(), "Wildfire".into()));
         assert_eq!(split_artist_title("1-Paper Airplane"), ("".into(), "Paper Airplane".into()));
         assert_eq!(split_artist_title("05-Soldiers"), ("".into(), "Soldiers".into()));
         assert_eq!(split_artist_title("01. Song Title"), ("".into(), "Song Title".into()));
+        assert_eq!(split_artist_title("01.小城故事"), ("".into(), "小城故事".into()));
+        assert_eq!(split_artist_title("02.甜蜜蜜"), ("".into(), "甜蜜蜜".into()));
+        assert_eq!(split_artist_title("01、小城故事"), ("".into(), "小城故事".into()));
+        assert_eq!(split_artist_title("02、甜蜜蜜"), ("".into(), "甜蜜蜜".into()));
+        assert_eq!(split_artist_title("01．夜来香"), ("".into(), "夜来香".into()));
+        assert_eq!(split_artist_title("０１、小城故事"), ("".into(), "小城故事".into()));
+        assert_eq!(split_artist_title("(01) Song Title"), ("".into(), "Song Title".into()));
         assert_eq!(split_artist_title("7 Years"), ("".into(), "7 Years".into()));
         assert_eq!(split_artist_title("24K Magic"), ("".into(), "24K Magic".into()));
     }
