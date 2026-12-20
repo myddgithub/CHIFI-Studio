@@ -2425,8 +2425,15 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 if let Some(err) = buffer.lock().stream_error.clone() {
                     if finished_ui {
-                        s.error = Some(format!("播放中断：{err} — 点播放可重试"));
-                        s.status = "播放中断（读取错误）".into();
+                        if err.starts_with(decoder::TRUNCATED_PREFIX) {
+                            // The file itself is short; playing it again ends
+                            // at the same place.
+                            s.error = Some(err);
+                            s.status = "播放结束（文件不完整）".into();
+                        } else {
+                            s.error = Some(format!("播放中断：{err} — 点播放可重试"));
+                            s.status = "播放中断（读取错误）".into();
+                        }
                     }
                 }
             }

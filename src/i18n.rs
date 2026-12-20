@@ -175,6 +175,7 @@ fn zh(key: &str) -> &str {
         "album_fav_cleared" => "已取消整张专辑最爱（{0} 首）",
         "duration" => "时长",
         "unknown_album" => "未知专辑",
+        "unknown_artist" => "未知艺人",
         "pick_track" => "请选择曲目",
         "playlist" => "播放列表",
         "dsp_tab" => "DSP",
@@ -714,6 +715,7 @@ fn en(key: &str) -> &str {
         "album_fav_cleared" => "Album favorites cleared ({0} tracks)",
         "duration" => "Time",
         "unknown_album" => "Unknown album",
+        "unknown_artist" => "Unknown artist",
         "pick_track" => "Select a track",
         "playlist" => "Playlist",
         "dsp_tab" => "DSP",
@@ -1122,5 +1124,73 @@ fn en(key: &str) -> &str {
         "exclusive_win_only" => "WASAPI Exclusive is Windows-only; macOS uses CoreAudio shared output.",
         "dsd_mac_pcm_only" => "macOS / Linux: DSD is always converted to PCM for system audio (no DoP / ASIO).",
         _ => key,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// String literals passed straight to `.t(`, `.tf(` or `.tf2(`.
+    fn literal_keys(source: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        for call in [".t(", ".tf(", ".tf2("] {
+            let mut rest = source;
+            while let Some(pos) = rest.find(call) {
+                rest = &rest[pos + call.len()..];
+                let arg = rest.trim_start();
+                let Some(body) = arg.strip_prefix('"') else {
+                    continue;
+                };
+                let Some(end) = body.find('"') else {
+                    continue;
+                };
+                let key = &body[..end];
+                if !key.is_empty()
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    keys.push(key.to_string());
+                }
+            }
+        }
+        keys
+    }
+
+    fn collect_keys(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_keys(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path.file_name().is_some_and(|name| name != "i18n.rs")
+            {
+                out.extend(literal_keys(&std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+
+    /// A key with no entry falls through to `_ => key`, so the interface shows
+    /// the raw key (this is how `unknown_artist` reached the playlist).
+    #[test]
+    fn every_key_used_in_the_source_has_both_translations() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut keys = Vec::new();
+        collect_keys(&src, &mut keys);
+        keys.sort();
+        keys.dedup();
+        assert!(keys.len() > 300, "key scan found only {}", keys.len());
+        let missing: Vec<String> = keys
+            .iter()
+            .filter(|key| zh(key) == key.as_str() || en(key) == key.as_str())
+            .cloned()
+            .collect();
+        assert!(missing.is_empty(), "keys without a translation: {missing:?}");
+    }
+
+    #[test]
+    fn literal_keys_reads_all_three_call_forms() {
+        let src = r#"tr.t("a_b"); tr.tf("c", 1); tr.tf2( "d2", 1, 2); tr.t(name);"#;
+        assert_eq!(literal_keys(src), vec!["a_b", "c", "d2"]);
     }
 }

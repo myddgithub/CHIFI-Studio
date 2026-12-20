@@ -5,7 +5,9 @@ use rubato::{FftFixedIn, Resampler};
 use std::fs::File;
 use std::path::Path;
 use symphonia::core::audio::{AudioBufferRef, Signal};
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{
+    Decoder, DecoderOptions, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, CODEC_TYPE_NULL,
+};
 use symphonia::core::formats::FormatReader;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
@@ -333,6 +335,46 @@ pub struct PcmStream {
     eof_src: bool,
     eof_out: bool,
     duration_secs: f64,
+    /// Frame count from the container header, when the format stores an exact
+    /// one. `None` for MPEG audio, whose length can be a bitrate estimate.
+    exact_frames: Option<u64>,
+    /// Source frames decoded so far, counted from the start of the file.
+    pos_frames: u64,
+}
+
+/// Start of the message set when a file ends before the length in its header.
+/// Retrying cannot help there, so the player words that case differently.
+pub const TRUNCATED_PREFIX: &str = "文件不完整";
+
+/// How far short of the header length a stream may end and still count as a
+/// normal end of file: two seconds, or 2 % of the track when that is longer.
+fn truncation_slack_frames(total_frames: u64, sample_rate: u32) -> u64 {
+    (u64::from(sample_rate.max(1)) * 2).max(total_frames / 50)
+}
+
+/// The header frame count, when it is a real length.
+///
+/// MPEG audio is left out because its length can be a bitrate estimate. So is
+/// a WAV or AIFF written to a pipe: the encoder cannot seek back to fill in the
+/// size, so it leaves 2^32-1 bytes, which is not a length at all.
+fn exact_frame_count(params: &symphonia::core::codecs::CodecParameters) -> Option<u64> {
+    let frames = params.n_frames.filter(|n| *n > 0)?;
+    if [CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3].contains(&params.codec) {
+        return None;
+    }
+    let channels = params.channels.map(|c| c.count() as u64).unwrap_or(0);
+    let bits = u64::from(
+        params
+            .bits_per_coded_sample
+            .or(params.bits_per_sample)
+            .unwrap_or(0),
+    );
+    let frame_bytes = channels * (bits / 8);
+    if frame_bytes > 0 && frames.saturating_add(1).saturating_mul(frame_bytes) > u64::from(u32::MAX)
+    {
+        return None;
+    }
+    Some(frames)
 }
 
 impl PcmStream {
@@ -375,6 +417,7 @@ impl PcmStream {
         let decoder =
             symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
         let duration_secs = probe_info(path).map(|p| p.duration_secs).unwrap_or(0.0);
+        let exact_frames = exact_frame_count(&track.codec_params);
         let resampler = if src_sr == dst_sr {
             None
         } else {
@@ -400,7 +443,24 @@ impl PcmStream {
             eof_src: false,
             eof_out: false,
             duration_secs,
+            exact_frames,
+            pos_frames: 0,
         })
+    }
+
+    /// Set when the source ended well before the length its header declares.
+    fn truncation_error(&self) -> Option<String> {
+        let total = self.exact_frames?;
+        let slack = truncation_slack_frames(total, self.src_sr);
+        if self.pos_frames + slack >= total {
+            return None;
+        }
+        let sr = f64::from(self.src_sr.max(1));
+        Some(format!(
+            "{TRUNCATED_PREFIX}：在 {:.1} 秒处结束，应为 {:.1} 秒",
+            self.pos_frames as f64 / sr,
+            total as f64 / sr
+        ))
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -455,6 +515,7 @@ impl PcmStream {
         } else {
             seeked.actual_ts as f64 / self.src_sr.max(1) as f64
         };
+        self.pos_frames = (actual_secs.max(0.0) * f64::from(self.src_sr)).round() as u64;
         // Accurate seeks may land slightly before the requested point. Drop
         // that pre-roll here so the audible start is exact.
         let mut pos_secs = actual_secs;
@@ -599,6 +660,15 @@ impl PcmStream {
                     self.decoder.reset();
                     continue;
                 }
+                // symphonia reports the normal end of a stream as an
+                // `UnexpectedEof` I/O error. Treating it like a failed read
+                // slept through five retries at the end of every track and then
+                // flagged the track as interrupted.
+                Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    self.eof_src = true;
+                    self.error = self.truncation_error();
+                    return Ok(false);
+                }
                 Err(SymError::IoError(e)) => {
                     self.io_retries += 1;
                     self.error = Some(format!("读取错误（第 {} 次）: {e}", self.io_retries));
@@ -615,12 +685,19 @@ impl PcmStream {
                     return Ok(false);
                 }
             };
+            if self.io_retries > 0 {
+                // The retry got through, so the track is not interrupted.
+                self.io_retries = 0;
+                self.error = None;
+            }
             if packet.track_id() != self.track_id {
                 continue;
             }
             match self.decoder.decode(&packet) {
                 Ok(buf) => {
+                    let before = self.pend_l.len();
                     push_audio_ref(&mut self.pend_l, &mut self.pend_r, self.channels, &buf);
+                    self.pos_frames += (self.pend_l.len() - before) as u64;
                     return Ok(!self.pend_l.is_empty());
                 }
                 Err(SymError::DecodeError(_)) => continue,
@@ -1151,7 +1228,70 @@ mod tests {
             frames_stream + 8 >= frames_full && frames_stream <= frames_full + 8,
             "stream {frames_stream} full {frames_full}"
         );
+        assert!(
+            stream.error.is_none(),
+            "a normal end of file must not be reported as a read error: {:?}",
+            stream.error
+        );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The header promises 8 s but the file holds 3 s: that is a damaged or
+    /// partly copied file, and the listener should be told.
+    #[test]
+    fn stream_reports_a_file_that_ends_before_its_header_length() {
+        let path = std::env::temp_dir().join(format!(
+            "hifi-stream-truncated-{}.wav",
+            std::process::id()
+        ));
+        write_tone_wav(&path, 8_000, 64_000);
+        let full = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &full[..44 + 24_000 * 4]).unwrap();
+        let mut stream = PcmStream::open(&path, 8_000).expect("stream");
+        while !stream.is_eof() {
+            if stream.pull(2048).expect("pull").is_empty() {
+                break;
+            }
+        }
+        let err = stream.error.clone().expect("truncation must be reported");
+        assert!(err.contains("文件不完整"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ffmpeg writing WAV to a pipe leaves both sizes at 2^32-1. Reaching the
+    /// end of such a file is normal, however short it is.
+    #[test]
+    fn a_piped_wav_with_placeholder_sizes_is_not_called_incomplete() {
+        let path = std::env::temp_dir().join(format!(
+            "hifi-stream-piped-{}.wav",
+            std::process::id()
+        ));
+        write_tone_wav(&path, 8_000, 24_000);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let mut stream = PcmStream::open(&path, 8_000).expect("stream");
+        let mut frames = 0usize;
+        while !stream.is_eof() {
+            let chunk = stream.pull(2048).expect("pull");
+            if chunk.is_empty() {
+                break;
+            }
+            frames += chunk.len() / 2;
+        }
+        assert!(frames + 8 >= 24_000, "decoded only {frames} frames");
+        assert!(stream.error.is_none(), "{:?}", stream.error);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_slightly_short_stream_is_still_a_normal_end() {
+        // 10 min at 44.1 kHz: the slack is 2 % (12 s), not the 2 s floor.
+        let total = 44_100u64 * 600;
+        assert_eq!(truncation_slack_frames(total, 44_100), total / 50);
+        // 30 s: the 2 s floor applies.
+        assert_eq!(truncation_slack_frames(44_100 * 30, 44_100), 88_200);
     }
 
     #[test]
@@ -1516,6 +1656,59 @@ mod tests {
             }
         }
         println!("frames={frames} iters={iters} secs={:.2}", frames as f64 / 48000.0);
+    }
+
+    /// Decodes every file in `CHIFI_EOF_TEST_DIR` to its end and fails when an
+    /// intact file is reported as a read error or as incomplete.
+    #[test]
+    #[ignore = "needs CHIFI_EOF_TEST_DIR=<folder of intact audio files>"]
+    fn real_files_end_without_an_error() {
+        let Ok(dir) = std::env::var("CHIFI_EOF_TEST_DIR") else {
+            return;
+        };
+        let mut checked = 0usize;
+        let mut bad = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !["flac", "wav", "mp3", "m4a", "ogg", "aiff", "aif", "aac"].contains(&ext.as_str()) {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let mut stream = match PcmStream::open(&path, 48_000) {
+                Ok(s) => s,
+                Err(e) => {
+                    bad.push(format!("{}: open failed: {e:#}", path.display()));
+                    continue;
+                }
+            };
+            let mut frames = 0usize;
+            while !stream.is_eof() {
+                let chunk = stream.pull(8192).expect("pull");
+                if chunk.is_empty() {
+                    break;
+                }
+                frames += chunk.len() / 2;
+            }
+            checked += 1;
+            println!(
+                "{:>7.1}s decoded in {:>5.2}s  exact={:?} err={:?}  {}",
+                frames as f64 / 48_000.0,
+                started.elapsed().as_secs_f64(),
+                stream.exact_frames,
+                stream.error,
+                path.file_name().unwrap().to_string_lossy()
+            );
+            if let Some(err) = stream.error.clone() {
+                bad.push(format!("{}: {err}", path.display()));
+            }
+        }
+        assert!(checked > 0, "no audio files in {dir}");
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }
 
