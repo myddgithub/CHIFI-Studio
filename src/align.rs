@@ -1097,11 +1097,52 @@ impl Drop for RunningAlign {
 }
 
 const SOFA_FETCH: &str = include_str!("../scripts/fetch_sofa.py");
-const SOFA_SOURCE_URL: &str = "https://github.com/qiuqiao/SOFA/archive/refs/heads/main.zip";
+/// Everything the SOFA installer downloads is run afterwards: the source is
+/// Python, and a `.ckpt` model is a pickle, which executes code when loaded.
+/// Each download is therefore tied to one exact content by SHA-256, and
+/// `fetch_sofa.py` installs nothing that does not match.
+///
+/// To move to a newer SOFA commit: change the commit in the URL, unpack that
+/// archive and run `fetch_sofa.py --kind tree-digest --sofa-dir <unpacked>`
+/// for the new digest.
+const SOFA_SOURCE_URL: &str =
+    "https://github.com/qiuqiao/SOFA/archive/9549c6a86d16019c817eefe4bb8183405da524cc.zip";
+/// Digest of the unpacked source tree (GitHub does not promise identical
+/// archive bytes for a commit, but the files in it cannot change).
+const SOFA_SOURCE_TREE_SHA256: &str =
+    "4b7575aadd6d70329d3b7fae6e8d162fb1a7a9553d914510766e24d5ab498590";
 const SOFA_MODEL_URL: &str =
     "https://github.com/qiuqiao/SOFA/releases/download/v1.0.1/pretrained_mandarin_singing.zip";
+const SOFA_MODEL_SHA256: &str = 
+    "63a8c6191fe6bdf29ac40af2955ef96816b8391596d94a4340e0f58dcf47f26e";
 const SOFA_ENGLISH_URL: &str =
     "https://github.com/spicytigermeat/LabelMakr/releases/download/tgm_en_v100/tgm_en_v100.zip";
+const SOFA_ENGLISH_SHA256: &str = 
+    "78a928ba737a72a0ad1dca10c7738a7073681df680edde122bea83f9daa8de48";
+
+/// Python packages SOFA inference needs. Every package that holds code has an
+/// upper bound, so a future incompatible major release is not picked up
+/// silently. These are ranges rather than exact versions because one exact
+/// version does not have builds for every Python the user may have.
+/// `certifi` is only the list of trusted certificate authorities and is
+/// meant to be current.
+const SOFA_REQUIREMENTS: &[&str] = &[
+    "click>=8,<9",
+    "einops>=0.6,<1",
+    "h5py>=3.8,<4",
+    "librosa>=0.9.2,<0.10",
+    "lightning>=2.0,<3",
+    "matplotlib>=3.7,<4",
+    "numpy>=1.23,<2",
+    "PyYAML>=6,<7",
+    "tqdm>=4.60,<5",
+    "textgrid>=1.5,<2",
+    "chardet>=5,<6",
+    "numba>=0.57,<1",
+    "pandas>=2,<3",
+    "pypinyin>=0.49,<1",
+    "certifi",
+];
 const SOFA_IMPORTS: &str = "import click,einops,h5py,librosa,lightning,matplotlib,numpy,yaml,tqdm,textgrid,chardet,numba,pandas,pypinyin,torch";
 
 /// True when the chosen Python can import the packages SOFA inference needs.
@@ -1246,27 +1287,8 @@ fn install_sofa_steps(
     let _ = tx.send(SofaInstallEvent::Step(1));
     if !deps_ready(&py) {
         let mut cmd = crate::separate::hidden(Command::new(&py));
-        cmd.args([
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "click",
-            "einops",
-            "h5py",
-            "librosa<0.10",
-            "lightning>=2.0.0",
-            "matplotlib",
-            "numpy",
-            "PyYAML",
-            "tqdm",
-            "textgrid",
-            "chardet",
-            "numba",
-            "pandas",
-            "pypinyin",
-            "certifi",
-        ]);
+        cmd.args(["-m", "pip", "install", "--disable-pip-version-check"])
+            .args(SOFA_REQUIREMENTS);
         run_sofa_step(cmd, slot, cancel, tx)?;
     } else {
         let _ = tx.send(SofaInstallEvent::Line("SOFA packages already installed".into()));
@@ -1281,7 +1303,7 @@ fn install_sofa_steps(
         if gpu {
             cmd.args(["--index-url", "https://download.pytorch.org/whl/cu121"]);
         }
-        cmd.args(["torch", "torchaudio"]);
+        cmd.args(crate::separate::TORCH_REQUIREMENTS);
         run_sofa_step(cmd, slot, cancel, tx)?;
     } else if has_cuda {
         let _ = tx.send(SofaInstallEvent::Line(
@@ -1297,7 +1319,8 @@ fn install_sofa_steps(
     let _ = tx.send(SofaInstallEvent::Step(3));
     let mut cmd = crate::separate::hidden(Command::new(&py));
     cmd.arg(&script)
-        .args(["--kind", "source", "--url", SOFA_SOURCE_URL, "--sofa-dir"])
+        .args(["--kind", "source", "--url", SOFA_SOURCE_URL])
+        .args(["--sha256", SOFA_SOURCE_TREE_SHA256, "--sofa-dir"])
         .arg(&sofa_dir)
         .arg("--work-dir")
         .arg(&work);
@@ -1306,7 +1329,8 @@ fn install_sofa_steps(
     let _ = tx.send(SofaInstallEvent::Step(4));
     let mut cmd = crate::separate::hidden(Command::new(&py));
     cmd.arg(&script)
-        .args(["--kind", "model", "--url", SOFA_MODEL_URL, "--sofa-dir"])
+        .args(["--kind", "model", "--url", SOFA_MODEL_URL])
+        .args(["--sha256", SOFA_MODEL_SHA256, "--sofa-dir"])
         .arg(&sofa_dir)
         .arg("--work-dir")
         .arg(&work);
@@ -1315,7 +1339,8 @@ fn install_sofa_steps(
     let _ = tx.send(SofaInstallEvent::Step(5));
     let mut cmd = crate::separate::hidden(Command::new(&py));
     cmd.arg(&script)
-        .args(["--kind", "english", "--url", SOFA_ENGLISH_URL, "--sofa-dir"])
+        .args(["--kind", "english", "--url", SOFA_ENGLISH_URL])
+        .args(["--sha256", SOFA_ENGLISH_SHA256, "--sofa-dir"])
         .arg(&sofa_dir)
         .arg("--work-dir")
         .arg(&work);
@@ -1458,6 +1483,149 @@ item []:
             xmax = 2
             text = "城"
 "#;
+
+    fn is_sha256(text: &str) -> bool {
+        text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    #[test]
+    fn every_sofa_download_is_tied_to_one_content() {
+        for digest in [SOFA_SOURCE_TREE_SHA256, SOFA_MODEL_SHA256, SOFA_ENGLISH_SHA256] {
+            assert!(is_sha256(digest), "not a SHA-256: {digest}");
+        }
+        // A branch name would follow whatever is pushed next; a commit cannot move.
+        let commit = SOFA_SOURCE_URL
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".zip"))
+            .unwrap();
+        assert!(
+            commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+            "source URL is not a commit: {SOFA_SOURCE_URL}"
+        );
+        for url in [SOFA_MODEL_URL, SOFA_ENGLISH_URL] {
+            assert!(url.contains("/releases/download/"), "{url}");
+        }
+    }
+
+    #[test]
+    fn python_packages_have_an_upper_bound() {
+        let all = SOFA_REQUIREMENTS
+            .iter()
+            .chain(crate::separate::TORCH_REQUIREMENTS)
+            .chain(std::iter::once(&crate::separate::DEMUCS_REQUIREMENT));
+        for requirement in all {
+            if *requirement == "certifi" {
+                continue;
+            }
+            assert!(requirement.contains('<'), "no upper bound: {requirement}");
+        }
+    }
+
+    /// Runs the real `fetch_sofa.py` against local archives: a download that
+    /// does not match its digest must leave nothing behind, a matching one
+    /// must install.
+    #[test]
+    fn the_fetch_script_installs_only_what_matches_its_digest() {
+        let Ok(python) = crate::separate::system_python() else {
+            eprintln!("skipped: Python not found");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("hifi-fetch-sofa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let script = dir.join("fetch_sofa.py");
+        let tree = dir.join("pack").join("SOFA-test");
+        std::fs::create_dir_all(tree.join("dictionary")).unwrap();
+        std::fs::write(&script, SOFA_FETCH).unwrap();
+        std::fs::write(tree.join("infer.py"), "print('infer')\n").unwrap();
+        std::fs::write(tree.join("dictionary").join("opencpop-extension.txt"), "a\ta\n").unwrap();
+        let model_tree = dir.join("pack").join("pretrained");
+        std::fs::create_dir_all(&model_tree).unwrap();
+        std::fs::write(model_tree.join("m.ckpt"), b"not really a model").unwrap();
+
+        let run = |args: &[&std::ffi::OsStr]| {
+            let out = Command::new(&python).args(args).output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            )
+        };
+        let os = |text: &str| std::ffi::OsString::from(text);
+        let zip = |name: &str, what: &Path| {
+            let path = dir.join(name);
+            let (ok, _, err) = run(&[
+                &os("-m"),
+                &os("zipfile"),
+                &os("-c"),
+                path.as_os_str(),
+                what.as_os_str(),
+            ]);
+            assert!(ok, "zip: {err}");
+            path
+        };
+        let url = |path: &Path| format!("file:///{}", path.display().to_string().replace('\\', "/"));
+        let source_zip = zip("source.zip", &tree);
+        let model_zip = zip("model.zip", &model_tree);
+
+        let (ok, tree_digest, err) = run(&[
+            script.as_os_str(),
+            &os("--kind"),
+            &os("tree-digest"),
+            &os("--sofa-dir"),
+            tree.as_os_str(),
+        ]);
+        assert!(ok && is_sha256(&tree_digest), "tree digest: {tree_digest} {err}");
+        let (ok, model_digest, err) = run(&[
+            &os("-c"),
+            &os("import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())"),
+            model_zip.as_os_str(),
+        ]);
+        assert!(ok && is_sha256(&model_digest), "zip digest: {model_digest} {err}");
+
+        let sofa = dir.join("SOFA");
+        let work = dir.join("work");
+        let install = |kind: &str, archive: &Path, digest: &str| {
+            run(&[
+                script.as_os_str(),
+                &os("--kind"),
+                &os(kind),
+                &os("--url"),
+                &os(&url(archive)),
+                &os("--sha256"),
+                &os(digest),
+                &os("--sofa-dir"),
+                sofa.as_os_str(),
+                &os("--work-dir"),
+                work.as_os_str(),
+            ])
+        };
+        let leftovers = || {
+            std::fs::read_dir(&work)
+                .map(|entries| entries.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+
+        let wrong = "0".repeat(64);
+        let (ok, _, err) = install("source", &source_zip, &wrong);
+        assert!(!ok && err.contains("nothing was installed"), "{err}");
+        assert!(!sofa.exists(), "source installed despite a wrong digest");
+        assert!(leftovers().is_empty(), "left behind: {:?}", leftovers());
+
+        let (ok, _, err) = install("model", &model_zip, &wrong);
+        assert!(!ok && err.contains("nothing was installed"), "{err}");
+        assert!(!sofa.exists(), "model installed despite a wrong digest");
+        assert!(leftovers().is_empty(), "left behind: {:?}", leftovers());
+
+        let (ok, _, err) = install("source", &source_zip, &tree_digest);
+        assert!(ok, "{err}");
+        assert!(sofa.join("infer.py").is_file());
+        let (ok, _, err) = install("model", &model_zip, &model_digest);
+        assert!(ok, "{err}");
+        assert!(sofa.join("ckpt").join("pretrained").join("m.ckpt").is_file());
+        assert!(leftovers().is_empty(), "left behind: {:?}", leftovers());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn long_textgrid_reads_words_and_pinyin() {

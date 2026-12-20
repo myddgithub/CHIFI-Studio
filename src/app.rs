@@ -555,6 +555,8 @@ pub struct HiFiApp {
     lyrics_offset_secs: f64,
     /// Persisted offsets keyed by `lyrics::track_key`.
     lyrics_offsets: HashMap<String, f64>,
+    /// Automatic online lookups and saving into music folders.
+    online: crate::online::OnlineSettings,
     /// True until a duration-aware online lookup has been issued (or local hit).
     lyrics_need_duration_retry: bool,
     lyrics_manual_open: bool,
@@ -1171,6 +1173,12 @@ impl HiFiApp {
         if !profiles.iter().any(|p| p.name == active_profile) {
             active_profile.clear();
         }
+        // No saved state means a new installation, which starts with the
+        // cautious defaults; an existing one keeps what it has been doing.
+        let online = saved
+            .as_ref()
+            .map(|s| s.online.clone())
+            .unwrap_or_default();
         #[allow(unused_mut)]
         let (
             mut library,
@@ -1544,6 +1552,7 @@ impl HiFiApp {
             lyrics_status: String::new(),
             lyrics_offset_secs: 0.0,
             lyrics_offsets,
+            online,
             lyrics_need_duration_retry: false,
             lyrics_manual_open: false,
             lyrics_manual_title: String::new(),
@@ -1717,6 +1726,7 @@ impl HiFiApp {
             dsd_mode: self.dsd_mode.into(),
             output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
+            online: self.online.clone(),
             cue_ratings: self.cue_ratings.clone(),
             prefer_exclusive: self.prefer_exclusive,
             direct: self.direct,
@@ -4225,6 +4235,13 @@ impl HiFiApp {
         match pick {
             LyricsPick::Auto | LyricsPick::Local => {
                 let tx = self.lyrics_tx.clone();
+                // A lyric fetched earlier and kept in the data directory
+                // counts for the automatic choice, not for "local file only".
+                let use_cache = pick == LyricsPick::Auto;
+                let track_relative_cache = self
+                    .lyrics_query
+                    .as_ref()
+                    .is_some_and(|query| query.start_secs.is_some());
                 std::thread::Builder::new()
                     .name("lyrics-local".into())
                     .spawn(move || {
@@ -4236,6 +4253,10 @@ impl HiFiApp {
                             Some((doc, track_relative)) => {
                                 (track_relative, Some(doc))
                             }
+                            None if use_cache => (
+                                track_relative_cache,
+                                lyrics::load_cached(&key),
+                            ),
                             None => (false, None),
                         };
                         let _ = tx.send(lyrics::LyricsMsg::LocalChecked {
@@ -4332,10 +4353,16 @@ impl HiFiApp {
         let doc = self.lyrics.clone();
         let audio_path = audio_path.clone();
         let sidecar_stem = query.sidecar_stem.clone();
+        let key = query.key.clone();
+        let into_music_folder = self.online.save_to_music_folders;
         let _ = std::thread::Builder::new()
             .name("lyrics-save".into())
             .spawn(move || {
-                let _ = lyrics::save_local(&doc, &audio_path, sidecar_stem.as_deref());
+                if into_music_folder {
+                    let _ = lyrics::save_local(&doc, &audio_path, sidecar_stem.as_deref());
+                } else {
+                    let _ = lyrics::save_cached(&doc, &key);
+                }
             });
     }
 
@@ -4440,10 +4467,14 @@ impl HiFiApp {
                         && request_id == self.lyrics_seq
                     {
                         if let Some(doc) = doc {
+                            self.lyrics_status = if doc.source == LyricsSource::Network {
+                                self.tr().t("lyrics_network")
+                            } else {
+                                self.tr().t("lyrics_local")
+                            };
                             self.lyrics = doc;
                             self.lyrics_track_relative = track_relative;
                             self.lyrics_need_duration_retry = false;
-                            self.lyrics_status = self.tr().t("lyrics_local");
                         } else if self.lyrics_pick == LyricsPick::Local {
                             self.lyrics_need_duration_retry = false;
                             self.lyrics_status = self.tr().t("lyrics_local_missing");
@@ -4461,24 +4492,40 @@ impl HiFiApp {
         {
             if let Some(query) = self.lyrics_query.clone() {
                 let lookup_duration = query.duration(duration_secs);
+                // Picking a source by hand is a request in itself. The
+                // automatic lookup waits until the choices were confirmed and
+                // then asks only the sources that are switched on.
+                let providers = match self.lyrics_pick {
+                    LyricsPick::Online(provider) => vec![provider],
+                    _ => self.online.auto_lyrics_providers(),
+                };
+                let waiting_for_notice =
+                    self.lyrics_pick == LyricsPick::Auto && !self.online.notice_seen;
                 if self.lyrics_key.as_deref() == Some(query.key.as_str())
+                    && lookup_duration >= 1.0
+                    && waiting_for_notice
+                {
+                    // Nothing is sent before the first-use notice is answered;
+                    // the lookup starts as soon as it is.
+                    self.lyrics_status = self.tr().t("lyrics_none");
+                } else if self.lyrics_key.as_deref() == Some(query.key.as_str())
                     && lookup_duration >= 1.0
                 {
                     self.lyrics_need_duration_retry = false;
-                    let provider = match self.lyrics_pick {
-                        LyricsPick::Online(provider) => Some(provider),
-                        _ => None,
-                    };
-                    lyrics::fetch_async(
-                        query.key,
-                        self.lyrics_seq,
-                        query.title,
-                        query.artist,
-                        query.album,
-                        lookup_duration,
-                        provider,
-                        self.lyrics_tx.clone(),
-                    );
+                    if providers.is_empty() {
+                        self.lyrics_status = self.tr().t("lyrics_online_off");
+                    } else {
+                        lyrics::fetch_async(
+                            query.key,
+                            self.lyrics_seq,
+                            query.title,
+                            query.artist,
+                            query.album,
+                            lookup_duration,
+                            providers,
+                            self.lyrics_tx.clone(),
+                        );
+                    }
                 }
             }
         }
@@ -6717,10 +6764,14 @@ impl HiFiApp {
         }
         self.cover_resolve_inflight.insert(path.clone());
         let tx = self.cover_resolve_tx.clone();
+        let online = cover::OnlineCover {
+            lookup: self.online.auto_lookup(),
+            save_to_folder: self.online.save_to_music_folders,
+        };
         std::thread::Builder::new()
             .name("cover-resolve".into())
             .spawn(move || {
-                let cover = cover::resolve_cover_lazy(&path, &folder, &artist, &album);
+                let cover = cover::resolve_cover_lazy(&path, &folder, &artist, &album, online);
                 let _ = tx.send((path, cover));
             })
             .ok();
@@ -7993,6 +8044,95 @@ impl HiFiApp {
             }
             Err(mpsc::TryRecvError::Empty) => self.shift_save_rx = Some(rx),
             Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
+    /// The switches for automatic online lookups and for saving into music
+    /// folders. Shared by the settings panel and the first-use notice.
+    /// Returns true when something changed.
+    fn online_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let tr = self.tr();
+        let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
+        let dim = |s: &str| egui::RichText::new(s).color(theme::TEXT_DIM()).small();
+        let mut changed = false;
+        changed |= ui
+            .checkbox(&mut self.online.lookup, bright(&tr.t("online_lookup")))
+            .changed();
+        ui.label(dim(&tr.t("online_lookup_note")));
+        ui.add_enabled_ui(self.online.lookup, |ui| {
+            ui.label(bright(&tr.t("online_providers")).small());
+            ui.horizontal_wrapped(|ui| {
+                for provider in lyrics::LyricsProvider::ALL {
+                    let mut on = self.online.uses(provider);
+                    if ui
+                        .checkbox(&mut on, bright(&tr.t(provider.label_key())))
+                        .changed()
+                    {
+                        self.online.set_provider(provider, on);
+                        changed = true;
+                    }
+                }
+            });
+        });
+        ui.label(dim(&tr.t("online_providers_note")));
+        ui.add_space(4.0);
+        changed |= ui
+            .checkbox(
+                &mut self.online.save_to_music_folders,
+                bright(&tr.t("online_save")),
+            )
+            .changed();
+        ui.label(dim(&tr.t("online_save_note")));
+        changed
+    }
+
+    /// Apply a change to the online switches: save it, and let the current
+    /// track look again for what an earlier setting did not allow.
+    fn online_settings_changed(&mut self) {
+        self.mark_persist();
+        if !self.online.auto_lookup() {
+            return;
+        }
+        self.cover_miss.clear();
+        if self.lyrics.lines.is_empty()
+            && self.lyrics_pick == LyricsPick::Auto
+            && self.lyrics_query.is_some()
+            && !self.online.auto_lyrics_providers().is_empty()
+        {
+            self.lyrics_need_duration_retry = true;
+        }
+    }
+
+    /// Shown once, until confirmed: what the player looks up online and what
+    /// it writes into music folders. No automatic lookup runs before that.
+    fn online_notice_window(&mut self, ctx: &egui::Context) {
+        if self.online.notice_seen {
+            return;
+        }
+        let tr = self.tr();
+        let mut confirm = false;
+        egui::Window::new(tr.t("online_notice_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(
+                    egui::RichText::new(tr.t("online_notice_body")).color(theme::TEXT()),
+                );
+                ui.add_space(6.0);
+                // Edits made here take effect when the notice is confirmed.
+                if self.online_controls(ui) {
+                    self.mark_persist();
+                }
+                ui.add_space(8.0);
+                if ui.button(tr.t("online_notice_ok")).clicked() {
+                    confirm = true;
+                }
+            });
+        if confirm {
+            self.online.notice_seen = true;
+            self.online_settings_changed();
         }
     }
 
@@ -9374,6 +9514,11 @@ impl HiFiApp {
             }
 
             self.paint_profiles(ui);
+            ui.separator();
+            ui.label(bright(&tr.t("online_section")).strong());
+            if self.online_controls(ui) {
+                self.online_settings_changed();
+            }
             ui.separator();
             ui.label(bright(&tr.t("network")).strong());
             ui.horizontal(|ui| {
@@ -12385,6 +12530,7 @@ impl eframe::App for HiFiApp {
         self.playlist_edit_window(ctx);
         self.install_window(ctx);
         self.sofa_install_window(ctx);
+        self.online_notice_window(ctx);
         self.show_staff_popout(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }

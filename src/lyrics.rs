@@ -560,6 +560,53 @@ pub fn render_lrc(doc: &LyricsDoc) -> String {
     out
 }
 
+/// Where a fetched lyric is kept when it must not be written into the music
+/// folder: one file per track key in the player's own data directory.
+fn cache_path(dir: &Path, track_key: &str) -> PathBuf {
+    // FNV-1a: the name has to be the same in every build of the player,
+    // which the standard library's hasher does not promise.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in track_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    dir.join(format!("{hash:016x}.lrc"))
+}
+
+pub fn cache_dir() -> PathBuf {
+    crate::persist::data_dir().join("lyrics-cache")
+}
+
+/// Keep a fetched lyric in the player's data directory.
+pub fn save_cached(doc: &LyricsDoc, track_key: &str) -> Result<PathBuf, String> {
+    save_cached_in(&cache_dir(), doc, track_key)
+}
+
+/// A lyric fetched earlier and kept by `save_cached`.
+pub fn load_cached(track_key: &str) -> Option<LyricsDoc> {
+    load_cached_in(&cache_dir(), track_key)
+}
+
+fn save_cached_in(dir: &Path, doc: &LyricsDoc, track_key: &str) -> Result<PathBuf, String> {
+    if doc.lines.is_empty() {
+        return Err("empty lyrics".into());
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let path = cache_path(dir, track_key);
+    fs::write(&path, render_lrc(doc).as_bytes()).map_err(|e| format!("write: {e}"))?;
+    Ok(path)
+}
+
+fn load_cached_in(dir: &Path, track_key: &str) -> Option<LyricsDoc> {
+    let text = fs::read_to_string(cache_path(dir, track_key)).ok()?;
+    let mut doc = parse_lrc(&text);
+    if doc.lines.is_empty() {
+        return None;
+    }
+    doc.source = LyricsSource::Network;
+    Some(doc)
+}
+
 /// Persist a successfully fetched online lyric next to the audio file.
 pub fn save_local(
     doc: &LyricsDoc,
@@ -574,8 +621,9 @@ pub fn save_local(
     Ok(path)
 }
 
-/// Fetch lyrics on a background thread. `provider = None` races every online
-/// source; `Some(provider)` searches only the chosen source.
+/// Fetch lyrics on a background thread from the given sources: one source is
+/// searched on its own, several are raced. No request is made for an empty
+/// list.
 pub fn fetch_async(
     track_key: String,
     request_id: u64,
@@ -583,17 +631,16 @@ pub fn fetch_async(
     artist: String,
     album: String,
     duration_secs: f64,
-    provider: Option<LyricsProvider>,
+    providers: Vec<LyricsProvider>,
     tx: mpsc::Sender<LyricsMsg>,
 ) {
     thread::Builder::new()
         .name("lyrics-fetch".into())
         .spawn(move || {
-            let result = match provider {
-                Some(provider) => {
-                    fetch_provider(provider, &title, &artist, &album, duration_secs)
-                }
-                None => fetch_auto(&title, &artist, &album, duration_secs),
+            let result = match providers.as_slice() {
+                [] => Err("no lyrics source is enabled".into()),
+                [provider] => fetch_provider(*provider, &title, &artist, &album, duration_secs),
+                several => fetch_auto(several, &title, &artist, &album, duration_secs),
             };
             match result {
                 Ok(mut doc) => {
@@ -658,9 +705,10 @@ fn fetch_provider(
     }
 }
 
-/// Race every online provider. A synced result wins; an unsynced one waits
+/// Race the given providers. A synced result wins; an unsynced one waits
 /// briefly for another source to deliver timestamps before it is used.
 fn fetch_auto(
+    providers: &[LyricsProvider],
     title: &str,
     artist: &str,
     album: &str,
@@ -670,7 +718,7 @@ fn fetch_auto(
         return Err("empty title".into());
     }
     let (tx, rx) = mpsc::channel::<(LyricsProvider, Result<LyricsDoc, String>)>();
-    for provider in LyricsProvider::ALL {
+    for &provider in providers {
         let tx = tx.clone();
         let title = title.to_string();
         let artist = artist.to_string();
@@ -2027,6 +2075,59 @@ pub fn active_word_index(line: &LyricLine, pos: f64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fetched_lyric_kept_in_the_cache_comes_back_for_the_same_track() {
+        let dir = std::env::temp_dir().join(format!("hifi-lyrics-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut doc = parse_lrc("[00:01.50]小城故事多\n[00:05.00]充满喜和乐\n");
+        doc.source = LyricsSource::Network;
+        let key = r"Z:\音乐\邓丽君\01 小城故事.flac";
+        assert!(load_cached_in(&dir, key).is_none());
+
+        let path = save_cached_in(&dir, &doc, key).unwrap();
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        let back = load_cached_in(&dir, key).unwrap();
+        assert_eq!(back.source, LyricsSource::Network);
+        assert!(back.synced);
+        assert_eq!(back.lines.len(), 2);
+        assert_eq!(back.lines[1].text, "充满喜和乐");
+        assert!((back.lines[0].time - 1.5).abs() < 0.001);
+
+        // Another track, even in the same folder, has its own entry.
+        assert!(load_cached_in(&dir, r"Z:\音乐\邓丽君\02 甜蜜蜜.flac").is_none());
+        assert!(save_cached_in(&dir, &LyricsDoc::default(), key).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cache_file_name_is_the_same_in_every_build() {
+        let dir = Path::new("cache");
+        assert_eq!(cache_path(dir, ""), dir.join("cbf29ce484222325.lrc"));
+        assert_eq!(cache_path(dir, "a"), dir.join("af63dc4c8601ec8c.lrc"));
+    }
+
+    #[test]
+    fn no_request_is_made_when_no_source_is_enabled() {
+        let (tx, rx) = mpsc::channel();
+        fetch_async(
+            "key".into(),
+            7,
+            "小城故事".into(),
+            "邓丽君".into(),
+            String::new(),
+            180.0,
+            Vec::new(),
+            tx,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            LyricsMsg::Failed { request_id, message, .. } => {
+                assert_eq!(request_id, 7);
+                assert!(message.contains("no lyrics"), "{message}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     #[test]
     fn strips_enhanced_word_tags() {

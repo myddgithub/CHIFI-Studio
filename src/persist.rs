@@ -156,6 +156,10 @@ pub struct AppState {
     /// SOFA forced-alignment paths. Missing in old libraries.
     #[serde(default)]
     pub aligner: crate::align::AlignSettings,
+    /// Automatic online lookups and saving into music folders. A catalog
+    /// saved before these switches existed keeps that version's behaviour.
+    #[serde(default = "crate::online::OnlineSettings::before_switches")]
+    pub online: crate::online::OnlineSettings,
 }
 
 /// One saved listening setup. Volume lives inside `dsp`.
@@ -791,6 +795,7 @@ mod tests {
             staff_lyrics: true,
             staff_pinyin_tone: false,
             aligner: crate::align::AlignSettings::default(),
+            online: crate::online::OnlineSettings::default(),
         };
         apply_session(
             &mut state,
@@ -860,6 +865,7 @@ mod tests {
             staff_lyrics: true,
             staff_pinyin_tone: false,
             aligner: crate::align::AlignSettings::default(),
+            online: crate::online::OnlineSettings::default(),
         };
         let mut value = serde_json::to_value(&state).unwrap();
         let obj = value.as_object_mut().unwrap();

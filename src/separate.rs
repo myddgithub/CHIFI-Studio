@@ -398,6 +398,12 @@ pub fn install(gpu: bool) -> Result<Installer, String> {
     })
 }
 
+/// What the one-click installers ask `pip` for. Each has an upper bound so a
+/// future incompatible major release is not installed without anyone having
+/// tried it, and nothing is upgraded just because a newer release exists.
+pub(crate) const DEMUCS_REQUIREMENT: &str = "demucs>=4.0.1,<5";
+pub(crate) const TORCH_REQUIREMENTS: &[&str] = &["torch>=2.1,<3", "torchaudio>=2.1,<3"];
+
 fn install_steps(
     venv: &Path,
     gpu: bool,
@@ -417,14 +423,8 @@ fn install_steps(
     }
     let _ = tx.send(InstallEvent::Step(1));
     let mut cmd = hidden(Command::new(&py));
-    cmd.args([
-        "-m",
-        "pip",
-        "install",
-        "-U",
-        "--disable-pip-version-check",
-        "demucs",
-    ]);
+    cmd.args(["-m", "pip", "install", "--disable-pip-version-check"])
+        .arg(DEMUCS_REQUIREMENT);
     run_step(cmd, slot, cancel, tx)?;
 
     if gpu {
@@ -437,8 +437,8 @@ fn install_steps(
             "--disable-pip-version-check",
             "--index-url",
             "https://download.pytorch.org/whl/cu121",
-            "torch",
-        ]);
+        ])
+        .arg(TORCH_REQUIREMENTS[0]);
         run_step(cmd, slot, cancel, tx)?;
     }
     Ok(())

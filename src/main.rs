@@ -18,6 +18,7 @@ mod lyrics;
 mod m3u;
 mod media_keys;
 mod network;
+mod online;
 mod persist;
 mod score;
 mod score_export;

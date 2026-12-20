@@ -151,12 +151,24 @@ pub fn find_sidecar(folder: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Lazy full resolve: sidecar → embedded → online search (saved as `cover.jpg`).
+/// What `resolve_cover_lazy` may do beyond reading local files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnlineCover {
+    /// Search iTunes / Deezer when there is no local cover.
+    pub lookup: bool,
+    /// Save a found cover as `cover.jpg` in the album folder. Off: it is kept
+    /// in the player's cover cache and the album folder is not touched.
+    pub save_to_folder: bool,
+}
+
+/// Lazy full resolve: sidecar → embedded → a cover found online earlier →
+/// online search, when `online` allows it.
 pub fn resolve_cover_lazy(
     track_path: &Path,
     folder: &Path,
     artist: &str,
     album: &str,
+    online: OnlineCover,
 ) -> Option<PathBuf> {
     let folder = if folder.as_os_str().is_empty() {
         track_path.parent()?
@@ -177,7 +189,24 @@ pub fn resolve_cover_lazy(
     if let Some(p) = extract_embedded_to_cache(track_path, folder).ok().flatten() {
         return Some(p);
     }
-    fetch_online_cover(folder, artist, album).ok().flatten()
+    if let Some(p) = cached_online_cover(folder) {
+        return Some(p);
+    }
+    if !online.lookup {
+        return None;
+    }
+    fetch_online_cover(folder, artist, album, online.save_to_folder)
+        .ok()
+        .flatten()
+}
+
+/// A cover downloaded earlier for this folder and kept in the cache.
+fn cached_online_cover(folder: &Path) -> Option<PathBuf> {
+    let stem = format!("{:016x}.online", path_hash(folder));
+    ["jpg", "png", "webp", "bmp", "gif"]
+        .iter()
+        .map(|ext| cache_root().join(format!("{stem}.{ext}")))
+        .find(|path| path.is_file())
 }
 
 fn http_agent() -> ureq::Agent {
@@ -193,8 +222,15 @@ fn online_miss_path(folder: &Path) -> PathBuf {
     cache_root().join(format!("{key:016x}.online_miss"))
 }
 
-/// Search iTunes / Deezer and write `cover.jpg` into the album folder when possible.
-fn fetch_online_cover(folder: &Path, artist: &str, album: &str) -> Result<Option<PathBuf>> {
+/// Search iTunes / Deezer. The cover goes into the album folder as
+/// `cover.jpg` when `save_to_folder` is set and the folder is writable,
+/// otherwise into the cover cache.
+fn fetch_online_cover(
+    folder: &Path,
+    artist: &str,
+    album: &str,
+    save_to_folder: bool,
+) -> Result<Option<PathBuf>> {
     let artist = artist.trim();
     let album = album.trim();
     let folder_name = folder
@@ -227,20 +263,32 @@ fn fetch_online_cover(folder: &Path, artist: &str, album: &str) -> Result<Option
     }
     let ext = guess_image_ext(&bytes, &url);
 
-    // Prefer writing into the album folder so sidecars work next time.
-    let folder_out = folder.join(format!("cover.{ext}"));
-    if write_bytes_atomic(&folder_out, &bytes).is_ok() {
-        let _ = fs::remove_file(&miss);
-        return Ok(Some(folder_out));
-    }
-
-    // Read-only / network folder: keep a cache copy.
-    let dir = cache_root();
-    fs::create_dir_all(&dir)?;
-    let cached = dir.join(format!("{:016x}.online.{ext}", path_hash(folder)));
-    write_bytes_atomic(&cached, &bytes)?;
+    let saved = store_online_cover(folder, &cache_root(), &bytes, ext, save_to_folder)?;
     let _ = fs::remove_file(&miss);
-    Ok(Some(cached))
+    Ok(Some(saved))
+}
+
+/// Write a downloaded cover: into the album folder when that is allowed and
+/// possible, otherwise into `cache`. Never both.
+fn store_online_cover(
+    folder: &Path,
+    cache: &Path,
+    bytes: &[u8],
+    ext: &str,
+    save_to_folder: bool,
+) -> Result<PathBuf> {
+    if save_to_folder {
+        // In the album folder the cover is found as a sidecar next time.
+        let folder_out = folder.join(format!("cover.{ext}"));
+        if write_bytes_atomic(&folder_out, bytes).is_ok() {
+            return Ok(folder_out);
+        }
+    }
+    // Not allowed, or a read-only / network folder: keep a cache copy.
+    fs::create_dir_all(cache)?;
+    let cached = cache.join(format!("{:016x}.online.{ext}", path_hash(folder)));
+    write_bytes_atomic(&cached, bytes)?;
+    Ok(cached)
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -528,3 +576,71 @@ pub fn load_color_image(path: &Path) -> Result<egui::ColorImage> {
 }
 
 use egui;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hifi-cover-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_found_cover_stays_out_of_the_album_folder_unless_saving_there_is_on() {
+        let root = temp_dir("store");
+        let album = root.join("邓丽君 - 小城故事");
+        let cache = root.join("cache");
+        fs::create_dir_all(&album).unwrap();
+        fs::write(album.join("01.flac"), b"audio").unwrap();
+        let image = vec![0xFFu8; 600];
+
+        let kept = store_online_cover(&album, &cache, &image, "jpg", false).unwrap();
+        assert_eq!(kept.parent(), Some(cache.as_path()));
+        assert_eq!(fs::read(&kept).unwrap(), image);
+        assert_eq!(names(&album), ["01.flac"], "the album folder was written to");
+
+        let saved = store_online_cover(&album, &cache, &image, "jpg", true).unwrap();
+        assert_eq!(saved, album.join("cover.jpg"));
+        assert_eq!(names(&album), ["01.flac", "cover.jpg"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn without_lookup_only_local_files_are_used() {
+        let root = temp_dir("offline");
+        let album = root.join("album");
+        fs::create_dir_all(&album).unwrap();
+        let track = album.join("01.wav");
+        fs::write(&track, b"not audio").unwrap();
+        let online = OnlineCover {
+            lookup: false,
+            save_to_folder: true,
+        };
+        // No sidecar, no embedded picture: nothing, and nothing is written.
+        assert_eq!(resolve_cover_lazy(&track, &album, "Artist", "Album", online), None);
+        assert_eq!(names(&album), ["01.wav"]);
+        // A sidecar is found as before.
+        fs::write(album.join("cover.jpg"), b"jpg").unwrap();
+        assert_eq!(
+            resolve_cover_lazy(&track, &album, "Artist", "Album", online),
+            Some(album.join("cover.jpg"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

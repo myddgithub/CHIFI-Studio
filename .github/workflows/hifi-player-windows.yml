@@ -63,11 +63,20 @@ jobs:
           key: windows-asio
 
       # Steinberg's SDK is downloaded at build time (not stored in the repo).
+      # Its source is compiled into the released exe, so the archive must be
+      # the one that was reviewed: the build stops if the SHA-256 differs.
       - name: Fetch ASIO SDK
         shell: pwsh
+        env:
+          ASIO_SDK_URL: https://download.steinberg.net/sdk_downloads/asiosdk_2.3.3_2019-06-14.zip
+          ASIO_SDK_SHA256: bc425d9b98701af74b43639798566c48bc005af7328a2251cff722c1885076b2
         run: |
           $ErrorActionPreference = "Stop"
-          Invoke-WebRequest -Uri "https://download.steinberg.net/sdk_downloads/asiosdk_2.3.3_2019-06-14.zip" -OutFile asio-sdk.zip
+          Invoke-WebRequest -Uri $env:ASIO_SDK_URL -OutFile asio-sdk.zip
+          $actual = (Get-FileHash asio-sdk.zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $env:ASIO_SDK_SHA256) {
+            throw "ASIO SDK archive SHA-256 is $actual, expected $($env:ASIO_SDK_SHA256)"
+          }
           Expand-Archive asio-sdk.zip -DestinationPath asio-sdk -Force
           $asioH = Get-ChildItem asio-sdk -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq "common" } | Select-Object -First 1
           if (-not $asioH) { throw "asio.h not found in the SDK archive" }
