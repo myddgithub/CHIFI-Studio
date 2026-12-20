@@ -42,6 +42,15 @@ pub struct StudySyllable {
     pub tone_pair: Option<String>,
     pub melody_interval_st: Option<i32>,
     pub melody_dir: Option<String>,
+    /// Phoneme label and time inside this word or syllable.
+    pub phones: Vec<StudyPhone>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StudyPhone {
+    pub label: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -126,6 +135,18 @@ fn fuse_syllable(score: &ScoreFile, align: &AlignFile, syllable: &AlignedSyllabl
         tone_pair: None,
         melody_interval_st: None,
         melody_dir: None,
+        phones: syllable
+            .phones
+            .iter()
+            .map(|phone| {
+                let (phone_start, phone_end) = align.phone_time(phone);
+                StudyPhone {
+                    label: phone.label.clone(),
+                    start_secs: phone_start,
+                    end_secs: phone_end,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -310,7 +331,7 @@ fn fill_cross_syllable(syllables: &mut [StudySyllable]) {
 
 pub fn write_csv(path: &Path, study: &StudyFile) -> Result<(), String> {
     let mut out = String::from("\u{feff}");
-    out.push_str("index,line_idx,text,pinyin,tone,start_secs,end_secs,duration_secs,confidence,note_indices,note_count,is_melisma,primary_midi,start_midi,end_midi,note_delta_st,voiced_ratio,f0_mean_st,f0_median_st,f0_min_st,f0_max_st,f0_range_st,f0_slope_st_per_sec,prev_tone,tone_pair,melody_interval_st,melody_dir");
+    out.push_str("index,line_idx,text,pinyin,tone,start_secs,end_secs,duration_secs,confidence,note_indices,note_count,is_melisma,primary_midi,start_midi,end_midi,note_delta_st,voiced_ratio,f0_mean_st,f0_median_st,f0_min_st,f0_max_st,f0_range_st,f0_slope_st_per_sec,prev_tone,tone_pair,melody_interval_st,melody_dir,phones");
     for i in 1..=10 {
         out.push_str(&format!(",f0_{i:02}"));
     }
@@ -352,6 +373,19 @@ pub fn write_csv(path: &Path, study: &StudyFile) -> Result<(), String> {
             opt_i32(row.melody_interval_st),
             csv_cell(row.melody_dir.as_deref().unwrap_or("")),
         );
+        let phones = row
+            .phones
+            .iter()
+            .map(|phone| {
+                format!(
+                    "{}:{:.3}-{:.3}",
+                    phone.label, phone.start_secs, phone.end_secs
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        line.push(',');
+        line.push_str(&csv_cell(&phones));
         for point in row.f0_contour_10pt {
             line.push(',');
             line.push_str(&opt_f64(point));
@@ -407,6 +441,20 @@ pub fn write_textgrid(path: &Path, study: &StudyFile, score: &ScoreFile) -> Resu
     let syllable_tier = align::cover_intervals(xmax, &syllables);
     let pinyin_tier = align::cover_intervals(xmax, &pinyin);
     let note_tier = align::cover_intervals(xmax, &notes);
+    let phones: Vec<(f64, f64, String)> = study
+        .syllables
+        .iter()
+        .flat_map(|row| {
+            row.phones.iter().map(|phone| {
+                (
+                    phone.start_secs,
+                    phone.end_secs,
+                    phone.label.clone(),
+                )
+            })
+        })
+        .collect();
+    let phone_tier = align::cover_intervals(xmax, &phones);
     align::write_textgrid(
         path,
         xmax,
@@ -414,6 +462,7 @@ pub fn write_textgrid(path: &Path, study: &StudyFile, score: &ScoreFile) -> Resu
             ("syllable", syllable_tier.as_slice()),
             ("pinyin_tone", pinyin_tier.as_slice()),
             ("note", note_tier.as_slice()),
+            ("phones", phone_tier.as_slice()),
         ],
     )
 }

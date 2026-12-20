@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Slice a vocal stem by lyric lines, run SOFA, and restore whole-track times.
 
-SOFA's Chinese dictionary expects space-separated toneless pinyin. This wrapper
-keeps the original characters and tone numbers, then writes align.json plus a
-merged TextGrid on the vocal stem's own timeline, which starts at 0.
+Chinese lines use the Mandarin model and toneless pinyin. English lines use the
+English model and dictionary words. This wrapper keeps the original characters
+or words, then writes align.json plus a merged TextGrid on the vocal stem's own
+timeline, which starts at 0.
 """
 
 from __future__ import annotations
@@ -21,8 +22,14 @@ PAD_SECS = 0.40
 SILENCE = {"", "sp", "ap", "sil", "pau", "<eps>", "eps", "br", "cl"}
 LRC_TIME = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 CJK = re.compile(r"[\u3400-\u9fff]")
+LATIN = re.compile(r"[A-Za-z]")
+EN_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 INVISIBLE = dict.fromkeys(map(ord, "\ufeff\u200b\u200c\u200d\u2060\u00a0"), None)
 CREDIT = re.compile(r"^(作词|作曲|词|曲|编曲|演唱|歌手|专辑|制作人|制作|监制|出品)[:：]")
+EN_CREDIT = re.compile(
+    r"^(lyrics?|music|composed|composer|written|arranged|arrangement|produced|producer|singer|artist|album|vocals?)\b.*[:：]",
+    re.I,
+)
 SPOKEN = re.compile(r"^白[:：]\s*")
 TITLE_LINE = re.compile(r"^.+\s+[-–—]\s+.+$")
 MIN_SLICE_SECS = 0.60
@@ -39,6 +46,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sofa-dir", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--dictionary", required=True)
+    parser.add_argument("--english-model", default="")
+    parser.add_argument("--english-dictionary", default="")
     parser.add_argument("--out-align", required=True)
     parser.add_argument("--out-textgrid", required=True)
     parser.add_argument("--work-dir", required=True)
@@ -95,12 +104,24 @@ def lyric_text_for_align(text: str) -> str | None:
     text = clean_lyric_body(text)
     if not text or (text.startswith("[") and text.endswith("]")):
         return None
-    if CREDIT.match(text) or TITLE_LINE.match(text):
+    if CREDIT.match(text) or EN_CREDIT.match(text) or TITLE_LINE.match(text):
         return None
     text = SPOKEN.sub("", text).strip()
-    if not text or not CJK.search(text):
+    if not text or not (CJK.search(text) or LATIN.search(text)):
         return None
     return text
+
+
+def leading_stamp_count(raw: str) -> int:
+    pos = 0
+    count = 0
+    while True:
+        match = LRC_TIME.match(raw, pos)
+        if not match:
+            break
+        count += 1
+        pos = match.end()
+    return count
 
 
 def parse_lyrics(text: str, duration: float, shift: float) -> list[dict]:
@@ -114,7 +135,10 @@ def parse_lyrics(text: str, duration: float, shift: float) -> list[dict]:
             continue
         if stamps:
             synced = True
-            for stamp in stamps:
+            # Leading tags repeat the same line. Timestamps between words are
+            # enhanced LRC and still describe one line, starting at the first tag.
+            use = stamps if leading_stamp_count(raw) == len(stamps) else stamps[:1]
+            for stamp in use:
                 minutes = int(stamp.group(1))
                 seconds = int(stamp.group(2))
                 frac = stamp.group(3) or "0"
@@ -189,6 +213,27 @@ def normalize_pinyin(token: str) -> str:
         .replace("lve", "lve")
         .replace("nve", "nve")
     )
+
+
+def line_language(text: str) -> str:
+    if CJK.search(text):
+        return "zh"
+    return "en"
+
+
+def english_tokens(text: str, dictionary: set[str]) -> list[dict]:
+    tokens = []
+    normalized = text.replace("’", "'").replace("‘", "'")
+    for match in EN_WORD.finditer(normalized):
+        shown = match.group(0)
+        lab = shown.lower()
+        if lab not in dictionary and lab.replace("'", "") in dictionary:
+            lab = lab.replace("'", "")
+        if lab not in dictionary:
+            log(f"dictionary miss: {shown}")
+            continue
+        tokens.append({"text": shown, "pinyin": "", "tone": None, "lab": lab})
+    return tokens
 
 
 def line_tokens(text: str, dictionary: set[str]) -> list[dict]:
@@ -297,10 +342,10 @@ def phones_inside(phones: list[dict], start: float, end: float, offset: float) -
     return found
 
 
-def run_sofa(args: argparse.Namespace, work: Path) -> None:
+def run_sofa(args: argparse.Namespace, work: Path, model: Path | None = None, dictionary: Path | None = None) -> None:
     sofa = Path(args.sofa_dir)
-    model = Path(args.model)
-    dictionary = Path(args.dictionary)
+    model = Path(args.model) if model is None else model
+    dictionary = Path(args.dictionary) if dictionary is None else dictionary
     if model.suffix.lower() == ".onnx":
         script = sofa / "onnx_infer.py"
         command = [
@@ -455,58 +500,81 @@ def main() -> None:
         shutil.rmtree(work)
     work.mkdir(parents=True)
     duration = wav_duration(vocals)
-    dictionary = load_dictionary(Path(args.dictionary))
+    zh_dictionary = load_dictionary(Path(args.dictionary))
+    english_dictionary_path = Path(args.english_dictionary) if args.english_dictionary else None
+    en_dictionary = load_dictionary(english_dictionary_path) if english_dictionary_path and english_dictionary_path.is_file() else set()
     segments = parse_lyrics(read_text(lyrics), duration, args.time_shift)
     bounds = padded_bounds(segments, duration)
-    prepared = []
+    prepared = {"zh": [], "en": []}
     for index, (segment, (start, end)) in enumerate(zip(segments, bounds)):
-        tokens = line_tokens(segment["text"], dictionary)
+        language = line_language(segment["text"])
+        if language == "en":
+            if not en_dictionary:
+                raise SystemExit("English lyrics need the English SOFA dictionary")
+            tokens = english_tokens(segment["text"], en_dictionary)
+        else:
+            tokens = line_tokens(segment["text"], zh_dictionary)
         if not tokens:
             log(f"skip empty line {index}")
             continue
         stem = f"line{index:03d}"
-        slice_wav(vocals, work / f"{stem}.wav", start, end)
-        (work / f"{stem}.lab").write_text(" ".join(token["lab"] for token in tokens) + "\n", encoding="utf-8")
-        prepared.append({"stem": stem, "offset": start, "line_idx": segment["line_idx"], "tokens": tokens})
-        log(f"{stem} {start:.3f}-{end:.3f} {' '.join(token['lab'] for token in tokens)}")
-    if not prepared:
+        folder = work / language
+        folder.mkdir(parents=True, exist_ok=True)
+        slice_wav(vocals, folder / f"{stem}.wav", start, end)
+        (folder / f"{stem}.lab").write_text(" ".join(token["lab"] for token in tokens) + "\n", encoding="utf-8")
+        prepared[language].append(
+            {"stem": stem, "offset": start, "line_idx": segment["line_idx"], "tokens": tokens, "folder": folder}
+        )
+        log(f"{language} {stem} {start:.3f}-{end:.3f} {' '.join(token['lab'] for token in tokens)}")
+    if not prepared["zh"] and not prepared["en"]:
         raise SystemExit("no lyric syllables to align")
+    if prepared["en"]:
+        english_model = Path(args.english_model) if args.english_model else None
+        if english_model is None or not english_model.is_file():
+            raise SystemExit("English lyrics need the English SOFA model")
     if args.prepare_only:
-        log(f"prepared {len(prepared)} segments")
+        log(f"prepared {len(prepared['zh']) + len(prepared['en'])} segments")
         return
 
-    run_sofa(args, work)
+    if prepared["zh"]:
+        run_sofa(args, work / "zh")
+    if prepared["en"]:
+        run_sofa(args, work / "en", Path(args.english_model), english_dictionary_path)
     syllables = []
-    for segment in prepared:
-        grid = work / "TextGrid" / f"{segment['stem']}.TextGrid"
-        if not grid.is_file():
-            log(f"skip {segment['stem']}: missing SOFA output")
-            continue
-        tiers = parse_textgrid(grid)
-        words = [item for item in tiers.get("words", []) if not is_silence(item["text"])]
-        phones = tiers.get("phones", [])
-        tokens = segment["tokens"]
-        if len(words) != len(tokens):
-            log(f"{segment['stem']}: SOFA words {len(words)} != lyrics {len(tokens)}")
-        count = min(len(words), len(tokens))
-        for index in range(count):
-            token = tokens[index]
-            word = words[index]
-            start = word["start"] + segment["offset"]
-            end = word["end"] + segment["offset"]
-            syllables.append(
-                {
-                    "index": len(syllables),
-                    "line_idx": segment["line_idx"],
-                    "text": token["text"],
-                    "pinyin": token["pinyin"],
-                    "tone": token["tone"],
-                    "start_secs": start,
-                    "end_secs": end,
-                    "confidence": None,
-                    "phones": phones_inside(phones, word["start"], word["end"], segment["offset"]),
-                }
-            )
+    for language in ("zh", "en"):
+        for segment in prepared[language]:
+            grid = segment["folder"] / "TextGrid" / f"{segment['stem']}.TextGrid"
+            if not grid.is_file():
+                log(f"skip {segment['stem']}: missing SOFA output")
+                continue
+            tiers = parse_textgrid(grid)
+            words = [item for item in tiers.get("words", []) if not is_silence(item["text"])]
+            phones = tiers.get("phones", [])
+            tokens = segment["tokens"]
+            if len(words) != len(tokens):
+                log(f"{segment['stem']}: SOFA words {len(words)} != lyrics {len(tokens)}")
+            count = min(len(words), len(tokens))
+            for index in range(count):
+                token = tokens[index]
+                word = words[index]
+                start = word["start"] + segment["offset"]
+                end = word["end"] + segment["offset"]
+                syllables.append(
+                    {
+                        "index": len(syllables),
+                        "line_idx": segment["line_idx"],
+                        "text": token["text"],
+                        "pinyin": token["pinyin"],
+                        "tone": token["tone"],
+                        "start_secs": start,
+                        "end_secs": end,
+                        "confidence": None,
+                        "phones": phones_inside(phones, word["start"], word["end"], segment["offset"]),
+                    }
+                )
+    syllables.sort(key=lambda item: (item["start_secs"], item["line_idx"], item["index"]))
+    for index, item in enumerate(syllables):
+        item["index"] = index
     if not syllables:
         raise SystemExit("SOFA returned no syllables")
     write_outputs(Path(args.out_align), Path(args.out_textgrid), syllables, duration)

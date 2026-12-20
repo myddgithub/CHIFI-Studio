@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import ssl
 import sys
 import urllib.request
 import zipfile
@@ -25,7 +26,34 @@ def download(url: str, dest: Path) -> None:
         done = min(block * block_size, total)
         log(f"{done * 100 // total}% {done}/{total}")
 
-    urllib.request.urlretrieve(url, dest, reporthook=report)
+    context = ssl.create_default_context()
+    try:
+        import certifi
+
+        context = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+    try:
+        with urllib.request.urlopen(url, context=context) as response, dest.open("wb") as out:
+            total = int(response.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = response.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                report(done, 1, total)
+    except Exception as exc:
+        log(f"download failed ({exc}); trying curl")
+        curl = shutil.which("curl") or shutil.which("curl.exe")
+        if not curl:
+            raise
+        import subprocess
+
+        completed = subprocess.run([curl, "-L", "--fail", "-o", str(dest), url])
+        if completed.returncode != 0:
+            raise SystemExit(f"curl download failed: {completed.returncode}") from exc
     log(f"saved {dest} ({dest.stat().st_size} bytes)")
 
 
@@ -60,8 +88,27 @@ def find_ckpt(root: Path) -> Path | None:
     return matches[0] if matches else None
 
 
+def find_mandarin_ckpt(sofa_dir: Path) -> Path | None:
+    roots = [sofa_dir / "ckpt", sofa_dir]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*.ckpt")):
+            if "tgm_en" not in str(path).lower():
+                return path
+    return None
+
+
+def english_ckpt(sofa_dir: Path) -> Path:
+    return sofa_dir / "ckpt" / "tgm_en_v100" / "model.ckpt"
+
+
+def english_dictionary(sofa_dir: Path) -> Path:
+    return sofa_dir / "dictionary" / "english.txt"
+
+
 def install_model(url: str, sofa_dir: Path, work: Path) -> None:
-    existing = find_ckpt(sofa_dir / "ckpt") or find_ckpt(sofa_dir)
+    existing = find_mandarin_ckpt(sofa_dir)
     if existing is not None:
         log(f"SOFA model already present: {existing}")
         return
@@ -81,9 +128,34 @@ def install_model(url: str, sofa_dir: Path, work: Path) -> None:
     log(f"installed SOFA model to {target}")
 
 
+def install_english(url: str, sofa_dir: Path, work: Path) -> None:
+    target = english_ckpt(sofa_dir)
+    dictionary = english_dictionary(sofa_dir)
+    if target.is_file() and dictionary.is_file():
+        log(f"English SOFA model already present: {target}")
+        return
+    zip_path = work / "sofa-english.zip"
+    unpack = work / "sofa-english"
+    if unpack.exists():
+        shutil.rmtree(unpack)
+    download(url, zip_path)
+    extract(zip_path, unpack)
+    ckpt = find_ckpt(unpack)
+    if ckpt is None:
+        raise SystemExit("English model archive did not contain a .ckpt file")
+    dicts = sorted(unpack.rglob("dict.txt"))
+    if not dicts:
+        raise SystemExit("English model archive did not contain dict.txt")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dictionary.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ckpt, target)
+    shutil.copy2(dicts[0], dictionary)
+    log(f"installed English SOFA model to {target}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--kind", choices=("source", "model"), required=True)
+    parser.add_argument("--kind", choices=("source", "model", "english"), required=True)
     parser.add_argument("--url", required=True)
     parser.add_argument("--sofa-dir", required=True)
     parser.add_argument("--work-dir", required=True)
@@ -93,6 +165,8 @@ def main() -> None:
     work.mkdir(parents=True, exist_ok=True)
     if args.kind == "source":
         install_source(args.url, sofa_dir, work)
+    elif args.kind == "english":
+        install_english(args.url, sofa_dir, work)
     else:
         install_model(args.url, sofa_dir, work)
 

@@ -711,7 +711,7 @@ impl HiFiApp {
                             "Above and Below choose 0 to 4 ledger lines separately.",
                             "Right-click the staff to open it in a separate window. The height stays the same, the width starts at 75% of the screen, and the window can be resized.",
                             "After selecting a range on the staff, right-click to delete the pitch curve in that range, show only the selection, or clear the selection.",
-                            "After an alignment is loaded, each character is drawn under the staff at its aligned time. A character held across several notes gets a continuation line. Pinyin with tone numbers, such as xiao3, can be shown as well.",
+                            "After an alignment is loaded, each character or English word is drawn under the staff at its aligned time. An English word is also split into phonemes, and each phoneme is drawn at its own aligned time. A syllable held across several notes gets a continuation line. Chinese lyrics can also show pinyin with tone numbers, such as xiao3.",
                             "Alignment skips an ID tag, the song title, and credit lines such as lyricist and composer. A syllable squeezed almost to nothing is moved apart from the next character so the two glyphs do not overlap on the staff.",
                         ],
                     ),
@@ -721,8 +721,8 @@ impl HiFiApp {
                             "Save score analyzes the whole track and writes pitch, notes and key beside the audio. When a vocal stem exists, it analyzes pure vocals.wav.",
                             "The next open loads that score. Click a note to move it down a semitone, up a semitone, or restore the detected pitch.",
                             "Import alignment reads a Praat TextGrid or align.json. Empty intervals and SP/AP are skipped.",
-                            "Align lyrics force-aligns the current lyrics to pure vocals and writes align.json plus a TextGrid. Separate vocals first. If SOFA is missing, Install / repair SOFA downloads the code and the Mandarin singing model. It reuses the separation environment, and keeps an existing CUDA PyTorch.",
-                            "Export study data writes per-syllable CSV, JSON and TextGrid beside the audio. It needs a saved score and an alignment.",
+                            "Align lyrics force-aligns the current lyrics to pure vocals and writes align.json plus a TextGrid. Chinese lyrics use the Mandarin model. English lyrics use the English model. A song with both languages aligns each line with the matching model. Separate vocals first. If SOFA or a needed model is missing, Install / repair SOFA downloads the code, the Mandarin model, and the English model. It reuses the separation environment, and keeps an existing CUDA PyTorch.",
+                            "Export study data writes CSV, JSON and TextGrid beside the audio, one row per character or English word. It needs a saved score and an alignment. Open the CSV in Excel. MIDI pitch 69 is A4. English words also include each phoneme time.",
                             "Export staff writes a white page with black ink beside the audio and opens it in the browser.",
                             "Each exported row is 5 to 20 seconds. Row height, note size, time-scale size and lyric size can be adjusted separately. Lyric size defaults to 11.",
                             "The exported page can hide note names, hide solfège, or hide both.",
@@ -757,7 +757,7 @@ impl HiFiApp {
                             "Timed lyrics highlight line by line. Enhanced LRC with word times highlights the current word.",
                             "Automatic search checks local LRC, LRCLIB, NetEase, QQ Music, Kugou, Kuwo and lyrics.ovh.",
                             "Right-click the lyrics to choose a source. A successful search is saved beside the audio as LRC.",
-                            "Manual search lets you type a title and artist and choose a source, even after lyrics are already loaded.",
+                            "Search lyrics lets you type a title and artist and choose a source, even after lyrics are already loaded.",
                             "If no lyrics are found, the lyric area shows the current output sample rate.",
                             "±0.5 s shifts the timing; right-click those buttons for ±0.1 s. A− / A+ sets the font size from 12 to 36.",
                         ],
@@ -879,7 +879,7 @@ impl HiFiApp {
                             "「上加线」「下加线」可分别选择 0 到 4 条。",
                             "右键五线谱可单独窗口显示。高度保持不变，宽度先到屏幕的 75%，之后可以调整宽高。",
                             "在五线谱上拖出选区后，右键可删除该区域的音高曲线、只显示选中区域，或清除选区。",
-                            "读入对齐后，五线谱下方按时间显示每个字。一字多音时字后画延音线。也可再显示拼音和声调，例如 xiao3。",
+                            "读入对齐后，五线谱下方按时间显示每个字或英语单词。英语单词会再拆成音素，每个音素按自己的对齐时间显示。一字多音时后面画延音线。中文还可再显示拼音和声调，例如 xiao3。",
                             "对齐会跳过歌词开头的编号、歌名，以及词、曲等署名。被压成极短的字会和下一个字拉开，避免谱面上两个字叠在一起。",
                         ],
                     ),
@@ -889,8 +889,8 @@ impl HiFiApp {
                             "「保存曲谱」分析整首，把音高、音符和调性写到音频旁边。有分离人声时，按纯人声 vocals.wav 分析。",
                             "下次打开会读回这份曲谱。点某个音，可降半音、升半音或恢复原音。",
                             "「导入对齐」读取 Praat TextGrid 或 align.json。空区间和 SP/AP 会跳过。",
-                            "「SOFA 对齐歌词」用纯人声和当前歌词做强制对齐，生成 align.json 和 TextGrid。需要先分离人声。尚未安装时，「安装 / 修复 SOFA」会下载 SOFA 和普通话歌唱模型，并复用已有的分离环境；已有 CUDA 版 PyTorch 时直接用 GPU。",
-                            "「导出研究数据」按音节写出 CSV、JSON 和 TextGrid，写到音频旁边。需要已保存的曲谱和对齐。",
+                            "「SOFA 对齐歌词」用纯人声和当前歌词做强制对齐，生成 align.json 和 TextGrid。中文歌词用普通话模型，英语歌词用英语模型。同一首歌里两种语言都有时，各行用对应的模型。需要先分离人声。尚未安装或缺少模型时，「安装 / 修复 SOFA」会下载 SOFA、普通话模型和英语模型，并复用已有的分离环境；已有 CUDA 版 PyTorch 时直接用 GPU。",
+                            "「导出研究数据」按字或英语词写出 CSV、JSON 和 TextGrid，写到音频旁边。需要已保存的曲谱和对齐。CSV 可用 Excel 打开。MIDI 音高里 69 是 A4。英语词还带每个音素的时间。",
                             "「导出五线谱」在音频旁边写出白底黑字的页面，并用浏览器打开。",
                             "导出的每一行是 5 到 20 秒。行高、音名字号、时间刻度字号和歌词字号都可以分开调。歌词字号默认 11。",
                             "导出页可以不显示音名、不显示唱名，或两个都不显示。",
@@ -925,7 +925,7 @@ impl HiFiApp {
                             "带时间的歌词逐行高亮。带逐词时间的增强 LRC 会高亮当前词。",
                             "自动模式会查本地 LRC、LRCLIB、网易云、QQ 音乐、酷狗、酷我和 lyrics.ovh。",
                             "右键歌词可指定来源。查找成功后会在音频旁边保存为 LRC。",
-                            "「自主检索」可填写标题和艺人，并选择来源。已有本地或在线歌词时也可以再查。",
+                            "「自主搜词」可填写标题和艺人，并选择来源。已有本地或在线歌词时也可以再查。",
                             "找不到歌词时，歌词区显示当前输出采样率。",
                             "±0.5 秒调整时间轴，右键这两个按钮则是 ±0.1 秒。A− / A+ 把字号调到 12–36。",
                         ],
@@ -2425,6 +2425,7 @@ impl HiFiApp {
         let tr = self.tr();
         let mut open = true;
         let mut search = false;
+        let mut close = false;
         egui::Window::new(tr.t("lyrics_manual_title"))
             .collapsible(false)
             .resizable(false)
@@ -2462,11 +2463,16 @@ impl HiFiApp {
                         }
                     });
                 ui.add_space(6.0);
-                if ui.button(tr.t("lyrics_manual_go")).clicked() {
-                    search = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button(tr.t("lyrics_manual_go")).clicked() {
+                        search = true;
+                    }
+                    if ui.button(tr.t("lyrics_manual_close")).clicked() {
+                        close = true;
+                    }
+                });
             });
-        if !open {
+        if !open || close {
             self.lyrics_manual_open = false;
         }
         if search {
@@ -6343,6 +6349,11 @@ impl HiFiApp {
             self.score_status = self.tr().t("sofa_need_lyrics");
             return;
         };
+        if align::lyrics_need_english(&lyrics_path) && !align::english_ready(&self.aligner.sofa_dir) {
+            self.open_sofa_install(true);
+            self.score_status = self.tr().t("sofa_need_english");
+            return;
+        }
         let Some(out_align) = self.align_path.clone().or_else(|| align::align_path(&audio, stem.as_deref()))
         else {
             self.score_status = self.tr().t("sofa_need_lyrics");
@@ -6391,7 +6402,8 @@ impl HiFiApp {
                     1 => self.tr().t("sofa_step_deps"),
                     2 => self.tr().t("sofa_step_torch"),
                     3 => self.tr().t("sofa_step_code"),
-                    _ => self.tr().t("sofa_step_model"),
+                    4 => self.tr().t("sofa_step_model"),
+                    _ => self.tr().t("sofa_step_english"),
                 };
                 self.score_status = if last_line.is_empty() {
                     format!("{} {step}", self.tr().t("sofa_install_running"))
@@ -13151,8 +13163,9 @@ fn draw_staff_band(
     });
     let jianpu_active = show_jianpu && jianpu_ref_pc.is_some();
     let lyric_on = show_lyrics && align.is_some_and(|align| align.has_syllables());
+    let phone_row = align.is_some_and(|align| align.has_english_phones());
     let lyric_h = if lyric_on {
-        if show_pinyin_tone { 28.0 } else { 18.0 }
+        if show_pinyin_tone || phone_row { 28.0 } else { 18.0 }
     } else {
         0.0
     };
@@ -13526,7 +13539,8 @@ fn draw_staff_band(
 
     if lyric_on {
         if let Some(align) = align {
-            let lyric_y = rect.bottom() - if show_pinyin_tone { 18.0 } else { 10.0 };
+            let second_row = show_pinyin_tone || phone_row;
+            let lyric_y = rect.bottom() - if second_row { 18.0 } else { 10.0 };
             let page_end = page_start + page_secs.max(0.05);
             let mut last_lyric_right = f32::NEG_INFINITY;
             for syllable in &align.syllables {
@@ -13539,11 +13553,21 @@ fn draw_staff_band(
                 let x_end = plot.left()
                     + ((end.min(page_end) - page_start) / page_secs.max(0.05)) as f32
                         * plot.width();
+                let glyph_w = ui.fonts(|fonts| {
+                    fonts
+                        .layout_no_wrap(
+                            syllable.text.clone(),
+                            egui::FontId::proportional(13.0),
+                            egui::Color32::WHITE,
+                        )
+                        .rect
+                        .width()
+                });
                 if start >= page_start {
                     if x < last_lyric_right + 1.0 {
                         x = last_lyric_right + 1.0;
                     }
-                    last_lyric_right = x + 14.0;
+                    last_lyric_right = x + glyph_w;
                     painter.text(
                         egui::pos2(x, lyric_y),
                         egui::Align2::LEFT_CENTER,
@@ -13553,14 +13577,14 @@ fn draw_staff_band(
                     );
                 }
                 let hold_end = (x_end - 8.0).min(plot.right());
-                if start >= page_start && end - start >= 0.55 && hold_end > x + 16.0 {
+                if start >= page_start && end - start >= 0.55 && hold_end > x + glyph_w + 2.0 {
                     painter.hline(
-                        (x + 14.0)..=hold_end,
+                        (x + glyph_w)..=hold_end,
                         lyric_y,
                         egui::Stroke::new(1.0_f32, theme::TEXT_DIM()),
                     );
                 }
-                if show_pinyin_tone {
+                if show_pinyin_tone && syllable.shows_pinyin() {
                     painter.text(
                         egui::pos2(x, rect.bottom() - 6.0),
                         egui::Align2::LEFT_CENTER,
@@ -13568,6 +13592,47 @@ fn draw_staff_band(
                         egui::FontId::proportional(10.0),
                         theme::TEXT_DIM(),
                     );
+                }
+            }
+            if phone_row {
+                let mut last_phone_right = f32::NEG_INFINITY;
+                for syllable in &align.syllables {
+                    if syllable.shows_pinyin() {
+                        continue;
+                    }
+                    for phone in &syllable.phones {
+                        let label = phone.label.trim();
+                        if label.is_empty() {
+                            continue;
+                        }
+                        let (start, end) = align.phone_time(phone);
+                        if end < page_start || start >= page_end || start < page_start {
+                            continue;
+                        }
+                        let mut x = plot.left()
+                            + ((start - page_start) / page_secs.max(0.05)) as f32 * plot.width();
+                        let phone_w = ui.fonts(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    label.to_owned(),
+                                    egui::FontId::proportional(10.0),
+                                    egui::Color32::WHITE,
+                                )
+                                .rect
+                                .width()
+                        });
+                        if x < last_phone_right + 1.0 {
+                            x = last_phone_right + 1.0;
+                        }
+                        last_phone_right = x + phone_w;
+                        painter.text(
+                            egui::pos2(x, rect.bottom() - 6.0),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::proportional(10.0),
+                            theme::TEXT_DIM(),
+                        );
+                    }
                 }
             }
         }

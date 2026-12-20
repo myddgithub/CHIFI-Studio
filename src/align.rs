@@ -82,6 +82,24 @@ impl AlignFile {
             syllable.end_secs + self.offset_secs,
         )
     }
+
+    pub fn phone_time(&self, phone: &AlignedPhone) -> (f64, f64) {
+        (
+            phone.start_secs + self.offset_secs,
+            phone.end_secs + self.offset_secs,
+        )
+    }
+
+    /// English words keep their phoneme times. Chinese syllables use the pinyin row instead.
+    pub fn has_english_phones(&self) -> bool {
+        self.syllables.iter().any(|syllable| {
+            !syllable.shows_pinyin()
+                && syllable
+                    .phones
+                    .iter()
+                    .any(|phone| !phone.label.trim().is_empty())
+        })
+    }
 }
 
 /// SOFA sometimes collapses a syllable to a few milliseconds, so the next
@@ -127,6 +145,24 @@ impl AlignedSyllable {
             _ => self.text.clone(),
         }
     }
+
+    /// Chinese syllables can show a pinyin row. English words already are the lyric.
+    pub fn shows_pinyin(&self) -> bool {
+        self.tone.is_some()
+            || self
+                .text
+                .chars()
+                .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch))
+    }
+}
+
+/// Width of one staff lyric label. Chinese characters stay about one em; English words grow with the letters.
+pub fn lyric_label_width(text: &str, font: f32) -> f32 {
+    let mut width = 0.0;
+    for ch in text.chars() {
+        width += if ch.is_ascii() { font * 0.62 } else { font * 1.05 };
+    }
+    width.max(font * 0.7)
 }
 
 pub fn align_path(audio_path: &Path, sidecar_stem: Option<&str>) -> Option<PathBuf> {
@@ -713,7 +749,7 @@ impl AlignSettings {
                 self.sofa_dir = bundled;
             }
         }
-        if !self.model_path.is_file() {
+        if !self.model_path.is_file() || is_english_model(&self.model_path) {
             if let Some(model) = find_sofa_model(&self.sofa_dir) {
                 self.model_path = model;
             }
@@ -747,6 +783,54 @@ fn is_sofa_model(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ckpt") || ext.eq_ignore_ascii_case("onnx"))
 }
 
+fn is_english_model(path: &Path) -> bool {
+    path.to_string_lossy().to_ascii_lowercase().contains("tgm_en")
+}
+
+pub fn english_model_path(sofa_dir: &Path) -> PathBuf {
+    sofa_dir.join("ckpt").join("tgm_en_v100").join("model.ckpt")
+}
+
+pub fn english_dictionary_path(sofa_dir: &Path) -> PathBuf {
+    sofa_dir.join("dictionary").join("english.txt")
+}
+
+pub fn english_ready(sofa_dir: &Path) -> bool {
+    english_model_path(sofa_dir).is_file() && english_dictionary_path(sofa_dir).is_file()
+}
+
+/// True when any kept lyric line is English rather than Chinese.
+pub fn lyrics_need_english(path: &Path) -> bool {
+    let Ok(text) = read_text_file(path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let body: String = line
+            .chars()
+            .filter(|ch| *ch != '\u{feff}')
+            .collect::<String>();
+        let mut rest = body.as_str();
+        while rest.starts_with('[') {
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            rest = rest[end + 1..].trim_start();
+        }
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("lyrics")
+            || lower.starts_with("music")
+            || lower.starts_with("written")
+            || lower.starts_with("composed")
+            || lower.starts_with("arranged")
+        {
+            return false;
+        }
+        let has_latin = rest.chars().any(|ch| ch.is_ascii_alphabetic());
+        let has_cjk = rest.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch));
+        has_latin && !has_cjk
+    })
+}
+
 fn find_sofa_model(sofa_dir: &Path) -> Option<PathBuf> {
     let mut dirs = vec![sofa_dir.to_path_buf(), sofa_dir.join("ckpt")];
     if let Some(parent) = sofa_dir.parent() {
@@ -759,11 +843,16 @@ fn find_sofa_model(sofa_dir: &Path) -> Option<PathBuf> {
         let mut models = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if is_sofa_model(&path) {
+            if is_sofa_model(&path) && !is_english_model(&path) {
                 models.push(path);
             } else if path.is_dir() {
                 if let Ok(children) = std::fs::read_dir(&path) {
-                    models.extend(children.flatten().map(|child| child.path()).filter(|child| is_sofa_model(child)));
+                    models.extend(
+                        children
+                            .flatten()
+                            .map(|child| child.path())
+                            .filter(|child| is_sofa_model(child) && !is_english_model(child)),
+                    );
                 }
             }
         }
@@ -823,6 +912,10 @@ impl RunningAlign {
             .arg(&request.settings.model_path)
             .arg("--dictionary")
             .arg(request.settings.dictionary())
+            .arg("--english-model")
+            .arg(english_model_path(&request.settings.sofa_dir))
+            .arg("--english-dictionary")
+            .arg(english_dictionary_path(&request.settings.sofa_dir))
             .arg("--out-align")
             .arg(&request.out_align)
             .arg("--out-textgrid")
@@ -947,6 +1040,8 @@ const SOFA_FETCH: &str = include_str!("../scripts/fetch_sofa.py");
 const SOFA_SOURCE_URL: &str = "https://github.com/qiuqiao/SOFA/archive/refs/heads/main.zip";
 const SOFA_MODEL_URL: &str =
     "https://github.com/qiuqiao/SOFA/releases/download/v1.0.1/pretrained_mandarin_singing.zip";
+const SOFA_ENGLISH_URL: &str =
+    "https://github.com/spicytigermeat/LabelMakr/releases/download/tgm_en_v100/tgm_en_v100.zip";
 const SOFA_IMPORTS: &str = "import click,einops,h5py,librosa,lightning,matplotlib,numpy,yaml,tqdm,textgrid,chardet,numba,pandas,pypinyin,torch";
 
 /// True when the chosen Python can import the packages SOFA inference needs.
@@ -974,7 +1069,7 @@ fn python_cuda_ok(python: &Path) -> bool {
 /// when Demucs already installed it.
 pub struct SofaInstaller {
     pub started: Instant,
-    /// 0 = venv, 1 = packages, 2 = PyTorch, 3 = SOFA source, 4 = model.
+    /// 0 = venv, 1 = packages, 2 = PyTorch, 3 = SOFA source, 4 = Mandarin model, 5 = English model.
     pub step: u8,
     pub last_line: String,
     child: Arc<Mutex<Option<std::process::Child>>>,
@@ -1119,6 +1214,7 @@ fn install_sofa_steps(
             "numba",
             "pandas",
             "pypinyin",
+            "certifi",
         ]);
         run_sofa_step(cmd, slot, cancel, tx)?;
     } else {
@@ -1165,9 +1261,21 @@ fn install_sofa_steps(
         .arg(&work);
     run_sofa_step(cmd, slot, cancel, tx)?;
 
+    let _ = tx.send(SofaInstallEvent::Step(5));
+    let mut cmd = crate::separate::hidden(Command::new(&py));
+    cmd.arg(&script)
+        .args(["--kind", "english", "--url", SOFA_ENGLISH_URL, "--sofa-dir"])
+        .arg(&sofa_dir)
+        .arg("--work-dir")
+        .arg(&work);
+    run_sofa_step(cmd, slot, cancel, tx)?;
+
     let mut settings = AlignSettings::default();
     settings.discover();
     settings.ready()?;
+    if !english_ready(&sofa_dir) {
+        return Err("English SOFA model is still missing after install".into());
+    }
     if !deps_ready(&settings.python()) {
         return Err("SOFA Python packages are still missing after install".into());
     }
@@ -1309,6 +1417,25 @@ item []:
         assert_eq!(align.syllables[0].tone, Some(3));
         assert_eq!(align.syllables[1].text, "城");
         assert_eq!(align.syllables[1].tone, Some(2));
+    }
+
+    #[test]
+    fn english_lyric_lines_are_detected() {
+        let dir = std::env::temp_dir().join("chifi-english-lyrics-test.lrc");
+        std::fs::write(
+            &dir,
+            "[00:13.39]When I find myself\n[00:17.35]Mother Mary comes to me\n",
+        )
+        .unwrap();
+        assert!(lyrics_need_english(&dir));
+        std::fs::write(&dir, "[00:21.89]好花不常开\n").unwrap();
+        assert!(!lyrics_need_english(&dir));
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn english_words_are_wider_than_one_chinese_character() {
+        assert!(lyric_label_width("myself", 11.0) > lyric_label_width("好", 11.0));
     }
 
     #[test]

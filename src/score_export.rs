@@ -385,7 +385,9 @@ pub fn render_html_aligned(
             let mut start = 0.0;
             let mut page_h = page_height(height);
             if opts.show_lyrics && align.is_some_and(|align| align.has_syllables()) {
-                page_h += lyric_lane_height(lyric_font, opts.show_pinyin_tone);
+                let second_row = opts.show_pinyin_tone
+                    || align.is_some_and(|align| align.has_english_phones());
+                page_h += lyric_lane_height(lyric_font, second_row);
             }
             while start < duration - 0.001 {
                 body.push_str("<figure class=\"row\">\n");
@@ -692,7 +694,9 @@ fn render_page(
     let lyric_on = opts.show_lyrics && align.is_some_and(|align| align.has_syllables());
     let lyric_font = resolved_lyric_font(opts);
     let lyric_h = if lyric_on {
-        lyric_lane_height(lyric_font, opts.show_pinyin_tone)
+        let second_row =
+            opts.show_pinyin_tone || align.is_some_and(|align| align.has_english_phones());
+        lyric_lane_height(lyric_font, second_row)
     } else {
         0.0
     };
@@ -1009,7 +1013,7 @@ fn push_lyrics(
         }
         let mut x = plot_left + ((syl_start - start_secs) / row_secs) as f32 * plot_w;
         let x_end = plot_left + ((syl_end.min(end_secs) - start_secs) / row_secs) as f32 * plot_w;
-        let glyph_w = lyric_font * 1.05;
+        let glyph_w = crate::align::lyric_label_width(&syllable.text, lyric_font);
         if x < last_lyric_right + 1.0 {
             x = last_lyric_right + 1.0;
         }
@@ -1020,17 +1024,44 @@ fn push_lyrics(
             xml_escape(&syllable.text)
         ));
         let hold_end = if x_end > x + 18.0 { x_end - 8.0 } else { x_end };
-        if melisma && hold_end > x + hold_dx + 2.0 {
+        let hold_start = x + glyph_w.max(hold_dx);
+        if melisma && hold_end > hold_start + 2.0 {
             svg.push_str(&format!(
-                "<line class=\"lyric-hold\" x1=\"{:.1}\" x2=\"{hold_end:.1}\" y1=\"{hold_y:.1}\" y2=\"{hold_y:.1}\" stroke=\"{INK}\" stroke-width=\"1\"/>\n",
-                x + hold_dx
+                "<line class=\"lyric-hold\" x1=\"{hold_start:.1}\" x2=\"{hold_end:.1}\" y1=\"{hold_y:.1}\" y2=\"{hold_y:.1}\" stroke=\"{INK}\" stroke-width=\"1\"/>\n",
             ));
         }
-        if show_pinyin {
+        if show_pinyin && syllable.shows_pinyin() {
             svg.push_str(&format!(
                 "<text class=\"lyric-py\" x=\"{x:.1}\" y=\"{:.1}\" fill=\"{INK_DIM}\" font-size=\"{py_font:.1}\" font-family=\"Consolas,monospace\">{}</text>\n",
                 lyric_y + py_font + 1.0,
                 xml_escape(&syllable.pinyin_tone())
+            ));
+        }
+    }
+    let mut last_phone_right = f32::NEG_INFINITY;
+    for syllable in &align.syllables {
+        if syllable.shows_pinyin() {
+            continue;
+        }
+        for phone in &syllable.phones {
+            let label = phone.label.trim();
+            if label.is_empty() {
+                continue;
+            }
+            let (phone_start, phone_end) = align.phone_time(phone);
+            if phone_end < start_secs || phone_start >= end_secs || phone_start < start_secs {
+                continue;
+            }
+            let mut x = plot_left + ((phone_start - start_secs) / row_secs) as f32 * plot_w;
+            let phone_w = crate::align::lyric_label_width(label, py_font);
+            if x < last_phone_right + 1.0 {
+                x = last_phone_right + 1.0;
+            }
+            last_phone_right = x + phone_w;
+            svg.push_str(&format!(
+                "<text class=\"lyric-phone\" x=\"{x:.1}\" y=\"{:.1}\" fill=\"{INK_DIM}\" font-size=\"{py_font:.1}\" font-family=\"Consolas,monospace\">{}</text>\n",
+                lyric_y + py_font + 1.0,
+                xml_escape(label)
             ));
         }
     }
@@ -1328,5 +1359,50 @@ mod tests {
         assert!(both_row.contains("stroke-width=\"0.60\""));
         assert_eq!(above_row.matches("stroke-dasharray").count(), 1);
         assert!(above_only.matches("stroke-dasharray").count() < both.matches("stroke-dasharray").count());
+    }
+
+    #[test]
+    fn english_export_draws_each_phoneme_under_the_word() {
+        let align = crate::align::AlignFile {
+            syllables: vec![crate::align::AlignedSyllable {
+                text: "When".into(),
+                start_secs: 0.4,
+                end_secs: 0.9,
+                phones: vec![
+                    crate::align::AlignedPhone {
+                        label: "w".into(),
+                        start_secs: 0.40,
+                        end_secs: 0.55,
+                    },
+                    crate::align::AlignedPhone {
+                        label: "eh".into(),
+                        start_secs: 0.55,
+                        end_secs: 0.72,
+                    },
+                    crate::align::AlignedPhone {
+                        label: "n".into(),
+                        start_secs: 0.72,
+                        end_secs: 0.90,
+                    },
+                ],
+                ..crate::align::AlignedSyllable::default()
+            }],
+            ..crate::align::AlignFile::default()
+        };
+        let html = render_html_aligned(
+            &sample_score(),
+            &StaffExport {
+                show_lyrics: true,
+                show_pinyin_tone: false,
+                row_secs: 5,
+                ..StaffExport::default()
+            },
+            Some(&align),
+        );
+        assert!(html.contains(">When</text>"));
+        assert!(html.contains("class=\"lyric-phone\""));
+        assert!(html.contains(">w</text>"));
+        assert!(html.contains(">eh</text>"));
+        assert!(html.contains(">n</text>"));
     }
 }
