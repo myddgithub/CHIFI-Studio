@@ -26,10 +26,23 @@ LATIN = re.compile(r"[A-Za-z]")
 EN_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 INVISIBLE = dict.fromkeys(map(ord, "\ufeff\u200b\u200c\u200d\u2060\u00a0"), None)
 CREDIT = re.compile(r"^(作词|作曲|词|曲|编曲|演唱|歌手|专辑|制作人|制作|监制|出品)[:：]")
-EN_CREDIT = re.compile(
-    r"^(lyrics?|music|composed|composer|written|arranged|arrangement|produced|producer|singer|artist|album|vocals?)\b.*[:：]",
-    re.I,
-)
+EN_CREDIT_HEADS = {
+    "lyric",
+    "lyrics",
+    "music",
+    "composed",
+    "composer",
+    "written",
+    "arranged",
+    "arrangement",
+    "produced",
+    "producer",
+    "singer",
+    "artist",
+    "album",
+    "vocal",
+    "vocals",
+}
 SPOKEN = re.compile(r"^白[:：]\s*")
 TITLE_LINE = re.compile(r"^.+\s+[-–—]\s+.+$")
 MIN_SLICE_SECS = 0.60
@@ -99,12 +112,32 @@ def clean_lyric_body(text: str) -> str:
     return text
 
 
+def is_credit_line(text: str) -> bool:
+    """Credit lines such as "Written by ..." or "Lyrics: ...". Matches src/align.rs."""
+    lower = text.strip().lower()
+    head = re.match(r"[a-z]+", lower)
+    if head is None or head.group(0) not in EN_CREDIT_HEADS:
+        return False
+    rest = lower[head.end() :].lstrip(" \t")
+    if rest.startswith((":", "：")):
+        return True
+    while True:
+        rest = rest.lstrip(" \t")
+        if re.match(r"by\b", rest):
+            return True
+        # "Music and Lyrics by ..." keeps adding words before the "by".
+        tail = re.match(r"and\s+[a-z]+", rest)
+        if tail is None:
+            return False
+        rest = rest[tail.end() :]
+
+
 def lyric_text_for_align(text: str) -> str | None:
     """Keep sung or spoken words. Drop LRC headers, credits, and title cards."""
     text = clean_lyric_body(text)
     if not text or (text.startswith("[") and text.endswith("]")):
         return None
-    if CREDIT.match(text) or EN_CREDIT.match(text) or TITLE_LINE.match(text):
+    if CREDIT.match(text) or is_credit_line(text) or TITLE_LINE.match(text):
         return None
     text = SPOKEN.sub("", text).strip()
     if not text or not (CJK.search(text) or LATIN.search(text)):
@@ -419,8 +452,45 @@ def repair_collapsed_syllables(syllables: list[dict]) -> None:
         syllable["end_secs"] = max(end, start)
 
 
+def fit_phones_to_word(syllable: dict) -> None:
+    """Scale a word's phoneme times into the word bounds.
+
+    SOFA writes the word tier and the phone tier separately, so a phone can
+    start a little before its word or end after it. Scaling keeps every phone
+    inside the word, in order, without dropping any.
+    """
+    phones = syllable["phones"]
+    if not phones:
+        return
+    start = float(syllable["start_secs"])
+    end = float(syllable["end_secs"])
+    lo = min(float(phone["start_secs"]) for phone in phones)
+    hi = max(float(phone["end_secs"]) for phone in phones)
+    if lo >= start - 1e-9 and hi <= end + 1e-9:
+        return
+    span = hi - lo
+    target = end - start
+    if span <= 1e-9 or target <= 1e-9:
+        for index, phone in enumerate(phones):
+            step = target / max(len(phones), 1)
+            phone["start_secs"] = start + step * index
+            phone["end_secs"] = start + step * (index + 1)
+        return
+    scale = target / span
+    for phone in phones:
+        phone["start_secs"] = start + (float(phone["start_secs"]) - lo) * scale
+        phone["end_secs"] = start + (float(phone["end_secs"]) - lo) * scale
+    phones[-1]["end_secs"] = end
+
+
+def fit_all_phones_to_words(syllables: list[dict]) -> None:
+    for syllable in syllables:
+        fit_phones_to_word(syllable)
+
+
 def write_outputs(path_align: Path, path_grid: Path, syllables: list[dict], duration: float) -> None:
     repair_collapsed_syllables(syllables)
+    fit_all_phones_to_words(syllables)
     align = {
         "version": 1,
         "source_stem": "vocals",
@@ -434,10 +504,14 @@ def write_outputs(path_align: Path, path_grid: Path, syllables: list[dict], dura
         covered = []
         cursor = 0.0
         for start, end, label in items:
+            start = max(start, cursor)
+            end = max(end, start)
+            if end <= cursor:
+                continue
             if start > cursor + 1e-4:
                 covered.append((cursor, start, ""))
-            covered.append((start, max(end, start), label))
-            cursor = max(cursor, end)
+            covered.append((start, end, label))
+            cursor = end
         if duration > cursor + 1e-4:
             covered.append((cursor, duration, ""))
         lines = [

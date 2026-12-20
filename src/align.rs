@@ -795,8 +795,75 @@ pub fn english_dictionary_path(sofa_dir: &Path) -> PathBuf {
     sofa_dir.join("dictionary").join("english.txt")
 }
 
+/// The English model and dictionary are installed into the app data folder, so
+/// a custom SOFA folder still finds them there. Returns the first complete pair.
+pub fn english_paths(sofa_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let bundled = crate::persist::data_dir().join("SOFA");
+    let mut dirs = vec![sofa_dir.to_path_buf()];
+    if bundled != sofa_dir {
+        dirs.push(bundled);
+    }
+    dirs.into_iter()
+        .map(|dir| (english_model_path(&dir), english_dictionary_path(&dir)))
+        .find(|(model, dictionary)| model.is_file() && dictionary.is_file())
+}
+
 pub fn english_ready(sofa_dir: &Path) -> bool {
-    english_model_path(sofa_dir).is_file() && english_dictionary_path(sofa_dir).is_file()
+    english_paths(sofa_dir).is_some()
+}
+
+/// Credit heads such as "written by" or "lyrics:". Kept in sync with
+/// `EN_CREDIT_HEADS` in `scripts/sofa_align.py`.
+const EN_CREDIT_HEADS: &[&str] = &[
+    "lyric",
+    "lyrics",
+    "music",
+    "composed",
+    "composer",
+    "written",
+    "arranged",
+    "arrangement",
+    "produced",
+    "producer",
+    "singer",
+    "artist",
+    "album",
+    "vocal",
+    "vocals",
+];
+
+/// True when a lyric line is a credit rather than something that is sung.
+fn is_credit_line(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    let head: String = lower.chars().take_while(|ch| ch.is_ascii_alphabetic()).collect();
+    if head.is_empty() || !EN_CREDIT_HEADS.contains(&head.as_str()) {
+        return false;
+    }
+    let mut rest = lower[head.len()..].trim_start();
+    if rest.starts_with(':') || rest.starts_with('：') {
+        return true;
+    }
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after) = trimmed.strip_prefix("by") {
+            if after.is_empty() || !after.starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+        // "Music and Lyrics by ..." keeps adding words before the "by".
+        let Some(after_and) = trimmed.strip_prefix("and") else {
+            return false;
+        };
+        let after_and = after_and.trim_start();
+        let word: String = after_and
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphabetic())
+            .collect();
+        if word.is_empty() {
+            return false;
+        }
+        rest = &after_and[word.len()..];
+    }
 }
 
 /// True when any kept lyric line is English rather than Chinese.
@@ -816,13 +883,7 @@ pub fn lyrics_need_english(path: &Path) -> bool {
             };
             rest = rest[end + 1..].trim_start();
         }
-        let lower = rest.to_ascii_lowercase();
-        if lower.starts_with("lyrics")
-            || lower.starts_with("music")
-            || lower.starts_with("written")
-            || lower.starts_with("composed")
-            || lower.starts_with("arranged")
-        {
+        if is_credit_line(rest) {
             return false;
         }
         let has_latin = rest.chars().any(|ch| ch.is_ascii_alphabetic());
@@ -913,9 +974,17 @@ impl RunningAlign {
             .arg("--dictionary")
             .arg(request.settings.dictionary())
             .arg("--english-model")
-            .arg(english_model_path(&request.settings.sofa_dir))
+            .arg(
+                english_paths(&request.settings.sofa_dir)
+                    .map(|(model, _)| model)
+                    .unwrap_or_else(|| english_model_path(&request.settings.sofa_dir)),
+            )
             .arg("--english-dictionary")
-            .arg(english_dictionary_path(&request.settings.sofa_dir))
+            .arg(
+                english_paths(&request.settings.sofa_dir)
+                    .map(|(_, dictionary)| dictionary)
+                    .unwrap_or_else(|| english_dictionary_path(&request.settings.sofa_dir)),
+            )
             .arg("--out-align")
             .arg(&request.out_align)
             .arg("--out-textgrid")
@@ -1436,6 +1505,39 @@ item []:
     #[test]
     fn english_words_are_wider_than_one_chinese_character() {
         assert!(lyric_label_width("myself", 11.0) > lyric_label_width("好", 11.0));
+    }
+
+    #[test]
+    fn credit_lines_match_the_align_script() {
+        for text in [
+            "Written by John Lennon",
+            "Singer: Adele",
+            "Music and Lyrics by Mel Torme and Robert Wells",
+            "Produced by George Martin",
+            "Vocals: Adele",
+        ] {
+            assert!(is_credit_line(text), "{text} should be a credit");
+        }
+        for text in [
+            "Written in the stars",
+            "Music sounds better with you",
+            "Music and you",
+            "Music~~~",
+        ] {
+            assert!(!is_credit_line(text), "{text} should be sung");
+        }
+    }
+
+    #[test]
+    fn english_credit_does_not_ask_for_the_english_model() {
+        let path = std::env::temp_dir().join("chifi-credit-english-test.lrc");
+        std::fs::write(&path, "[00:01.00]好花不常开\n[00:04.00]Written by John Lennon\n")
+            .unwrap();
+        assert!(!lyrics_need_english(&path));
+        std::fs::write(&path, "[00:01.00]好花不常开\n[00:04.00]Written in the stars\n")
+            .unwrap();
+        assert!(lyrics_need_english(&path));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
