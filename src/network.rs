@@ -231,6 +231,10 @@ pub fn browse_direct_children(cd: &ContentDirectory, object_id: &str) -> Result<
     Ok(parse_didl(&didl))
 }
 
+/// Largest track kept from a UPnP server. A file of this size or more
+/// without a stated length is not cached at all.
+const MAX_MEDIA_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Download a remote media URL into the HiFiPlayer cache directory.
 pub fn cache_media_url(url: &str, title_hint: &str) -> Result<PathBuf> {
     let dir = crate::cache::located("upnp-cache");
@@ -253,23 +257,50 @@ pub fn cache_media_url(url: &str, title_hint: &str) -> Result<PathBuf> {
         format!("{safe}_{}", simple_hash(url) % 100_000)
     };
     let path = dir.join(format!("{name}{ext}"));
-    if path.is_file() && path.metadata().map(|m| m.len() > 1024).unwrap_or(false) {
+    // A download that ended early leaves a smaller file behind; only a file
+    // recorded as complete is reused.
+    let done = dir.join(format!("{name}{ext}.complete"));
+    if done.is_file() && path.metadata().map(|m| m.len() > 1024).unwrap_or(false) {
         return Ok(path);
     }
     let resp = ureq::get(url)
         .timeout(Duration::from_secs(60))
         .call()
         .with_context(|| format!("GET {url}"))?;
+    // The server states the length up front. If it does not, read to the end
+    // and check that nothing was cut off.
+    let expected: Option<u64> = resp
+        .header("content-length")
+        .and_then(|v| v.trim().parse().ok());
     let reader = resp.into_reader();
     let mut out = Vec::new();
-    reader
-        .take(80 * 1024 * 1024)
-        .read_to_end(&mut out)
-        .context("read media")?;
+    if let Err(e) = reader.take(MAX_MEDIA_BYTES).read_to_end(&mut out) {
+        // Do not keep a part of a track: it would be played as the whole one.
+        let _ = fs::remove_file(&path);
+        return match expected {
+            Some(len) => bail!(
+                "download of {url} ended after {} of {len} bytes ({e})",
+                out.len()
+            ),
+            None => Err(anyhow!("read {url}: {e}")),
+        };
+    }
     if out.len() < 64 {
         bail!("downloaded media too small ({} bytes)", out.len());
     }
+    match expected {
+        Some(len) if out.len() as u64 != len => {
+            let _ = fs::remove_file(&path);
+            bail!("download of {url} ended after {} of {len} bytes", out.len());
+        }
+        None if out.len() as u64 >= MAX_MEDIA_BYTES => {
+            let _ = fs::remove_file(&path);
+            bail!("{url} is larger than {} MB; not cached", MAX_MEDIA_BYTES / (1024 * 1024));
+        }
+        _ => {}
+    }
     fs::write(&path, &out).with_context(|| format!("write {}", path.display()))?;
+    fs::write(&done, b"").with_context(|| format!("write {}", done.display()))?;
     Ok(path)
 }
 
@@ -454,6 +485,60 @@ fn simple_hash(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-request HTTP server on the loopback interface. `body` is sent
+    /// with `stated` as Content-Length (they differ to simulate a transfer
+    /// that ends early).
+    fn serve_once(stated: usize, body: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {stated}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        format!("http://{addr}/track.flac")
+    }
+
+    #[test]
+    fn a_download_that_ends_early_is_not_kept() {
+        let dir = std::env::temp_dir().join(format!("chifi-upnp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = crate::persist::use_test_data_dir(&dir.join("data"));
+        let cache = dir.join("data").join("cache").join("upnp-cache");
+
+        let body = vec![b'x'; 4096];
+        let body: &'static [u8] = Box::leak(body.into_boxed_slice());
+        let url = serve_once(8192, body);
+        let err = match cache_media_url(&url, "half") {
+            Ok(path) => panic!("a short download was kept as {}", path.display()),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("4096 of 8192"), "{err}");
+        let left: Vec<_> = std::fs::read_dir(&cache)
+            .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "a partial file was kept: {left:?}");
+
+        // The whole body: kept, and marked complete.
+        let url = serve_once(body.len(), body);
+        let path = cache_media_url(&url, "whole").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), body.len() as u64);
+        assert!(cache.join(format!(
+            "{}.complete",
+            path.file_name().unwrap().to_string_lossy()
+        ))
+        .is_file());
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_reply_smoke() {

@@ -522,6 +522,9 @@ pub struct HiFiApp {
     settings_dirty: bool,
     settings_save_after: Option<Instant>,
     settings_save_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    /// The last next-track request and when it was made, so one frame asking
+    /// twice does not reach the engine twice.
+    prime_request: Option<(PathBuf, Instant)>,
     /// Size limit in GB for each automatically trimmed cache; 0 = none.
     cache_limit_gb: u32,
     /// Folder and size of each cache, measured off the UI thread when the
@@ -1574,6 +1577,7 @@ impl HiFiApp {
             settings_dirty: false,
             settings_save_after: None,
             settings_save_rx: None,
+            prime_request: None,
             cache_limit_gb,
             cache_usage: None,
             cache_usage_rx: None,
@@ -3595,7 +3599,7 @@ impl HiFiApp {
         let Some(track) = sheet.tracks.get(index).cloned() else {
             return;
         };
-        self.engine.send(EngineCommand::DropPrime);
+        self.drop_prime();
         self.cue_index = Some(index);
         if !track.audio.is_file() {
             self.cue_seek = None;
@@ -4780,13 +4784,30 @@ impl HiFiApp {
         self.prime_following_track();
     }
 
+    /// Ask the engine to prepare the track after this one. Repeat requests
+    /// for the same file within a second are dropped: several callers fire in
+    /// one frame (a queue edit, a mode change, the end of a page), and the
+    /// engine would otherwise log and inspect the same track twice.
+    fn prime_next_track(&mut self, path: PathBuf) {
+        if prime_should_skip(self.prime_request.as_ref(), &path, Instant::now()) {
+            return;
+        }
+        self.prime_request = Some((path.clone(), Instant::now()));
+        self.engine.send(EngineCommand::PrimeNext(path));
+    }
+
+    fn drop_prime(&mut self) {
+        self.prime_request = None;
+        self.engine.send(EngineCommand::DropPrime);
+    }
+
     fn prime_following_track(&mut self) {
         if self.cue_index.is_some() && matches!(self.lib_filter, LibFilter::Cue { .. }) {
-            self.engine.send(EngineCommand::DropPrime);
+            self.drop_prime();
             return;
         }
         if matches!(self.sleep, SleepPlan::EndOfTrack) {
-            self.engine.send(EngineCommand::DropPrime);
+            self.drop_prime();
             return;
         }
         if self.mode != PlaybackMode::RepeatOne {
@@ -4802,7 +4823,7 @@ impl HiFiApp {
                             .iter()
                             .any(|track| m3u::same_path(&track.path, &path))
                         {
-                            self.engine.send(EngineCommand::PrimeNext(path));
+                            self.prime_next_track(path);
                             return;
                         }
                         self.play_queue.pop_front();
@@ -4810,7 +4831,7 @@ impl HiFiApp {
                     QueueItem::Cue(_) => {
                         // A CUE item is a range; priming the whole image would
                         // play the wrong audio. Play it through the normal queue path.
-                        self.engine.send(EngineCommand::DropPrime);
+                        self.drop_prime();
                         return;
                     }
                 }
@@ -4819,13 +4840,13 @@ impl HiFiApp {
         let Some(next_idx) = self.next_visible_index(1) else {
             // Nothing to follow (end of list, or shuffle with an empty queue).
             // Drop a stale prime so a removed queue head cannot still gapless-start.
-            self.engine.send(EngineCommand::DropPrime);
+            self.drop_prime();
             return;
         };
         if let Some(t) = self.library.tracks.get(next_idx) {
-            self.engine.send(EngineCommand::PrimeNext(t.path.clone()));
+            self.prime_next_track(t.path.clone());
         } else {
-            self.engine.send(EngineCommand::DropPrime);
+            self.drop_prime();
         }
     }
 
@@ -4956,7 +4977,7 @@ impl HiFiApp {
 
     fn arm_sleep_end_of_track(&mut self) {
         self.sleep = SleepPlan::EndOfTrack;
-        self.engine.send(EngineCommand::DropPrime);
+        self.drop_prime();
         self.status_line = self.tr().t("sleep_end_armed");
     }
 
@@ -4972,7 +4993,7 @@ impl HiFiApp {
     fn fire_sleep(&mut self) {
         self.sleep = SleepPlan::Off;
         self.advance_armed = false;
-        self.engine.send(EngineCommand::DropPrime);
+        self.drop_prime();
         self.engine.send(EngineCommand::Pause);
         self.status_line = self.tr().t("sleep_fired");
     }
@@ -5594,7 +5615,7 @@ impl HiFiApp {
             armed: false,
         });
         self.advance_armed = false;
-        self.engine.send(EngineCommand::DropPrime);
+        self.drop_prime();
         self.engine.send(EngineCommand::Seek(start));
         if !snap.playing || snap.finished {
             self.engine.send(EngineCommand::Resume);
@@ -7823,7 +7844,7 @@ impl HiFiApp {
         {
             return;
         }
-        self.engine.send(EngineCommand::DropPrime);
+        self.drop_prime();
         self.engine.send(EngineCommand::LoadAndPlay(target.clone()));
         if pos > 0.25 {
             self.cue_seek = Some((target, pos));
@@ -7882,7 +7903,7 @@ impl HiFiApp {
                     .is_some_and(|p| m3u::same_path(p, &out));
                 if playing {
                     let pos = snap.position_secs;
-                    self.engine.send(EngineCommand::DropPrime);
+                    self.drop_prime();
                     self.engine.send(EngineCommand::LoadAndPlay(out.clone()));
                     if pos > 0.25 {
                         self.cue_seek = Some((out, pos));
@@ -10777,6 +10798,27 @@ impl HiFiApp {
 
 }
 
+impl HiFiApp {
+    /// A job running elsewhere whose progress or result the window shows.
+    fn background_busy(&self) -> bool {
+        self.align_job.is_some()
+            || self.sofa_installer.is_some()
+            || self.installer.is_some()
+            || self.sep_job.is_some()
+            || self.sep_gpu_rx.is_some()
+            || self.stem_probe_rx.is_some()
+            || self.convert_rx.is_some()
+            || self.upnp_browse_busy
+            || self.upnp_scanning
+            || self.library_save_rx.is_some()
+            || self.settings_save_rx.is_some()
+            || self.library_prune_rx.is_some()
+            || self.cache_usage_rx.is_some()
+            || self.cache_clear_rx.is_some()
+            || self.font_load_rx.is_some()
+    }
+}
+
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_stem_probe();
@@ -12888,7 +12930,18 @@ impl eframe::App for HiFiApp {
         self.sofa_install_window(ctx);
         self.online_notice_window(ctx);
         self.show_staff_popout(ctx);
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        // Only a playing track needs a steady frame rate (meters, playhead,
+        // scrolling lyrics). Background work needs an occasional look, and
+        // an idle window needs almost nothing: the UI is event-driven, and a
+        // fixed 30 fps kept the whole program awake on battery.
+        let delay = if snap.playing {
+            Duration::from_millis(33)
+        } else if self.background_busy() {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(1000)
+        };
+        ctx.request_repaint_after(delay);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -13230,6 +13283,46 @@ fn draw_spectrogram(
         plot.y_range(),
         egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT()),
     );
+}
+
+/// The engine is asked for the same next track by several callers in one
+/// frame (a queue edit, a mode change, the end of a page); the second request
+/// only makes it log and inspect the same file again.
+fn prime_should_skip(
+    last: Option<&(PathBuf, Instant)>,
+    path: &Path,
+    now: Instant,
+) -> bool {
+    last.is_some_and(|(asked, at)| {
+        asked == path
+            && now
+                .checked_duration_since(*at)
+                .is_some_and(|age| age < Duration::from_millis(1500))
+    })
+}
+
+#[cfg(test)]
+mod prime_tests {
+    use super::*;
+
+    #[test]
+    fn one_frame_asking_twice_reaches_the_engine_once() {
+        let now = Instant::now();
+        let path = PathBuf::from("Z:/music/a.flac");
+        let asked = (path.clone(), now);
+        assert!(prime_should_skip(Some(&asked), &path, now + Duration::from_millis(1)));
+        assert!(prime_should_skip(Some(&asked), &path, now + Duration::from_millis(1499)));
+        // A later real change still goes through.
+        assert!(!prime_should_skip(Some(&asked), &path, now + Duration::from_millis(1500)));
+        // A different track is never skipped.
+        assert!(!prime_should_skip(
+            Some(&asked),
+            Path::new("Z:/music/b.flac"),
+            now
+        ));
+        // Nothing asked before.
+        assert!(!prime_should_skip(None, &path, now));
+    }
 }
 
 /// Gap between a scale label and the panel edge.

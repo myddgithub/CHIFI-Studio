@@ -1774,6 +1774,7 @@ dependencies = [
  "eframe",
  "egui",
  "encoding_rs",
+ "getrandom 0.2.17",
  "image",
  "parking_lot",
  "realfft",

@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -237,12 +237,16 @@ fn position_from_soap(xml: &str) -> (f64, f64) {
 
 struct FileHost {
     stop: Arc<AtomicBool>,
+    /// Where the accept loop runs; joined only by `stop_and_wait`, never by
+    /// `Drop` (see there).
     join: Option<JoinHandle<()>>,
     url: String,
 }
 
-impl Drop for FileHost {
-    fn drop(&mut self) {
+impl FileHost {
+    /// Stop serving and wait for the accept loop to end. Called when a
+    /// session is replaced on purpose; `Drop` does not wait.
+    fn stop_and_wait(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -250,14 +254,40 @@ impl Drop for FileHost {
     }
 }
 
-static HOST_SEQ: AtomicU64 = AtomicU64::new(1);
+impl Drop for FileHost {
+    fn drop(&mut self) {
+        // The loop wakes up on its own within 40 ms; waiting here could hold
+        // the caller for as long as a transfer that is still running (up to
+        // its 30 s write timeout) when the session is dropped mid-track.
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One port for all the tracks of a session, each under a name that cannot
+/// be guessed from the previous one.
+fn new_token() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // No system randomness: fall back to the time, which is weaker but
+        // still not a sequence.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        bytes[..16].copy_from_slice(&now.to_le_bytes());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 fn serve_file(path: &Path, toward: &str) -> Result<FileHost> {
-    let listener = TcpListener::bind("0.0.0.0:0").context("bind file host")?;
+    // Bound to the address this machine uses toward the renderer: nothing
+    // else on the network can reach the port.
+    let ip = lan_ipv4_toward(toward);
+    let listener = TcpListener::bind((ip.as_str(), 0))
+        .with_context(|| format!("bind file host on {ip}"))?;
     listener.set_nonblocking(true).ok();
     let port = listener.local_addr().context("file host port")?.port();
-    let ip = lan_ipv4_toward(toward);
-    let token = format!("{:016x}", HOST_SEQ.fetch_add(1, Ordering::Relaxed));
+    let token = new_token();
     let url = format!("http://{ip}:{port}/{token}");
     let stop = Arc::new(AtomicBool::new(false));
     let stop_t = stop.clone();
@@ -284,9 +314,20 @@ fn file_host_loop(
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                let _ = serve_one(stream, &path, &token, &mime);
+                // A renderer opens a second connection to seek while the
+                // first one is still streaming, so each is served on its own
+                // thread.
+                let stop_c = stop.clone();
+                let path_c = path.clone();
+                let token_c = token.clone();
+                let mime_c = mime.clone();
+                let _ = thread::Builder::new()
+                    .name("cast-file-conn".into())
+                    .spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                        let _ = serve_one(stream, &path_c, &token_c, &mime_c, &stop_c);
+                    });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -296,7 +337,13 @@ fn file_host_loop(
     }
 }
 
-fn serve_one(mut stream: TcpStream, path: &Path, token: &str, mime: &str) -> Result<()> {
+fn serve_one(
+    mut stream: TcpStream,
+    path: &Path,
+    token: &str,
+    mime: &str,
+    stop: &AtomicBool,
+) -> Result<()> {
     let mut buf = [0u8; 2048];
     let n = stream.read(&mut buf).unwrap_or(0);
     if n == 0 {
@@ -358,6 +405,10 @@ fn serve_one(mut stream: TcpStream, path: &Path, token: &str, mime: &str) -> Res
     let mut left = count;
     let mut chunk = [0u8; 64 * 1024];
     while left > 0 {
+        if stop.load(Ordering::SeqCst) {
+            // The session ended; the renderer will ask again if it needs to.
+            break;
+        }
         let want = left.min(chunk.len() as u64) as usize;
         let n = file.read(&mut chunk[..want])?;
         if n == 0 {
@@ -514,6 +565,9 @@ impl Drop for CastSession {
         } else if let CastTarget::Chromecast { host, port, .. } = &self.target {
             let _ = chromecast_stop(host, *port);
         }
+        // The renderer was told to stop: nothing should still be reading the
+        // file, so waiting for the accept loop is quick.
+        self.host.stop_and_wait();
     }
 }
 
@@ -1174,6 +1228,66 @@ mod tests {
         assert_eq!(devs.len(), 1);
         assert_eq!(devs[0].host, "192.168.1.40");
         assert_eq!(devs[0].port, 8009);
+    }
+
+    #[test]
+    fn the_file_name_cannot_be_guessed_from_an_earlier_one() {
+        let a = new_token();
+        let b = new_token();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        // Not a counter: two names differ in more than their last digit.
+        let differing = a
+            .chars()
+            .zip(b.chars())
+            .filter(|(x, y)| x != y)
+            .count();
+        assert!(differing > 2, "{a} / {b}");
+    }
+
+    #[test]
+    fn the_file_host_takes_two_connections_at_once() {
+        let dir = std::env::temp_dir().join("hifi-cast-test-concurrent");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tone.bin");
+        std::fs::write(&path, vec![b'z'; 1 << 20]).unwrap();
+        let mut host = serve_file(&path, "127.0.0.1").unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // The first connection reads a little and stays open, like a renderer
+        // that seeks while the first transfer is still running.
+        let addr = host
+            .url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let token = host.url.rsplit('/').next().unwrap().to_string();
+        let mut first = TcpStream::connect(&addr).unwrap();
+        use std::io::Write as _;
+        write!(first, "GET /{token} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut head = [0u8; 128];
+        first.read(&mut head).unwrap();
+
+        let second = TcpStream::connect(&addr).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut second = second;
+        write!(second, "GET /{token} HTTP/1.1\r\nRange: bytes=0-15\r\n\r\n").unwrap();
+        let mut buf = [0u8; 512];
+        let n = second.read(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(text.contains("206 Partial Content"), "{text}");
+
+        // Closing waits for the accept loop, not for the open connection.
+        let t = std::time::Instant::now();
+        host.stop_and_wait();
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        drop(first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

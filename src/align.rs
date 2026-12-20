@@ -936,6 +936,46 @@ pub struct AlignRequest {
     pub settings: AlignSettings,
 }
 
+/// The last complete line of a file that grows while it is read (the log of
+/// a child process), without reading the whole file again each time.
+#[derive(Default)]
+struct LogTail {
+    read: u64,
+    tail: String,
+}
+
+impl LogTail {
+    /// The last complete line written since the previous call, if any.
+    fn poll(&mut self, path: &Path) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.read {
+            // Truncated or replaced: start from the beginning.
+            self.read = 0;
+            self.tail.clear();
+        }
+        if len == self.read {
+            return None;
+        }
+        file.seek(SeekFrom::Start(self.read)).ok()?;
+        let mut chunk = Vec::new();
+        file.take(len - self.read).read_to_end(&mut chunk).ok()?;
+        self.read += chunk.len() as u64;
+        let text = std::mem::take(&mut self.tail) + &String::from_utf8_lossy(&chunk);
+        let (complete, tail) = match text.rfind('\n') {
+            Some(cut) => (&text[..cut], &text[cut + 1..]),
+            None => ("", text.as_str()),
+        };
+        self.tail = tail.to_string();
+        complete
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_string())
+    }
+}
+
 pub struct RunningAlign {
     pub started: Instant,
     pub last_line: String,
@@ -945,6 +985,10 @@ pub struct RunningAlign {
     rx: Receiver<Result<PathBuf, String>>,
     finished: Option<Result<PathBuf, String>>,
     completed: bool,
+    /// The child's log, read only as it grows. A long alignment writes tens
+    /// of megabytes; reading the whole file on every frame made the window
+    /// stutter.
+    log: LogTail,
 }
 
 impl RunningAlign {
@@ -1054,14 +1098,13 @@ impl RunningAlign {
             rx,
             finished: None,
             completed: false,
+            log: LogTail::default(),
         })
     }
 
     pub fn poll(&mut self) -> Option<Result<PathBuf, String>> {
-        if let Ok(text) = std::fs::read_to_string(&self.log_path) {
-            if let Some(line) = text.lines().rev().find(|line| !line.trim().is_empty()) {
-                self.last_line = line.to_string();
-            }
+        if let Some(line) = self.log.poll(&self.log_path) {
+            self.last_line = line;
         }
         if self.finished.is_none() {
             if let Ok(result) = self.rx.try_recv() {
@@ -1523,6 +1566,39 @@ item []:
         for requirement in crate::separate::TORCH_REQUIREMENTS {
             assert!(requirement.ends_with("<2.9"), "{requirement}");
         }
+    }
+
+    #[test]
+    fn the_log_is_read_only_as_it_grows() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("hifi-logtail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("align.log");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut tail = LogTail::default();
+        assert_eq!(tail.poll(&path), None, "empty file");
+
+        // A half-written line is not reported until it ends.
+        write!(file, "zh line000 0.000-1.000 xiao").unwrap();
+        file.flush().unwrap();
+        assert_eq!(tail.poll(&path), None);
+        write!(file, " cheng\n").unwrap();
+        file.flush().unwrap();
+        assert_eq!(tail.poll(&path).as_deref(), Some("zh line000 0.000-1.000 xiao cheng"));
+
+        // Several lines at once: the last one wins.
+        write!(file, "Predicting 1/8\r\nPredicting 8/8\r\n").unwrap();
+        file.flush().unwrap();
+        assert_eq!(tail.poll(&path).as_deref(), Some("Predicting 8/8"));
+        assert_eq!(tail.poll(&path), None, "nothing new");
+
+        // A log that is rewritten from the start is read again.
+        let mut file = std::fs::File::create(&path).unwrap();
+        write!(file, "wrote 44 syllables\n").unwrap();
+        file.flush().unwrap();
+        assert_eq!(tail.poll(&path).as_deref(), Some("wrote 44 syllables"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Runs the real `fetch_sofa.py` against local archives: a download that

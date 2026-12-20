@@ -324,6 +324,20 @@ pub fn convert_source(
     Ok(())
 }
 
+/// The temporary WAV of a SACD track is named after the track title, which
+/// may hold characters Windows does not accept (`? : / *`), so it is cleaned
+/// and shortened, with a hash to tell two tracks apart.
+fn temp_wav_name(pid: u32, title: &str, path: &Path) -> String {
+    let mut h = DefaultHasher::new();
+    path.hash(&mut h);
+    let safe = sanitize_name(title);
+    format!(
+        "sacd-{pid}-{}-{:016x}.wav",
+        safe.chars().take(12).collect::<String>(),
+        h.finish()
+    )
+}
+
 fn needs_player_decode(path: &Path) -> bool {
     crate::engine::dsd::parse_sacd_path(path).is_some()
 }
@@ -335,12 +349,14 @@ fn decode_to_temp_wav(source: &ConvertSource, spec: &ConvertSpec) -> Result<Path
         .unwrap_or(88_200);
     let decoded = crate::engine::decoder::decode_file(&source.path, rate)
         .map_err(|e| format!("decode {}: {e:#}", source.path.display()))?;
-    let dir = crate::persist::data_dir().join("convert");
+    // A temporary file of our own: the title may hold characters Windows
+    // does not accept in a name (`? : / *`), so it is cleaned first.
+    let dir = crate::cache::located("convert");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let wav = dir.join(format!(
-        "sacd-{}-{}.wav",
+    let wav = dir.join(temp_wav_name(
         std::process::id(),
-        source.title.chars().take(12).collect::<String>()
+        &source.title,
+        &source.path,
     ));
     write_stereo_wav(&wav, decoded.sample_rate, &decoded.samples)?;
     Ok(wav)
@@ -463,6 +479,18 @@ fn write_stereo_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_track_title_cannot_break_the_temporary_file_name() {
+        let path = Path::new("Z:/music/01 - 小城故事.dff");
+        let name = super::temp_wav_name(1234, "小城故事? : / * <song>", path);
+        assert!(!name.contains(['?', ':', '/', '*', '<', '>', '"', '|', '\\']), "{name}");
+        assert!(name.starts_with("sacd-1234-"), "{name}");
+        assert!(name.ends_with(".wav"), "{name}");
+        // Two tracks with the same title still get different files.
+        let other = super::temp_wav_name(1234, "小城故事? : / * <song>", Path::new("Z:/music/02.dff"));
+        assert_ne!(name, other);
+    }
+
     use super::*;
 
     #[test]
