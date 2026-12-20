@@ -591,19 +591,32 @@ pub fn is_dsd(path: &Path) -> bool {
     )
 }
 
+static STEMS_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 pub fn cache_root() -> PathBuf {
-    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    ROOT.get_or_init(resolve_root).clone()
+    let mut root = STEMS_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+    root.get_or_insert_with(resolve_root).clone()
 }
 
-/// Prefer `%APPDATA%\HiFiPlayer\stems`; if that is not writable (security
-/// software or a locked profile), fall back to LocalAppData and then TEMP so
-/// separation still works instead of failing with "access denied".
+/// Look for the stems folder again on the next use (after it was moved).
+pub fn forget_cache_root() {
+    *STEMS_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Stems made by an older version stay where they are, in the data
+/// directory; otherwise they go to the local cache folder. If the preferred
+/// place is not writable (security software or a locked profile), fall back
+/// to the other one and then TEMP so separation still works instead of
+/// failing with "access denied".
 fn resolve_root() -> PathBuf {
-    let mut candidates = vec![crate::persist::data_dir().join("stems")];
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("HiFiPlayer").join("stems"));
-    }
+    let legacy = crate::persist::data_dir().join("stems");
+    let local = crate::persist::cache_base().join("stems");
+    let mut candidates = if legacy.is_dir() {
+        vec![legacy, local]
+    } else {
+        vec![local, legacy]
+    };
+    candidates.dedup();
     candidates.push(std::env::temp_dir().join("chifi-stems"));
     for dir in &candidates {
         if writable_dir(dir) {

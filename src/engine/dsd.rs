@@ -164,13 +164,25 @@ fn cache_root() -> PathBuf {
     ROOT.get_or_init(select_cache_root).clone()
 }
 
+/// Where DSD / SACD tracks converted to PCM are kept, for the cache
+/// settings (size, clearing, the size limit).
+pub fn pcm_cache_dir() -> PathBuf {
+    cache_root()
+}
+
 /// The temp dir is normally ideal, but some launchers/sandboxes make it
 /// read-only for the player process. Test actual writes and fall back to the
 /// app data directory, then next to the executable (inside the project when
 /// running from a sandboxed local build), then the working directory.
 fn select_cache_root() -> PathBuf {
     let mut candidates = Vec::new();
-    candidates.push(std::env::temp_dir().join("hifi_player_dsd_pcm"));
+    let temp = std::env::temp_dir().join("hifi_player_dsd_pcm");
+    // An existing cache stays in use where it is (the system temp folder,
+    // shared with older versions); a new one goes to the local cache folder.
+    if crate::persist::data_dir_is_overridden() || !temp.is_dir() {
+        candidates.push(crate::persist::cache_base().join("dsd_pcm"));
+    }
+    candidates.push(temp);
     if let Some(appdata) = std::env::var_os("APPDATA") {
         candidates.push(PathBuf::from(appdata).join("HiFiPlayer").join("dsd_pcm"));
     }
@@ -257,6 +269,7 @@ fn decode_dsd_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     // Prefer a previously written device-rate cache (from older builds) if present.
     let cached = root.join(format!("{:016x}_{target_sr}.wav", key));
     if cached.is_file() {
+        crate::cache::touch(&cached);
         return decoder::decode_pcm_file(&cached, target_sr);
     }
 
@@ -274,6 +287,8 @@ fn decode_dsd_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     }
 
     // Mid WAV only — cloning full PCM for a second device-rate cache made first play worse.
+    // Mark it used so the size limit drops tracks not played for longest first.
+    crate::cache::touch(&mid);
     decoder::decode_pcm_file(&mid, target_sr)
 }
 
@@ -364,6 +379,7 @@ fn decode_sacd_track(
     };
     let wav = root.join(format!("sacd_{:016x}.wav", key));
     if wav.is_file() {
+        crate::cache::touch(&wav);
         return decoder::decode_pcm_file(&wav, target_sr);
     }
 

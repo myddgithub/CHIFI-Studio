@@ -522,6 +522,16 @@ pub struct HiFiApp {
     settings_dirty: bool,
     settings_save_after: Option<Instant>,
     settings_save_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    /// Size limit in GB for each automatically trimmed cache; 0 = none.
+    cache_limit_gb: u32,
+    /// Folder and size of each cache, measured off the UI thread when the
+    /// settings panel first shows them and again after a change.
+    cache_usage: Option<Vec<(crate::cache::CacheKind, PathBuf, crate::cache::Usage)>>,
+    cache_usage_rx:
+        Option<mpsc::Receiver<Vec<(crate::cache::CacheKind, PathBuf, crate::cache::Usage)>>>,
+    /// The cache whose "clear" button was pressed once and awaits the second press.
+    cache_confirm: Option<crate::cache::CacheKind>,
+    cache_clear_rx: Option<mpsc::Receiver<(crate::cache::CacheKind, PathBuf, crate::cache::Usage)>>,
     /// Cached playlist indices for the current query and library filter.
     visible_rows: Vec<usize>,
     list_cache_valid: bool,
@@ -1181,6 +1191,10 @@ impl HiFiApp {
         }
         // No saved state means a new installation, which starts with the
         // cautious defaults; an existing one keeps what it has been doing.
+        let cache_limit_gb = saved
+            .as_ref()
+            .map(|s| s.cache_limit_gb)
+            .unwrap_or(crate::cache::DEFAULT_LIMIT_GB);
         let online = saved
             .as_ref()
             .map(|s| s.online.clone())
@@ -1293,6 +1307,20 @@ impl HiFiApp {
         let (cover_decode_tx, cover_decode_rx) = mpsc::channel();
         let (lyrics_tx, lyrics_rx) = mpsc::channel();
         let (duration_probe_tx, duration_probe_rx) = mpsc::channel();
+        // Keep the converted-audio caches under the size limit. Off the UI
+        // thread: the folders can hold hundreds of large files.
+        let _ = std::thread::Builder::new()
+            .name("cache-trim".into())
+            .spawn(move || {
+                let removed = crate::cache::trim_all(cache_limit_gb);
+                if removed.files > 0 {
+                    eprintln!(
+                        "[cache] limit {cache_limit_gb} GB: removed {} file(s), {}",
+                        removed.files,
+                        crate::cache::format_bytes(removed.bytes)
+                    );
+                }
+            });
         // Prune missing files off the UI thread (can take a minute on slow/network roots).
         let library_prune_rx = {
             let lib = library.clone();
@@ -1546,6 +1574,11 @@ impl HiFiApp {
             settings_dirty: false,
             settings_save_after: None,
             settings_save_rx: None,
+            cache_limit_gb,
+            cache_usage: None,
+            cache_usage_rx: None,
+            cache_confirm: None,
+            cache_clear_rx: None,
             visible_rows: Vec::new(),
             list_cache_valid: false,
             list_cache_gen: 0,
@@ -1763,6 +1796,7 @@ impl HiFiApp {
             output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
             online: self.online.clone(),
+            cache_limit_gb: self.cache_limit_gb,
             settings_split: true,
             cue_ratings: self.cue_ratings.clone(),
             prefer_exclusive: self.prefer_exclusive,
@@ -8194,6 +8228,226 @@ impl HiFiApp {
         changed
     }
 
+    /// Measure every cache folder off the UI thread.
+    fn measure_caches(&mut self) {
+        if self.cache_usage_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("cache-usage".into())
+            .spawn(move || {
+                let rows = crate::cache::CacheKind::ALL
+                    .into_iter()
+                    .map(|kind| {
+                        let dir = kind.dir();
+                        let usage = crate::cache::usage(&dir);
+                        (kind, dir, usage)
+                    })
+                    .collect();
+                let _ = tx.send(rows);
+            });
+        if spawned.is_ok() {
+            self.cache_usage_rx = Some(rx);
+        }
+    }
+
+    /// Why a cache cannot be emptied or moved right now, if it cannot.
+    fn cache_busy(&self, kind: crate::cache::CacheKind) -> bool {
+        match kind {
+            crate::cache::CacheKind::Stems => {
+                self.sep_job.is_some()
+                    || self.align_job.is_some()
+                    || self.stem_view != StemKind::Original
+            }
+            _ => false,
+        }
+    }
+
+    fn clear_cache(&mut self, kind: crate::cache::CacheKind) {
+        if self.cache_clear_rx.is_some() || self.cache_busy(kind) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("cache-clear".into())
+            .spawn(move || {
+                let dir = kind.dir();
+                let removed = crate::cache::clear(&dir);
+                let _ = tx.send((kind, dir, removed));
+            });
+        if spawned.is_ok() {
+            self.cache_clear_rx = Some(rx);
+        }
+    }
+
+    fn poll_cache_tasks(&mut self) {
+        if let Some(rx) = self.cache_usage_rx.take() {
+            match rx.try_recv() {
+                Ok(rows) => self.cache_usage = Some(rows),
+                Err(mpsc::TryRecvError::Empty) => self.cache_usage_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        let Some(rx) = self.cache_clear_rx.take() else {
+            return;
+        };
+        let (kind, dir, removed) = match rx.try_recv() {
+            Ok(done) => done,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.cache_clear_rx = Some(rx);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return,
+        };
+        match kind {
+            crate::cache::CacheKind::Stems => self.forget_stems(),
+            crate::cache::CacheKind::Covers => {
+                // The catalog pointed at the deleted files; look the covers
+                // up again when they are next shown.
+                if self.library.forget_covers_under(&dir) > 0 {
+                    self.invalidate_list_view();
+                    self.mark_persist();
+                }
+                self.cover_miss.clear();
+                self.cover_decode_miss.clear();
+            }
+            _ => {}
+        }
+        self.status_line = self.tr().tf2(
+            "cache_cleared",
+            removed.files,
+            crate::cache::format_bytes(removed.bytes),
+        );
+        self.measure_caches();
+    }
+
+    /// Look again for the current track's stems (their folder was emptied
+    /// or moved).
+    fn forget_stems(&mut self) {
+        self.sep_stems = None;
+        self.sep_key = None;
+        self.stem_probe_rx = None;
+        self.refresh_stems();
+    }
+
+    fn move_legacy_caches(&mut self) {
+        let mut moved = 0usize;
+        let mut failed: Option<String> = None;
+        for (kind, from, to) in crate::cache::movable_legacy() {
+            if self.cache_busy(kind) {
+                failed = Some(self.tr().t("cache_busy"));
+                continue;
+            }
+            match crate::cache::move_dir(&from, &to) {
+                Ok(()) => moved += 1,
+                Err(e) => failed = Some(e),
+            }
+        }
+        separate::forget_cache_root();
+        self.forget_stems();
+        self.status_line = match failed {
+            Some(e) => self.tr().tf("cache_move_failed", e),
+            None => self.tr().tf("cache_moved", moved),
+        };
+        self.measure_caches();
+    }
+
+    /// The "Cache" part of the settings panel: where each cache is, how much
+    /// it holds, emptying it, and the size limit.
+    fn cache_controls(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
+        let dim = |s: &str| egui::RichText::new(s).color(theme::TEXT_DIM()).small();
+        ui.label(dim(&tr.t("cache_note")));
+        if self.cache_usage.is_none() {
+            self.measure_caches();
+        }
+        let rows = self.cache_usage.clone().unwrap_or_default();
+        if rows.is_empty() {
+            ui.label(dim(&tr.t("cache_measuring")));
+        }
+        let working = self.cache_clear_rx.is_some();
+        let mut clear: Option<crate::cache::CacheKind> = None;
+        egui::Grid::new("cache_grid")
+            .num_columns(3)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                for (kind, dir, usage) in &rows {
+                    ui.label(bright(&tr.t(kind.label_key())).small())
+                        .on_hover_text(dir.display().to_string());
+                    ui.label(
+                        bright(&tr.tf2(
+                            "cache_size",
+                            crate::cache::format_bytes(usage.bytes),
+                            usage.files,
+                        ))
+                        .small(),
+                    );
+                    let confirming = self.cache_confirm == Some(*kind);
+                    let label = if confirming {
+                        tr.t("cache_clear_confirm")
+                    } else {
+                        tr.t("cache_clear")
+                    };
+                    let enabled = usage.files > 0 && !working && !self.cache_busy(*kind);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(enabled, egui::Button::new(bright(&label).small()))
+                            .on_hover_text(tr.t(kind.tip_key()))
+                            .clicked()
+                        {
+                            if confirming {
+                                clear = Some(*kind);
+                            } else {
+                                self.cache_confirm = Some(*kind);
+                            }
+                        }
+                        if confirming
+                            && ui.button(bright(&tr.t("sep_cancel")).small()).clicked()
+                        {
+                            self.cache_confirm = None;
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        if let Some(kind) = clear {
+            self.cache_confirm = None;
+            self.clear_cache(kind);
+        }
+        ui.horizontal(|ui| {
+            ui.label(bright(&tr.t("cache_limit")).small());
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.cache_limit_gb)
+                        .range(0..=2000)
+                        .speed(0.2)
+                        .suffix(" GB"),
+                )
+                .changed()
+            {
+                self.mark_settings();
+            }
+            if ui.button(bright(&tr.t("cache_refresh")).small()).clicked() {
+                self.measure_caches();
+            }
+        });
+        ui.label(dim(&tr.t("cache_limit_note")));
+        let movable = crate::cache::movable_legacy();
+        if !movable.is_empty() {
+            ui.add_space(4.0);
+            if ui
+                .button(bright(&tr.t("cache_move")).small())
+                .on_hover_text(crate::persist::cache_base().display().to_string())
+                .clicked()
+            {
+                self.move_legacy_caches();
+            }
+            ui.label(dim(&tr.t("cache_move_note")));
+        }
+    }
+
     /// Apply a change to the online switches: save it, and let the current
     /// track look again for what an earlier setting did not allow.
     fn online_settings_changed(&mut self) {
@@ -9821,21 +10075,11 @@ impl HiFiApp {
                 {
                     self.confirm_clear_library = false;
                 }
-                if ui.button(bright(&tr.t("clear_upnp_cache"))).clicked() {
-                    let dir = crate::persist::data_dir().join("upnp-cache");
-                    let mut n = 0usize;
-                    if dir.is_dir() {
-                        if let Ok(rd) = std::fs::read_dir(&dir) {
-                            for e in rd.flatten() {
-                                if e.path().is_file() && std::fs::remove_file(e.path()).is_ok() {
-                                    n += 1;
-                                }
-                            }
-                        }
-                    }
-                    self.status_line = self.tr().tf("clear_upnp_ok", n);
-                }
             });
+
+            ui.separator();
+            ui.label(bright(&tr.t("cache_section")).strong());
+            self.cache_controls(ui);
 
             ui.separator();
             egui::CollapsingHeader::new(bright(&tr.t("about")))
@@ -12625,6 +12869,7 @@ impl eframe::App for HiFiApp {
         ) {
             self.spawn_library_save_if_idle();
         }
+        self.poll_cache_tasks();
         self.poll_settings_save();
         if self.settings_dirty
             && self.settings_save_rx.is_none()

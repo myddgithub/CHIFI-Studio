@@ -574,7 +574,7 @@ fn cache_path(dir: &Path, track_key: &str) -> PathBuf {
 }
 
 pub fn cache_dir() -> PathBuf {
-    crate::persist::data_dir().join("lyrics-cache")
+    crate::cache::located("lyrics-cache")
 }
 
 /// Keep a fetched lyric in the player's data directory.

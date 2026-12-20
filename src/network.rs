@@ -233,7 +233,7 @@ pub fn browse_direct_children(cd: &ContentDirectory, object_id: &str) -> Result<
 
 /// Download a remote media URL into the HiFiPlayer cache directory.
 pub fn cache_media_url(url: &str, title_hint: &str) -> Result<PathBuf> {
-    let dir = crate::persist::data_dir().join("upnp-cache");
+    let dir = crate::cache::located("upnp-cache");
     fs::create_dir_all(&dir).context("create upnp-cache")?;
     let ext = guess_ext(url);
     let safe: String = title_hint

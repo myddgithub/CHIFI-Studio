@@ -112,9 +112,7 @@ fn cache_file(path: &Path) -> PathBuf {
         .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '(' | ')'))
         .take(40)
         .collect();
-    crate::persist::data_dir()
-        .join("transcoded")
-        .join(format!("{safe}-{:016x}.wav", h.finish()))
+    crate::cache::located("transcoded").join(format!("{safe}-{:016x}.wav", h.finish()))
 }
 
 /// Return a file symphonia can open: the original when native, otherwise a
@@ -125,6 +123,8 @@ pub fn ensure_playable(path: &Path) -> Result<PathBuf, String> {
     }
     let out = cache_file(path);
     if out.is_file() && std::fs::metadata(&out).map(|m| m.len() > 44).unwrap_or(false) {
+        // Mark it used so the size limit drops files not played for longest first.
+        crate::cache::touch(&out);
         return Ok(out);
     }
     let ffmpeg = find_ffmpeg().ok_or_else(|| {

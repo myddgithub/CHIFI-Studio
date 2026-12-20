@@ -2155,7 +2155,7 @@ pub struct WavePoint {
 pub fn waveform_cached(path: &Path, bins: usize) -> Vec<WavePoint> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    let dir = std::env::temp_dir().join("hifi_player_dsd_pcm");
+    let dir = crate::engine::dsd::pcm_cache_dir();
     let _ = std::fs::create_dir_all(&dir);
     let mut h = DefaultHasher::new();
     path.to_string_lossy().hash(&mut h);
@@ -2202,7 +2202,7 @@ pub fn waveform_progressive(
 ) {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    let dir = std::env::temp_dir().join("hifi_player_dsd_pcm");
+    let dir = crate::engine::dsd::pcm_cache_dir();
     let _ = std::fs::create_dir_all(&dir);
     let mut h = DefaultHasher::new();
     path.to_string_lossy().hash(&mut h);

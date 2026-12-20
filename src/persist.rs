@@ -160,6 +160,10 @@ pub struct AppState {
     /// saved before these switches existed keeps that version's behaviour.
     #[serde(default = "crate::online::OnlineSettings::before_switches")]
     pub online: crate::online::OnlineSettings,
+    /// Size limit in GB for each automatically trimmed cache (DSD converted
+    /// to PCM, ffmpeg transcodes). 0 = no limit.
+    #[serde(default = "default_cache_limit_gb")]
+    pub cache_limit_gb: u32,
     /// Written as `true` by every build that keeps the settings in
     /// `settings.json`. A catalog without it was last written by an older
     /// build, so the settings inside that catalog are the current ones.
@@ -180,6 +184,10 @@ pub struct ListenProfile {
     pub prefer_exclusive: bool,
     #[serde(default)]
     pub dsd_mode: DsdModePersist,
+}
+
+fn default_cache_limit_gb() -> u32 {
+    crate::cache::DEFAULT_LIMIT_GB
 }
 
 fn default_true() -> bool {
@@ -363,6 +371,12 @@ impl Drop for TestDataDir {
     fn drop(&mut self) {
         TEST_DATA_DIR.with(|slot| *slot.borrow_mut() = None);
     }
+}
+
+/// True when `CHIFI_DATA_DIR` (or a test) chose the data folder: then
+/// nothing is kept outside it, not even in the system temp folder.
+pub fn data_dir_is_overridden() -> bool {
+    data_dir_override().is_some()
 }
 
 fn data_dir_override() -> Option<PathBuf> {
@@ -989,6 +1003,7 @@ mod tests {
             staff_pinyin_tone: false,
             aligner: crate::align::AlignSettings::default(),
             online: crate::online::OnlineSettings::default(),
+            cache_limit_gb: 20,
             settings_split: true,
         };
         apply_session(
@@ -1060,6 +1075,7 @@ mod tests {
             staff_pinyin_tone: false,
             aligner: crate::align::AlignSettings::default(),
             online: crate::online::OnlineSettings::default(),
+            cache_limit_gb: 20,
             settings_split: true,
         };
         let mut value = serde_json::to_value(&state).unwrap();

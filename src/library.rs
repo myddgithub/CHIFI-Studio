@@ -564,6 +564,23 @@ impl Library {
     }
 
     /// Drop cached views. Call after a mutation that changes what the list shows.
+    /// Forget covers kept under `dir` (the cover cache, after it was
+    /// emptied), so they are looked up again when next shown. Returns how
+    /// many tracks were affected.
+    pub fn forget_covers_under(&mut self, dir: &Path) -> usize {
+        let mut changed = 0usize;
+        for track in &mut self.tracks {
+            if track.cover.as_ref().is_some_and(|cover| cover.starts_with(dir)) {
+                track.cover = None;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.note_tracks_changed();
+        }
+        changed
+    }
+
     pub fn note_tracks_changed(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.tree_cache = None;

@@ -472,8 +472,16 @@ fn deezer_cover_url(agent: &ureq::Agent, artist: &str, album: &str) -> Option<St
     best.map(|(_, u)| u)
 }
 
-fn cache_root() -> PathBuf {
-    std::env::temp_dir().join("hifi_player_covers")
+/// Covers taken out of audio files or found online. An existing cache
+/// stays in the system temp folder (the catalog points into it); a new one
+/// goes to the local cache folder, which the system does not clean up.
+pub fn cache_root() -> PathBuf {
+    let temp = std::env::temp_dir().join("hifi_player_covers");
+    if !crate::persist::data_dir_is_overridden() && temp.is_dir() {
+        temp
+    } else {
+        crate::persist::cache_base().join("covers")
+    }
 }
 
 fn path_hash(path: &Path) -> u64 {

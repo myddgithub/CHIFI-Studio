@@ -6,6 +6,7 @@ mod album_meta;
 mod align;
 mod app;
 mod brand;
+mod cache;
 mod cast;
 mod cue;
 mod autoeq;
