@@ -2887,6 +2887,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    #[ignore = "opens an audio output device; run with --ignored on a machine with sound"]
     fn load_and_play_advances_past_idle() {
         let engine = PlaybackEngine::start().expect("start");
         let deadline = Instant::now() + Duration::from_secs(3);
