@@ -2882,7 +2882,6 @@ fn build_waveform(samples: &[f32], bins: usize) -> Vec<WaveBin> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -2904,10 +2903,24 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
 
-        let path = PathBuf::from("/tmp/test_tone.wav");
+        let path = std::env::temp_dir().join(format!(
+            "chifi-test-tone-{}.wav",
+            std::process::id()
+        ));
+        let sample_rate = 44_100u32;
+        let frames = sample_rate as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / sample_rate as f32;
+            let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.2;
+            samples.push(v);
+            samples.push(v);
+        }
+        crate::separate::write_wav_pcm16(&path, &samples, sample_rate)
+            .expect("write test tone");
         assert!(path.is_file(), "need {}", path.display());
         let tick0 = engine.snapshot().engine_tick;
-        engine.send(EngineCommand::LoadAndPlay(path));
+        engine.send(EngineCommand::LoadAndPlay(path.clone()));
 
         // Phase 1: send() must flip status off idle immediately.
         {
@@ -2985,6 +2998,7 @@ mod tests {
                     tick
                 );
                 engine.send(EngineCommand::Shutdown);
+                let _ = std::fs::remove_file(&path);
                 return;
             }
             assert!(
