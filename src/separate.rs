@@ -86,7 +86,8 @@ impl StemKind {
 /// Persisted separation preferences.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SepSettings {
-    /// Shell command with `{in}`, `{out}`, `{model}` placeholders.
+    /// Command line with `{in}`, `{out}`, `{model}` placeholders. It is split
+    /// into words and run directly; no shell is involved.
     #[serde(default = "default_cmd")]
     pub cmd: String,
     #[serde(default = "default_model")]
@@ -285,17 +286,7 @@ impl RunningSep {
         self.cancel.store(true, Ordering::SeqCst);
         let mut guard = self.child.lock().unwrap();
         if let Some(child) = guard.as_mut() {
-            #[cfg(windows)]
-            {
-                // `cmd /C` starts python as a child; kill the whole tree.
-                let pid = child.id().to_string();
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid, "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            let _ = child.kill();
+            kill_tree(child);
         }
     }
 
@@ -361,16 +352,7 @@ impl Installer {
         self.cancel.store(true, Ordering::SeqCst);
         let mut guard = self.child.lock().unwrap();
         if let Some(child) = guard.as_mut() {
-            #[cfg(windows)]
-            {
-                let pid = child.id().to_string();
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid, "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            let _ = child.kill();
+            kill_tree(child);
         }
     }
 
@@ -460,6 +442,24 @@ fn install_steps(
         run_step(cmd, slot, cancel, tx)?;
     }
     Ok(())
+}
+
+/// Stop a child process and everything it started. Python launches workers
+/// of its own (and `pip` launches compilers), and killing only the parent
+/// leaves those running.
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut kill = hidden(Command::new("taskkill"));
+        let _ = kill
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
 }
 
 pub(crate) fn hidden(#[allow(unused_mut)] mut cmd: Command) -> Command {
@@ -777,12 +777,261 @@ pub fn find_in_dir(dir: &Path) -> Option<StemSet> {
     }
 }
 
-/// Substitute placeholders. Paths are quoted unless the template already has
-/// them in quotes; double quoting (`""C:\x""`) makes `cmd /C` fail.
-pub fn expand(template: &str, source: &Path, out_dir: &Path, model: &str) -> String {
-    let s = replace_path(template, "{in}", source);
-    let s = replace_path(&s, "{out}", out_dir);
-    s.replace("{model}", model)
+/// One word of a command template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Word {
+    text: String,
+    /// Any part of it was inside quotes, so it is data, never an operator.
+    quoted: bool,
+}
+
+/// Split a command template into words the way a command line is written:
+/// blanks separate words and double quotes keep blanks inside one word. On
+/// macOS/Linux single quotes and backslash escapes work too. Nothing else is
+/// special, because no shell ever sees the result.
+fn split_template(template: &str) -> Result<Vec<Word>, String> {
+    let mut words = Vec::new();
+    let mut text = String::new();
+    let mut quoted = false;
+    let mut started = false;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut chars = template.chars();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                text.push(c);
+            }
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+            quoted = true;
+            started = true;
+            continue;
+        }
+        if cfg!(not(windows)) {
+            if c == '\'' && !in_double {
+                in_single = true;
+                quoted = true;
+                started = true;
+                continue;
+            }
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    text.push(next);
+                    started = true;
+                }
+                continue;
+            }
+        }
+        if c.is_whitespace() && !in_double {
+            if started {
+                words.push(Word {
+                    text: std::mem::take(&mut text),
+                    quoted,
+                });
+                quoted = false;
+                started = false;
+            }
+            continue;
+        }
+        text.push(c);
+        started = true;
+    }
+    if in_double || in_single {
+        return Err("命令模板里的引号没有配对".into());
+    }
+    if started {
+        words.push(Word { text, quoted });
+    }
+    Ok(words)
+}
+
+/// `&&`, `|`, `> file` and the like only mean something to a shell.
+fn is_shell_operator(word: &str) -> bool {
+    matches!(word, "&&" | "||" | "|" | "&" | ";" | "2>&1" | "1>&2")
+        || word.starts_with('>')
+        || word.starts_with('<')
+        || word.starts_with("2>")
+        || word.starts_with("1>")
+}
+
+/// Expand environment variables in template text: `%NAME%` on Windows,
+/// `$NAME`, `${NAME}` and a leading `~/` elsewhere. A shell used to do this.
+/// Unknown names are left as written.
+fn expand_env(text: &str) -> String {
+    #[cfg(windows)]
+    {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(open) = rest.find('%') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('%') else {
+                break;
+            };
+            let name = &after[..close];
+            let value = if name.is_empty() || name.contains(char::is_whitespace) {
+                None
+            } else {
+                std::env::var(name).ok()
+            };
+            match value {
+                Some(value) => {
+                    out.push_str(&rest[..open]);
+                    out.push_str(&value);
+                    rest = &after[close + 1..];
+                }
+                None => {
+                    // Not a variable: keep the first '%' and look again after it.
+                    out.push_str(&rest[..open + 1]);
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        let mut text = text.to_string();
+        if let Some(tail) = text.strip_prefix("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                text = format!("{home}/{tail}");
+            }
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(pos) = rest.find('$') {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + 1..];
+            let (name, tail) = if let Some(body) = after.strip_prefix('{') {
+                match body.find('}') {
+                    Some(close) => (&body[..close], &body[close + 1..]),
+                    None => ("", after),
+                }
+            } else {
+                let len = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len());
+                (&after[..len], &after[len..])
+            };
+            match (name.is_empty(), std::env::var(name)) {
+                (false, Ok(value)) => {
+                    out.push_str(&value);
+                    rest = tail;
+                }
+                _ => {
+                    out.push('$');
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// Put the source, output folder and model into one template word. The values
+/// go in as they are: a path may contain blanks, quotes, `&` or `%` and still
+/// arrives as a single argument.
+fn fill_word(word: &str, source: &Path, out_dir: &Path, model: &str) -> std::ffi::OsString {
+    let mut out = std::ffi::OsString::new();
+    let mut rest = word;
+    loop {
+        let next = [("{in}", 0u8), ("{out}", 1), ("{model}", 2)]
+            .into_iter()
+            .filter_map(|(mark, which)| rest.find(mark).map(|pos| (pos, mark, which)))
+            .min_by_key(|(pos, _, _)| *pos);
+        let Some((pos, mark, which)) = next else {
+            out.push(expand_env(rest));
+            return out;
+        };
+        out.push(expand_env(&rest[..pos]));
+        match which {
+            0 => out.push(source.as_os_str()),
+            1 => out.push(out_dir.as_os_str()),
+            _ => out.push(model),
+        }
+        rest = &rest[pos + mark.len()..];
+    }
+}
+
+/// The program and its arguments for one separation run.
+///
+/// The template used to be pasted into one string and handed to `cmd /C` (or
+/// `sh -c`). A file or folder name is not under the player's control, and in a
+/// shell command line `&`, `|`, `%NAME%`, `^` or a quote inside a name changes
+/// what runs. The template is now split into words first and the names are
+/// filled in afterwards, and the program is started directly.
+pub fn command_argv(
+    template: &str,
+    source: &Path,
+    out_dir: &Path,
+    model: &str,
+) -> Result<Vec<std::ffi::OsString>, String> {
+    let words = split_template(template)?;
+    if words.is_empty() {
+        return Err("命令模板是空的".into());
+    }
+    if let Some(op) = words
+        .iter()
+        .find(|w| !w.quoted && is_shell_operator(&w.text))
+    {
+        return Err(format!(
+            "命令模板是直接运行的，不经过命令行解释器，「{}」在这里不起作用。\
+             需要多步操作时请写成脚本文件，再在模板里调用它。",
+            op.text
+        ));
+    }
+    Ok(words
+        .iter()
+        .map(|w| fill_word(&w.text, source, out_dir, model))
+        .collect())
+}
+
+/// One line for the log: the arguments, quoted where they contain blanks.
+pub fn display_command(argv: &[std::ffi::OsString]) -> String {
+    argv.iter()
+        .map(|arg| {
+            let text = arg.to_string_lossy();
+            if text.is_empty() || text.chars().any(char::is_whitespace) {
+                format!("\"{text}\"")
+            } else {
+                text.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Find the program the way a command prompt would. A bare name such as
+/// `demucs` may be `demucs.cmd` or `demucs.bat`; the system only adds `.exe`
+/// by itself, so look through PATH with every PATHEXT ending.
+fn resolve_program(program: &std::ffi::OsStr) -> PathBuf {
+    let direct = PathBuf::from(program);
+    #[cfg(windows)]
+    {
+        let bare = direct.components().count() == 1 && direct.extension().is_none();
+        if bare {
+            let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+            if let Some(paths) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&paths) {
+                    for ext in exts.split(';').filter(|e| !e.is_empty()) {
+                        let mut name = program.to_os_string();
+                        name.push(ext);
+                        let candidate = dir.join(name);
+                        if candidate.is_file() {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    direct
 }
 
 /// Demucs normally creates `<out>/<model>/<track name>/vocals.wav`. On Windows
@@ -804,30 +1053,6 @@ pub fn demucs_safe_command(template: &str) -> String {
     out.push_str(&template[..end]);
     out.push_str(" --filename \"{stem}.{ext}\"");
     out.push_str(&template[end..]);
-    out
-}
-
-fn replace_path(template: &str, placeholder: &str, path: &Path) -> String {
-    let mut out = String::with_capacity(template.len() + 32);
-    let mut rest = template;
-    while let Some(pos) = rest.find(placeholder) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + placeholder.len()..];
-        let already_quoted = out.ends_with('"') && after.starts_with('"');
-        let text = path.to_string_lossy();
-        if already_quoted {
-            out.push_str(&text);
-        } else if text.chars().any(char::is_whitespace) {
-            out.push('"');
-            out.push_str(&text);
-            out.push('"');
-        } else {
-            // No spaces: leave it bare. A quoted first token confuses `cmd /C`.
-            out.push_str(&text);
-        }
-        rest = after;
-    }
-    out.push_str(rest);
     out
 }
 
@@ -855,9 +1080,10 @@ pub fn start_with_input(
     fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
     let log_path = dir.join("separate.log");
     let template = demucs_safe_command(&settings.cmd);
-    let model = settings.model.clone();
-    let src = input.to_path_buf();
     let out = work.clone();
+    // Checked here, before the worker starts, so a bad template is reported
+    // at once instead of as a failed job.
+    let argv = command_argv(&template, input, &out, &settings.model)?;
 
     let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -871,8 +1097,7 @@ pub fn start_with_input(
         std::thread::Builder::new()
             .name("hifi-separate".into())
             .spawn(move || {
-                let line = expand(&template, &src, &out, &model);
-                let result = run_job(&line, &log_path, &child_slot, &cancel, &tx, &source, &out);
+                let result = run_job(&argv, &log_path, &child_slot, &cancel, &tx, &source, &out);
                 let _ = tx.send(SepEvent::Done(result));
             })
             .map_err(|e| format!("spawn worker: {e}"))?;
@@ -960,7 +1185,7 @@ pub fn write_wav_pcm24(path: &Path, samples: &[f32], sr: u32) -> Result<(), Stri
 }
 
 fn run_job(
-    line: &str,
+    argv: &[std::ffi::OsString],
     log_path: &Path,
     child_slot: &Arc<Mutex<Option<std::process::Child>>>,
     cancel: &Arc<AtomicBool>,
@@ -975,17 +1200,24 @@ fn run_job(
         .ok()
         .map(|f| Arc::new(Mutex::new(f)));
     if let Some(f) = &log {
-        let _ = writeln!(f.lock().unwrap(), "\n=== {} ===", line);
+        let _ = writeln!(f.lock().unwrap(), "\n=== {} ===", display_command(argv));
     }
 
-    let mut cmd = shell(line);
-    cmd.stdout(Stdio::piped())
+    let Some((program, args)) = argv.split_first() else {
+        return Err("命令模板是空的".into());
+    };
+    // CREATE_NO_WINDOW: without it every separation flashes a black console
+    // window (the app itself is a GUI subsystem binary).
+    let mut cmd = hidden(Command::new(resolve_program(program)));
+    cmd.args(args)
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| {
         format!(
-            "cannot start command: {e}\n\
-             Install Demucs (`pip install -U demucs`) or set the command template."
+            "cannot start {}: {e}\n\
+             Install Demucs (`pip install -U demucs`) or set the command template.",
+            program.to_string_lossy()
         )
     })?;
     let stdout = child.stdout.take();
@@ -1057,31 +1289,6 @@ fn log_tail(path: &Path, lines: usize) -> String {
         out = out.chars().skip(count - 240).collect();
     }
     out
-}
-
-fn shell(line: &str) -> Command {    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut c = Command::new("cmd");
-        c.arg("/C");
-        // CREATE_NO_WINDOW: without this every separation flashes a black
-        // console window (the app itself is a GUI subsystem binary).
-        c.creation_flags(0x0800_0000);
-        // cmd's /C quote rule: when the command starts with a quoted program,
-        // wrap the whole line in one more pair of quotes.
-        if line.trim_start().starts_with('"') {
-            c.raw_arg(format!("\"{line}\""));
-        } else {
-            c.raw_arg(line);
-        }
-        c
-    }
-    #[cfg(not(windows))]
-    {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(line);
-        c
-    }
 }
 
 fn pump<R: Read>(mut reader: R, tx: Sender<SepEvent>, log: Option<Arc<Mutex<fs::File>>>) {
@@ -1481,12 +1688,128 @@ mod tests {
         }
     }
 
+    fn argv(template: &str, source: &str, out: &str) -> Vec<String> {
+        command_argv(template, Path::new(source), Path::new(out), "htdemucs")
+            .expect("argv")
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
     #[test]
-    fn expand_quotes_paths() {
-        let out = expand(DEFAULT_CMD, Path::new("C:/music/a b.flac"), Path::new("C:/cache x"), "htdemucs");
-        assert!(out.contains("\"C:/music/a b.flac\""));
-        assert!(out.contains("\"C:/cache x\""));
-        assert!(out.contains("-n htdemucs"));
+    fn default_command_becomes_one_argument_per_word() {
+        let got = argv(DEFAULT_CMD, "C:/music/a b.flac", "C:/cache x");
+        assert_eq!(
+            got,
+            [
+                "python",
+                "-m",
+                "demucs.separate",
+                "--two-stems=vocals",
+                "--filename",
+                "{stem}.{ext}",
+                "-n",
+                "htdemucs",
+                "-o",
+                "C:/cache x",
+                "C:/music/a b.flac",
+            ]
+        );
+    }
+
+    /// The reason the shell was removed: these names used to be pasted into a
+    /// `cmd /C` line, where `&` starts a second command.
+    #[test]
+    fn file_names_cannot_add_commands_or_arguments() {
+        let nasty = "C:/music/AC&DC & calc.exe \" --help %PATH% ^ | x.flac";
+        let got = argv("tool -o {out} {in}", nasty, "C:/out & del");
+        assert_eq!(got, ["tool", "-o", "C:/out & del", nasty]);
+        // Inside a longer word too.
+        let got = argv("tool --input={in}", nasty, "C:/out");
+        assert_eq!(got, ["tool", format!("--input={nasty}").as_str()]);
+        // A name that looks like a placeholder is not expanded again.
+        let got = argv("tool {in} {model}", "C:/{out}/{model}.flac", "C:/real");
+        assert_eq!(got, ["tool", "C:/{out}/{model}.flac", "htdemucs"]);
+    }
+
+    #[test]
+    fn shell_syntax_in_the_template_is_refused_with_a_reason() {
+        for template in [
+            "python a.py {in} && python b.py",
+            "tool {in} > out.txt",
+            "tool {in} 2>&1",
+            "tool {in} | other",
+            "tool {in} >out.txt",
+        ] {
+            let err = command_argv(template, Path::new("a"), Path::new("b"), "m").unwrap_err();
+            assert!(err.contains("不经过命令行解释器"), "{template}: {err}");
+        }
+        // Quoted, the same characters are plain data.
+        let got = argv("tool \"&&\" \">x\" {in}", "a", "b");
+        assert_eq!(got, ["tool", "&&", ">x", "a"]);
+        assert!(command_argv("tool \"{in}", Path::new("a"), Path::new("b"), "m").is_err());
+        assert!(command_argv("   ", Path::new("a"), Path::new("b"), "m").is_err());
+    }
+
+    #[test]
+    fn environment_variables_in_the_template_still_expand() {
+        std::env::set_var("CHIFI_SEP_TEST_DIR", "C:/tools dir");
+        #[cfg(windows)]
+        let got = argv("%CHIFI_SEP_TEST_DIR%/run.exe 50% %NO_SUCH_VAR_X% {in}", "a", "b");
+        #[cfg(not(windows))]
+        let got = argv("$CHIFI_SEP_TEST_DIR/run.exe 50% ${NO_SUCH_VAR_X} {in}", "a", "b");
+        assert_eq!(got[0], "C:/tools dir/run.exe");
+        assert_eq!(got[1], "50%");
+        assert!(got[2].contains("NO_SUCH_VAR_X"), "unknown names stay as written");
+        assert_eq!(got[3], "a");
+        // A variable-looking file name is not expanded.
+        let got = argv("tool {in}", "C:/%CHIFI_SEP_TEST_DIR%/$CHIFI_SEP_TEST_DIR.flac", "b");
+        assert_eq!(got[1], "C:/%CHIFI_SEP_TEST_DIR%/$CHIFI_SEP_TEST_DIR.flac");
+    }
+
+    /// Runs a real child process and checks what it received.
+    #[test]
+    fn a_hostile_file_name_reaches_the_program_as_one_argument() {
+        let dir = temp_dir("argv");
+        let marker = dir.join("pwned.txt");
+        // With a shell this name would create `pwned.txt`.
+        let name = format!("a & echo x > \"{}\" & b.flac", marker.display());
+        let script = dir.join("echo_args.py");
+        fs::write(
+            &script,
+            "import sys, json\nopen(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(sys.argv[2:]))\n",
+        )
+        .unwrap();
+        let Ok(python) = system_python() else {
+            eprintln!("skipped: no Python on this machine");
+            return;
+        };
+        let report = dir.join("args.json");
+        let template = format!(
+            "\"{}\" \"{}\" \"{}\" {{in}} -o {{out}}",
+            python.display(),
+            script.display(),
+            report.display()
+        );
+        let argv = command_argv(&template, Path::new(&name), &dir.join("out dir"), "m").unwrap();
+        let (program, args) = argv.split_first().unwrap();
+        let status = hidden(Command::new(resolve_program(program)))
+            .args(args)
+            .status()
+            .expect("run python");
+        assert!(status.success());
+        let seen: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(
+            seen,
+            [
+                name.clone(),
+                "-o".to_string(),
+                dir.join("out dir").to_string_lossy().into_owned()
+            ]
+        );
+        assert!(!marker.exists(), "the file name was executed as a command");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1533,29 +1856,18 @@ mod tests {
     }
 
     #[test]
-    fn expand_does_not_double_quote() {
-        let out = expand(
-            "python x -o {out} {in}",
-            Path::new("C:/a b.wav"),
-            Path::new("C:/out dir"),
-            "htdemucs",
+    fn quoting_in_the_template_does_not_change_the_arguments() {
+        let bare = argv("python x -o {out} {in}", "C:/a b.wav", "C:/out dir");
+        let quoted = argv("python x -o \"{out}\" \"{in}\"", "C:/a b.wav", "C:/out dir");
+        assert_eq!(bare, ["python", "x", "-o", "C:/out dir", "C:/a b.wav"]);
+        assert_eq!(bare, quoted);
+        // A quoted program path with blanks is one word.
+        let got = argv("\"C:/Program Files/py/python.exe\" -m x {in}", "a", "b");
+        assert_eq!(got[0], "C:/Program Files/py/python.exe");
+        assert_eq!(
+            display_command(&command_argv("p \"a b\" c", Path::new("i"), Path::new("o"), "m").unwrap()),
+            "p \"a b\" c"
         );
-        assert_eq!(out, "python x -o \"C:/out dir\" \"C:/a b.wav\"");
-        assert!(!out.contains("\"\""));
-        let quoted = expand(
-            "python x -o \"{out}\" \"{in}\"",
-            Path::new("C:/a b.wav"),
-            Path::new("C:/out dir"),
-            "htdemucs",
-        );
-        assert_eq!(quoted, "python x -o \"C:/out dir\" \"C:/a b.wav\"");
-        let bare = expand(
-            "python x -o {out} {in}",
-            Path::new("C:/a.wav"),
-            Path::new("C:/out"),
-            "htdemucs",
-        );
-        assert_eq!(bare, "python x -o C:/out C:/a.wav");
     }
 
     #[test]

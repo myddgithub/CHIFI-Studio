@@ -40,6 +40,9 @@ fn hidden(cmd: &mut Command) {
 }
 
 /// Locate ffmpeg: PATH first, then the usual Windows install locations.
+///
+/// A hit is remembered, because finding it means starting `ffmpeg -version`.
+/// A miss is not, so installing ffmpeg while the player runs is picked up.
 pub fn find_ffmpeg() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("FFMPEG") {
         let p = PathBuf::from(p);
@@ -47,9 +50,32 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    static FOUND: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    if let Ok(found) = FOUND.lock() {
+        if let Some(path) = found.as_ref() {
+            return Some(path.clone());
+        }
+    }
+    let located = locate_ffmpeg();
+    if let (Some(path), Ok(mut found)) = (located.as_ref(), FOUND.lock()) {
+        *found = Some(path.clone());
+    }
+    located
+}
+
+fn locate_ffmpeg() -> Option<PathBuf> {
     let names = ["ffmpeg", "ffmpeg.exe"];
     for name in names {
-        if let Ok(out) = Command::new(name).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status() {
+        let mut probe = Command::new(name);
+        // Without this a console window flashes each time (GUI subsystem app).
+        hidden(&mut probe);
+        if let Ok(out) = probe
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
             if out.success() {
                 return Some(PathBuf::from(name));
             }

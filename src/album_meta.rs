@@ -458,8 +458,107 @@ fn taggable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Remux tags into a temporary file, then replace the original. DSD and ISO
-/// stay untouched; their metadata lives in the sidecar and the playlist.
+/// MD5 over the audio packets of a file, as ffmpeg reads them without
+/// decoding. Two files with the same value carry the same audio, whatever
+/// their tags, padding or cover art look like.
+fn audio_fingerprint(ffmpeg: &Path, path: &Path) -> Result<String, String> {
+    let mut cmd = crate::separate::hidden(Command::new(ffmpeg));
+    let out = cmd
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-map", "0:a", "-c", "copy", "-f", "md5", "-"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("MD5="))
+        .unwrap_or("")
+        .to_string();
+    if !out.status.success() || value.len() != 32 {
+        return Err(format!("cannot read the audio of {}", path.display()));
+    }
+    Ok(value)
+}
+
+/// The retagged copy must hold exactly the audio of the original.
+fn same_audio(ffmpeg: &Path, original: &Path, copy: &Path) -> Result<(), String> {
+    let want = audio_fingerprint(ffmpeg, original)?;
+    let got = audio_fingerprint(ffmpeg, copy)?;
+    if want != got {
+        return Err("retagged copy does not match the original audio".into());
+    }
+    Ok(())
+}
+
+fn tag_sibling(path: &Path, kind: &str) -> PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("bin");
+    path.with_extension(format!("chifi-{kind}.{ext}"))
+}
+
+/// Put `copy` in the place of `path`.
+///
+/// `check` runs first, while the original is still where it was; when it
+/// fails the copy is deleted and nothing else changes. The original is then
+/// moved aside, the copy moved in, and only after the new file is seen in
+/// place with the copy's size is the original deleted. Any failure on the way
+/// puts the original back.
+fn replace_checked(
+    path: &Path,
+    copy: &Path,
+    check: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let copy_len = fs::metadata(copy).map(|m| m.len()).unwrap_or(0);
+    if copy_len == 0 {
+        let _ = fs::remove_file(copy);
+        return Err("retagged copy is empty".into());
+    }
+    if let Err(err) = check(path, copy) {
+        let _ = fs::remove_file(copy);
+        return Err(err);
+    }
+    let backup = tag_sibling(path, "bak");
+    if backup.exists() {
+        // Left by an interrupted run. It may be the only good copy of some
+        // earlier state, so it is never deleted blindly.
+        let _ = fs::remove_file(copy);
+        return Err(format!("backup already exists: {}", backup.display()));
+    }
+    fs::rename(path, &backup).map_err(|e| {
+        let _ = fs::remove_file(copy);
+        e.to_string()
+    })?;
+    if let Err(err) = fs::rename(copy, path) {
+        let _ = fs::rename(&backup, path);
+        let _ = fs::remove_file(copy);
+        return Err(err.to_string());
+    }
+    let in_place = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if in_place != copy_len {
+        let _ = fs::remove_file(path);
+        let _ = fs::rename(&backup, path);
+        return Err("retagged file did not arrive intact; original restored".into());
+    }
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
+/// A run that stopped between the two renames leaves the audio only under its
+/// backup name. Put it back before anything else touches the folder.
+fn restore_interrupted(path: &Path) {
+    let backup = tag_sibling(path, "bak");
+    if !path.exists() && backup.is_file() {
+        let _ = fs::rename(&backup, path);
+    }
+}
+
+/// Remux tags into a temporary file, check it, then replace the original. DSD
+/// and ISO stay untouched; their metadata lives in the sidecar and the playlist.
 pub fn write_file_tags(path: &Path, title: &str, artist: &str, album: &str) -> Result<(), String> {
     if path.to_string_lossy().contains("|SACD|") || !taggable(path) {
         return Err("tags skipped".into());
@@ -467,13 +566,11 @@ pub fn write_file_tags(path: &Path, title: &str, artist: &str, album: &str) -> R
     let Some(ffmpeg) = crate::transcode::find_ffmpeg() else {
         return Err("ffmpeg missing".into());
     };
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("bin");
-    let tmp = path.with_extension(format!("chifi-tag.{ext}"));
-    let status = Command::new(ffmpeg)
-        .args(["-y", "-i"])
+    restore_interrupted(path);
+    let tmp = tag_sibling(path, "tag");
+    let mut cmd = crate::separate::hidden(Command::new(&ffmpeg));
+    let status = cmd
+        .args(["-y", "-nostdin", "-i"])
         .arg(path)
         .args(["-map", "0", "-c", "copy", "-metadata"])
         .arg(format!("title={title}"))
@@ -491,19 +588,7 @@ pub fn write_file_tags(path: &Path, title: &str, artist: &str, album: &str) -> R
         let _ = fs::remove_file(&tmp);
         return Err("ffmpeg tag write failed".into());
     }
-    let backup = path.with_extension(format!("chifi-bak.{ext}"));
-    let _ = fs::remove_file(&backup);
-    fs::rename(path, &backup).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::rename(&backup, path);
-        let _ = fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    let _ = fs::remove_file(&backup);
-    Ok(())
+    replace_checked(path, &tmp, |original, copy| same_audio(&ffmpeg, original, copy))
 }
 
 #[cfg(test)]
@@ -537,5 +622,139 @@ mod tests {
         assert_eq!(by_number.title, "小城故事");
         let by_title = match_track(Path::new("甜蜜蜜.flac"), "甜蜜蜜", &tracks).unwrap();
         assert_eq!(by_title.number, 2);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chifi-tag-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_copy_that_fails_the_check_never_replaces_the_original() {
+        let dir = temp_dir("reject");
+        let path = dir.join("song.flac");
+        let copy = tag_sibling(&path, "tag");
+        fs::write(&path, b"original audio").unwrap();
+        fs::write(&copy, b"broken").unwrap();
+        let err = replace_checked(&path, &copy, |_, _| Err("different audio".into())).unwrap_err();
+        assert_eq!(err, "different audio");
+        assert_eq!(fs::read(&path).unwrap(), b"original audio");
+        assert_eq!(names(&dir), ["song.flac"], "no temporary or backup file is left");
+
+        // An empty copy is refused before the check even runs.
+        fs::write(&copy, b"").unwrap();
+        assert!(replace_checked(&path, &copy, |_, _| Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original audio");
+        assert_eq!(names(&dir), ["song.flac"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_checked_copy_replaces_the_original_and_the_backup_goes() {
+        let dir = temp_dir("accept");
+        let path = dir.join("song.flac");
+        let copy = tag_sibling(&path, "tag");
+        fs::write(&path, b"original audio").unwrap();
+        fs::write(&copy, b"retagged audio").unwrap();
+        replace_checked(&path, &copy, |original, copy| {
+            // The original is still in place while the check runs.
+            assert_eq!(fs::read(original).unwrap(), b"original audio");
+            assert_eq!(fs::read(copy).unwrap(), b"retagged audio");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"retagged audio");
+        assert_eq!(names(&dir), ["song.flac"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_backup_is_never_deleted_and_an_interrupted_run_is_undone() {
+        let dir = temp_dir("backup");
+        let path = dir.join("song.flac");
+        let copy = tag_sibling(&path, "tag");
+        let backup = tag_sibling(&path, "bak");
+        fs::write(&path, b"current").unwrap();
+        fs::write(&backup, b"older state").unwrap();
+        fs::write(&copy, b"retagged").unwrap();
+        assert!(replace_checked(&path, &copy, |_, _| Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"current");
+        assert_eq!(fs::read(&backup).unwrap(), b"older state");
+
+        // The audio exists only under the backup name: put it back.
+        fs::remove_file(&path).unwrap();
+        restore_interrupted(&path);
+        assert_eq!(fs::read(&path).unwrap(), b"older state");
+        assert!(!backup.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Real ffmpeg: tags are written and the audio is bit-identical afterwards.
+    #[test]
+    fn tags_are_written_and_the_audio_is_unchanged() {
+        let Some(ffmpeg) = crate::transcode::find_ffmpeg() else {
+            eprintln!("skipped: ffmpeg not found");
+            return;
+        };
+        let dir = temp_dir("ffmpeg");
+        let wav = dir.join("tone.wav");
+        let samples: Vec<f32> = (0..44_100 * 2)
+            .flat_map(|i| {
+                let v = (i as f32 * 0.05).sin() * 0.5;
+                [v, v]
+            })
+            .collect();
+        crate::separate::write_wav_pcm16(&wav, &samples, 44_100).unwrap();
+        let flac = dir.join("01 - 小城故事 & more.flac");
+        let made = crate::separate::hidden(Command::new(&ffmpeg))
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .arg(&flac)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let before = audio_fingerprint(&ffmpeg, &flac).unwrap();
+        let pcm_before = crate::engine::decoder::decode_file(&flac, 44_100).unwrap().samples;
+
+        write_file_tags(&flac, "小城故事", "邓丽君", "岛国之情歌").unwrap();
+
+        assert_eq!(audio_fingerprint(&ffmpeg, &flac).unwrap(), before);
+        let pcm_after = crate::engine::decoder::decode_file(&flac, 44_100).unwrap().samples;
+        assert_eq!(pcm_before, pcm_after, "decoded audio changed");
+        let tags = crate::engine::decoder::probe_info(&flac).expect("probe");
+        assert_eq!(tags.title, "小城故事");
+        assert_eq!(tags.artist, "邓丽君");
+        assert_eq!(tags.album, "岛国之情歌");
+        assert_eq!(
+            names(&dir),
+            ["01 - 小城故事 & more.flac", "tone.wav"],
+            "no temporary or backup file is left"
+        );
+
+        // A different file is told apart.
+        let other = dir.join("other.flac");
+        let quiet: Vec<f32> = samples.iter().map(|v| v * 0.5).collect();
+        crate::separate::write_wav_pcm16(&wav, &quiet, 44_100).unwrap();
+        crate::separate::hidden(Command::new(&ffmpeg))
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .arg(&other)
+            .status()
+            .unwrap();
+        assert!(same_audio(&ffmpeg, &flac, &other).is_err());
+        assert!(same_audio(&ffmpeg, &flac, &flac).is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
