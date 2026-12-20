@@ -22,9 +22,8 @@ int hifi_asio_dsd_probe(const char *name_or_clsid);
 /* Open a native DSD output session.
  * dsd_rate: 2822400 (DSD64), 5644800 (DSD128), …
  * channels: 1 or 2
- * reserve_per_channel: bytes per channel to reserve up front. Pass the size of
- *   the block the caller submits before hifi_asio_dsd_start, plus read-ahead,
- *   so appends never reallocate inside the driver callback. 0 = 8 MiB.
+ * reserve_per_channel: ignored. The queue grows in fixed blocks and the
+ *   driver callback never allocates. Kept so the ABI does not change.
  * Returns 0 on success and writes opaque handle to *out_handle.
  * Creates ASIO buffers. Does not start streaming. */
 int hifi_asio_dsd_open(
@@ -38,10 +37,9 @@ int hifi_asio_dsd_open(
  * Before start, or append after start. Returns 0 on success. */
 int hifi_asio_dsd_submit(void *handle, const uint8_t *bytes, size_t nbytes);
 
-/* Drop audio the DAC has not played yet and continue with these bytes at
- * the live read position. Does not rewind the cursor and does not stop
- * ASIO. One hardware buffer already given to the driver may still be the
- * previous track. Returns 0 on success. */
+/* Drop audio the DAC has not played yet and continue with these bytes from
+ * the next driver buffer on. Does not stop ASIO. One hardware buffer already
+ * given to the driver may still be the previous track. Returns 0 on success. */
 int hifi_asio_dsd_cut_and_append(void *handle, const uint8_t *bytes, size_t nbytes);
 
 /* Start ASIO streaming. */
@@ -69,13 +67,16 @@ int hifi_asio_dsd_set_paused(void *handle, int paused);
 /* Envelope at the read cursor (0.0–1.0 per channel), updated by the callback. */
 int hifi_asio_dsd_meter(void *handle, float *l, float *r);
 
-/* Worst callback wait for the buffer lock since the session opened, in µs. */
-long hifi_asio_dsd_max_lock_wait_us(void);
+/* Longest the driver callback took to fill one buffer since the session
+ * opened, in µs. The callback takes no lock, so a large value means the
+ * thread was descheduled. */
+long hifi_asio_dsd_max_callback_us(void);
 
-/* Longest the producer held the buffer lock for one append, in µs. If this is
- * small while the callback wait is large, the callback was descheduled rather
- * than blocked. */
-long hifi_asio_dsd_max_hold_us(void);
+/* Times since the session opened that the driver ran out of queued audio and
+ * more arrived afterwards without a cut: each is a stretch of silence inside
+ * the music. Running dry at the end of a track is not counted until the next
+ * track is appended behind it. */
+long hifi_asio_dsd_gaps(void);
 
 /* Stop and destroy. Safe on NULL. */
 void hifi_asio_dsd_close(void *handle);

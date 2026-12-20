@@ -3,6 +3,8 @@ pub mod decoder;
 pub mod dsd;
 pub mod exclusive_plan;
 pub mod dsd_out;
+#[cfg(test)]
+mod dsd_queue_tests;
 pub mod dsp;
 pub mod output;
 pub mod output_worker;

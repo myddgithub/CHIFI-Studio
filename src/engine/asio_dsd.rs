@@ -59,8 +59,8 @@ fn hifi_asio_dsd_probe(clsid_utf8: *const i8) -> i32;
     fn hifi_asio_dsd_set_paused(handle: *mut std::ffi::c_void, paused: i32) -> i32;
     fn hifi_asio_dsd_meter(handle: *mut std::ffi::c_void, l: *mut f32, r: *mut f32) -> i32;
     fn hifi_asio_dsd_recover(handle: *mut std::ffi::c_void) -> i32;
-    fn hifi_asio_dsd_max_lock_wait_us() -> i32;
-    fn hifi_asio_dsd_max_hold_us() -> i32;
+    fn hifi_asio_dsd_max_callback_us() -> std::ffi::c_long;
+    fn hifi_asio_dsd_gaps() -> std::ffi::c_long;
     fn hifi_asio_dsd_close(handle: *mut std::ffi::c_void);
     fn hifi_asio_dsd_last_error() -> *const i8;
 }
@@ -1861,11 +1861,11 @@ impl Drop for NativeDsdSession {
         if let Some(j) = self.join.take() {
             join_within(j, JOIN_WAIT_FEED, "asio-native-dsd");
         }
-        let wait = unsafe { hifi_asio_dsd_max_lock_wait_us() };
-        let hold = unsafe { hifi_asio_dsd_max_hold_us() };
-        if wait > 0 || hold > 0 {
+        let callback = unsafe { hifi_asio_dsd_max_callback_us() };
+        let gaps = unsafe { hifi_asio_dsd_gaps() };
+        if callback > 0 || gaps > 0 {
             engine_log(&format!(
-                "ASIO native max callback lock wait {wait} us, max producer hold {hold} us"
+                "ASIO native max callback {callback} us, silence gaps inside queued audio {gaps}"
             ));
         }
     }

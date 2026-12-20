@@ -6,11 +6,14 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.png");
     println!("cargo:rerun-if-changed=assets/icon.svg");
     println!("cargo:rerun-if-env-changed=CPAL_ASIO_DIR");
+    println!("cargo:rerun-if-env-changed=HIFI_ASIO_NATIVE");
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim.cpp");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim_stub.cpp");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim.h");
+    println!("cargo:rerun-if-changed=native/dsd_queue.h");
+    println!("cargo:rerun-if-changed=native/dsd_queue_capi.cpp");
     println!("cargo:rustc-check-cfg=cfg(asio_native_sdk)");
 
     // Embed Windows .exe icon and version info.
@@ -42,6 +45,7 @@ fn main() {
     build.cpp(true);
     build.include("native");
     build.file("native/asio_dsd_shim_stub.cpp");
+    build.file("native/dsd_queue_capi.cpp");
 
     // `--features asio` pulls cpal's asio-sys, which already compiles the SDK
     // objects (and needs LLVM/bindgen). `HIFI_ASIO_NATIVE=1` compiles those
@@ -75,6 +79,7 @@ fn main() {
         // Static libstdc++, so a double-click does not need libstdc++-6.dll on PATH.
         real.cpp_link_stdlib_static(true);
         real.file("native/asio_dsd_shim.cpp");
+        real.file("native/dsd_queue_capi.cpp");
 
         // With --features asio, asio-sys already links asio.cpp / asiodrivers.cpp /
         // asiolist.cpp. Compiling them again duplicates ASIOInit.

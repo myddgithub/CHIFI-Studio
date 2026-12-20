@@ -34,9 +34,9 @@ extern "C" int hifi_asio_dsd_meter(void *, float *l, float *r) {
   return 0;
 }
 
-extern "C" long hifi_asio_dsd_max_lock_wait_us(void) { return 0; }
+extern "C" long hifi_asio_dsd_max_callback_us(void) { return 0; }
 
-extern "C" long hifi_asio_dsd_max_hold_us(void) { return 0; }
+extern "C" long hifi_asio_dsd_gaps(void) { return 0; }
 
 extern "C" void hifi_asio_dsd_close(void *) {}
 
