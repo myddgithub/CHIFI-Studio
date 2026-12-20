@@ -77,7 +77,7 @@ macOS：
 发布前先跑测试：CI 先跑 cargo test，测试失败就不构建；ASIO 任务还会跑 native/tests 的原生测试（AddressSanitizer 下的无锁队列压力测试和模拟驱动测试）。只有 Release 任务有仓库写权限。
 Release 说明只取 CHANGELOG.txt 里当前版本那一节的文字：
 
-  bash packaging/release-notes.sh 0.6.3 [CHANGELOG.txt]
+  bash packaging/release-notes.sh 0.6.4 [CHANGELOG.txt]
 
 该版本在 CHANGELOG.txt 中没有章节时，脚本以状态 1 退出。
 
