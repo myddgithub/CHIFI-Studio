@@ -791,6 +791,59 @@ impl Library {
     }
 
     /// Cache a lazily resolved cover onto all tracks in the same folder.
+    /// Apply what a background check found to the catalog as it is now.
+    /// The check worked on a copy taken earlier; tracks added since then are
+    /// kept, and a cover or name the user changed meanwhile is not put back.
+    /// Returns `(tracks removed, tracks updated)`.
+    pub fn apply_scan(&mut self, changes: &ScanChanges) -> (usize, usize) {
+        use std::collections::{HashMap, HashSet};
+        if changes.is_empty() {
+            return (0, 0);
+        }
+        let missing: HashSet<&Path> = changes.missing.iter().map(PathBuf::as_path).collect();
+        let before = self.tracks.len();
+        if !missing.is_empty() {
+            self.tracks.retain(|track| !missing.contains(track.path.as_path()));
+        }
+        let removed = before - self.tracks.len();
+
+        let covers: HashMap<&Path, &CoverChange> = changes
+            .covers
+            .iter()
+            .map(|change| (change.track.as_path(), change))
+            .collect();
+        let names: HashMap<&Path, &NameChange> = changes
+            .names
+            .iter()
+            .map(|change| (change.track.as_path(), change))
+            .collect();
+        let mut updated = 0usize;
+        for track in &mut self.tracks {
+            let mut touched = false;
+            if let Some(change) = covers.get(track.path.as_path()) {
+                if track.cover == change.before && track.cover != change.after {
+                    track.cover = change.after.clone();
+                    touched = true;
+                }
+            }
+            if let Some(change) = names.get(track.path.as_path()) {
+                let [title, artist, album] = &change.before;
+                if track.title == *title && track.artist == *artist && track.album == *album {
+                    let [title, artist, album] = &change.after;
+                    track.title = title.clone();
+                    track.artist = artist.clone();
+                    track.album = album.clone();
+                    touched = true;
+                }
+            }
+            updated += usize::from(touched);
+        }
+        if removed > 0 || updated > 0 {
+            self.note_tracks_changed();
+        }
+        (removed, updated)
+    }
+
     pub fn set_folder_cover(&mut self, folder: &str, cover: PathBuf) {
         for t in &mut self.tracks {
             if t.folder == folder {
@@ -1149,9 +1202,115 @@ fn relative_components(folder: &Path, root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The difference between a catalog and a checked copy of it, keyed by track
+/// path so it can be applied to a catalog that has changed in the meantime.
+#[derive(Debug, Default)]
+pub struct ScanChanges {
+    /// Tracks whose files are gone.
+    pub missing: Vec<PathBuf>,
+    pub covers: Vec<CoverChange>,
+    pub names: Vec<NameChange>,
+}
+
+#[derive(Debug)]
+pub struct CoverChange {
+    pub track: PathBuf,
+    pub before: Option<PathBuf>,
+    pub after: Option<PathBuf>,
+}
+
+/// Title, artist and album, in that order.
+#[derive(Debug)]
+pub struct NameChange {
+    pub track: PathBuf,
+    pub before: [String; 3],
+    pub after: [String; 3],
+}
+
+impl ScanChanges {
+    /// What turned `before` into `after`. `after` must be `before` with
+    /// tracks removed and fields updated, as the startup check produces.
+    pub fn between(before: &Library, after: &Library) -> Self {
+        let checked: std::collections::HashMap<&Path, &Track> = after
+            .tracks
+            .iter()
+            .map(|track| (track.path.as_path(), track))
+            .collect();
+        let mut changes = Self::default();
+        for old in &before.tracks {
+            let Some(new) = checked.get(old.path.as_path()) else {
+                changes.missing.push(old.path.clone());
+                continue;
+            };
+            if old.cover != new.cover {
+                changes.covers.push(CoverChange {
+                    track: old.path.clone(),
+                    before: old.cover.clone(),
+                    after: new.cover.clone(),
+                });
+            }
+            if old.title != new.title || old.artist != new.artist || old.album != new.album {
+                changes.names.push(NameChange {
+                    track: old.path.clone(),
+                    before: [old.title.clone(), old.artist.clone(), old.album.clone()],
+                    after: [new.title.clone(), new.artist.clone(), new.album.clone()],
+                });
+            }
+        }
+        changes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.missing.is_empty() && self.covers.is_empty() && self.names.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_background_check_does_not_undo_what_happened_while_it_ran() {
+        let mut lib = Library::default();
+        for title in ["gone", "keeps", "gets cover", "gets names", "edited"] {
+            lib.tracks.push(named("D:/a", title, "", "a"));
+        }
+        // The check works on a copy ...
+        let before = lib.clone();
+        let mut checked = lib.clone();
+        checked.tracks.remove(0);
+        checked.tracks[1].cover = Some(PathBuf::from("D:/a/cover.jpg"));
+        checked.tracks[2].artist = "From sidecar".into();
+        checked.tracks[2].album = "Album".into();
+        checked.tracks[3].title = "Sidecar title".into();
+        let changes = ScanChanges::between(&before, &checked);
+        assert_eq!(changes.missing, [PathBuf::from("D:/a/gone.flac")]);
+        assert_eq!((changes.covers.len(), changes.names.len()), (1, 2));
+
+        // ... while the user imports a folder, rates a track and renames one.
+        lib.tracks.push(named("D:/new", "imported meanwhile", "x", "y"));
+        lib.tracks[1].rating = 5;
+        lib.tracks[4].title = "My own title".into();
+        let generation = lib.generation();
+
+        assert_eq!(lib.apply_scan(&changes), (1, 2));
+        assert_ne!(lib.generation(), generation);
+        let titles: Vec<&str> = lib.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["keeps", "gets cover", "gets names", "My own title", "imported meanwhile"]
+        );
+        assert_eq!(lib.tracks[0].rating, 5);
+        assert_eq!(lib.tracks[1].cover, Some(PathBuf::from("D:/a/cover.jpg")));
+        assert_eq!(lib.tracks[2].artist, "From sidecar");
+        assert_eq!(lib.tracks[2].album, "Album");
+
+        // Nothing found: nothing touched, not even the generation counter.
+        let generation = lib.generation();
+        let same = lib.clone();
+        assert_eq!(lib.apply_scan(&ScanChanges::between(&same, &same)), (0, 0));
+        assert_eq!(lib.generation(), generation);
+    }
 
     fn named(folder: &str, title: &str, artist: &str, album: &str) -> Track {
         let mut track = Track::from_path(PathBuf::from(format!("{folder}/{title}.flac")));

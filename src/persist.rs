@@ -160,6 +160,11 @@ pub struct AppState {
     /// saved before these switches existed keeps that version's behaviour.
     #[serde(default = "crate::online::OnlineSettings::before_switches")]
     pub online: crate::online::OnlineSettings,
+    /// Written as `true` by every build that keeps the settings in
+    /// `settings.json`. A catalog without it was last written by an older
+    /// build, so the settings inside that catalog are the current ones.
+    #[serde(default)]
+    pub settings_split: bool,
 }
 
 /// One saved listening setup. Volume lives inside `dsp`.
@@ -330,7 +335,89 @@ impl From<ThemePersist> for ThemeId {
     }
 }
 
+/// Environment variable that moves every file the player keeps (catalog,
+/// settings, logs, caches, the Python environment) into one folder of the
+/// user's choosing. Useful for trying a build without touching the real data.
+pub const DATA_DIR_ENV: &str = "CHIFI_DATA_DIR";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DATA_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Point `data_dir()` at `dir` for the current test thread until the guard
+/// is dropped. Tests run on their own threads, so this cannot leak into
+/// another test the way changing `APPDATA` for the whole process does.
+#[cfg(test)]
+pub(crate) fn use_test_data_dir(dir: &std::path::Path) -> TestDataDir {
+    TEST_DATA_DIR.with(|slot| *slot.borrow_mut() = Some(dir.to_path_buf()));
+    TestDataDir
+}
+
+#[cfg(test)]
+pub(crate) struct TestDataDir;
+
+#[cfg(test)]
+impl Drop for TestDataDir {
+    fn drop(&mut self) {
+        TEST_DATA_DIR.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn data_dir_override() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
+            return Some(dir);
+        }
+    }
+    std::env::var_os(DATA_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where files that can be produced again are kept: decoded and converted
+/// audio, separated stems, downloaded covers and lyrics. On Windows this is
+/// the local (non-roaming) profile folder; a cache of several gigabytes does
+/// not belong in the roaming one.
+pub fn cache_base() -> PathBuf {
+    if let Some(dir) = data_dir_override() {
+        return dir.join("cache");
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("HiFiPlayer");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("HiFiPlayer");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(cache) = std::env::var("XDG_CACHE_HOME") {
+            if !cache.is_empty() {
+                return PathBuf::from(cache).join("hifi-player");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".cache").join("hifi-player");
+        }
+    }
+    data_dir().join("cache")
+}
+
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = data_dir_override() {
+        return dir;
+    }
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -354,6 +441,93 @@ pub fn data_dir() -> PathBuf {
 
 fn state_path() -> PathBuf {
     data_dir().join("library.json")
+}
+
+/// Everything in `AppState` except the catalog. A setting changes far more
+/// often than the list of tracks, and saving it must not rewrite a catalog
+/// of tens of megabytes. `library.json` still carries a copy of the settings
+/// as they were at its last save, so older builds and the import button can
+/// read it unchanged.
+fn settings_path() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Write the settings of `state` to `settings.json`. The catalog in `state`
+/// is not written and not walked, whatever its size.
+pub fn save_settings(state: &mut AppState) -> Result<()> {
+    let dir = data_dir();
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    save_settings_to(&settings_path(), state)
+}
+
+fn save_settings_to(path: &std::path::Path, state: &mut AppState) -> Result<()> {
+    use std::io::Write;
+    // Set the catalog aside while serializing, then put it back.
+    let library = std::mem::take(&mut state.library);
+    let value = serde_json::to_value(&*state);
+    state.library = library;
+    let mut value = value.context("serialize settings")?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove("library");
+        map.insert("settings_split".into(), serde_json::Value::Bool(true));
+    }
+    let json = serde_json::to_vec_pretty(&value).context("serialize settings")?;
+
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file =
+            fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        file.write_all(&json).context("write settings")?;
+        file.sync_all().context("sync settings")?;
+    }
+    // Keep the previous file: if the write above was cut short by a crash
+    // the rename below never happens, and if the rename pair is interrupted
+    // the `.bak` is still a complete copy.
+    if path.exists() {
+        let bak = path.with_extension("json.bak");
+        let _ = fs::remove_file(&bak);
+        fs::rename(path, &bak).with_context(|| format!("backup {}", path.display()))?;
+    }
+    fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
+    Ok(())
+}
+
+/// Settings from `settings.json`, or from its `.bak` when the file is
+/// missing or damaged. The returned state has an empty catalog.
+fn read_settings(path: &std::path::Path) -> Option<AppState> {
+    let read = |file: &std::path::Path| -> Option<AppState> {
+        let bytes = fs::read(file).ok()?;
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        value
+            .as_object_mut()?
+            .insert("library".into(), serde_json::json!({}));
+        serde_json::from_value(value).ok()
+    };
+    read(path).or_else(|| {
+        let bak = path.with_extension("json.bak");
+        let settings = read(&bak)?;
+        log_data(&format!("settings read from {}", bak.display()));
+        Some(settings)
+    })
+}
+
+/// Put the separately saved settings onto a loaded catalog.
+///
+/// `settings.json` is used when the catalog says it was written by a build
+/// that keeps settings there. A catalog without that mark was written by an
+/// older build after any `settings.json` that may exist, so the settings in
+/// the catalog are newer and stay.
+fn with_saved_settings(state: AppState, settings: Option<AppState>) -> AppState {
+    match settings {
+        Some(settings) if state.settings_split => AppState {
+            library: state.library,
+            ..settings
+        },
+        _ => state,
+    }
 }
 
 /// Playback position, separate from the large library file.
@@ -519,7 +693,7 @@ pub fn repair_library_text(library: &mut Library) -> bool {
 
 pub fn load() -> Option<AppState> {
     let path = state_path();
-    let mut state = match read_state_file(&path) {
+    let state = match read_state_file(&path) {
         Ok(state) => state,
         Err(err) => {
             if path.exists() {
@@ -545,12 +719,23 @@ pub fn load() -> Option<AppState> {
                     state
                 }
                 None => {
-                    log_data(&format!("failed to load {}", path.display()));
-                    return None;
+                    if path.exists() {
+                        log_data(&format!("failed to load {}", path.display()));
+                    }
+                    // No readable catalog. The settings are a separate file
+                    // and are kept; the catalog starts empty.
+                    let mut settings = read_settings(&settings_path())?;
+                    settings.settings_split = true;
+                    settings
                 }
             }
         }
     };
+    // First start after an upgrade from a build without `settings.json`
+    // (or after an older build was run in between): write both files once.
+    let migrate_settings = !state.settings_split;
+    let mut state = with_saved_settings(state, read_settings(&settings_path()));
+    state.settings_split = true;
     // Do NOT call Path::is_file / exists here — on slow / offline / network
     // volumes a large library can stall startup for a minute+. Missing files
     // are pruned later via `prune_missing_tracks` on a background thread.
@@ -572,11 +757,19 @@ pub fn load() -> Option<AppState> {
     // Older imports left the artist empty when the filename had only a title.
     // The surrounding folders often name the artist, so fill those rows once.
     let filled = crate::library::fill_missing_artists(&mut state.library);
-    let sidecar = crate::album_meta::apply_sidecar_to_library(&mut state.library);
+    // Album sidecars (`chifi-album.json`) are NOT applied here: that reads a
+    // file in every album folder, which took 36 s for 8,000 folders on a
+    // network share and held up the window. The app does it on the
+    // background thread that also prunes missing tracks.
     let stripped = crate::library::strip_saved_track_prefixes(&mut state.library);
-    if filled || sidecar || stripped {
+    if filled || stripped || migrate_settings {
         if let Err(e) = save(&state) {
             eprintln!("folder metadata: could not save library: {e:#}");
+        }
+    }
+    if migrate_settings {
+        if let Err(e) = save_settings(&mut state) {
+            eprintln!("could not write settings.json: {e:#}");
         }
     }
     if let Some(session) = load_session() {
@@ -796,6 +989,7 @@ mod tests {
             staff_pinyin_tone: false,
             aligner: crate::align::AlignSettings::default(),
             online: crate::online::OnlineSettings::default(),
+            settings_split: true,
         };
         apply_session(
             &mut state,
@@ -866,6 +1060,7 @@ mod tests {
             staff_pinyin_tone: false,
             aligner: crate::align::AlignSettings::default(),
             online: crate::online::OnlineSettings::default(),
+            settings_split: true,
         };
         let mut value = serde_json::to_value(&state).unwrap();
         let obj = value.as_object_mut().unwrap();
@@ -891,7 +1086,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chifi-persist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("APPDATA", &dir);
+        let _data = use_test_data_dir(&dir);
 
         let lib = crate::library::Library::default();
         let json = format!(
@@ -911,6 +1106,211 @@ mod tests {
         assert!(load().is_some(), "load must fall back to the .bak copy");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_state(tracks: usize) -> AppState {
+        let mut state: AppState =
+            serde_json::from_str(r#"{"library":{"tracks":[],"roots":[]}}"#).unwrap();
+        for i in 0..tracks {
+            state.library.tracks.push(crate::library::Track::from_path(
+                PathBuf::from(format!("D:/music/{i:02}.flac")),
+            ));
+        }
+        state.settings_split = true;
+        state
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chifi-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_settings_change_leaves_the_catalog_file_untouched() {
+        let dir = test_dir("settings-split");
+        let _data = use_test_data_dir(&dir);
+        let mut state = sample_state(3);
+        state.output_device = "Speakers".into();
+        save(&state).unwrap();
+        save_settings(&mut state).unwrap();
+        let catalog = state_path();
+        let before = fs::read(&catalog).unwrap();
+        let written = fs::metadata(&catalog).unwrap().modified().unwrap();
+
+        // What the app does for a settings-only change: no catalog involved.
+        let mut settings = sample_state(0);
+        settings.output_device = "Headphones".into();
+        settings.show_lyrics = false;
+        save_settings(&mut settings).unwrap();
+
+        assert_eq!(fs::read(&catalog).unwrap(), before, "library.json was rewritten");
+        assert_eq!(fs::metadata(&catalog).unwrap().modified().unwrap(), written);
+        assert!(!dir.join("library.json.bak").exists(), "the catalog was rotated");
+
+        let loaded = load().unwrap();
+        assert_eq!(loaded.library.tracks.len(), 3);
+        assert_eq!(loaded.output_device, "Headphones");
+        assert!(!loaded.show_lyrics);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_settings_file_holds_no_catalog_and_the_catalog_in_memory_is_kept() {
+        let dir = test_dir("settings-only");
+        let path = dir.join("settings.json");
+        let mut state = sample_state(5);
+        save_settings_to(&path, &mut state).unwrap();
+        assert_eq!(state.library.tracks.len(), 5, "the caller's catalog was lost");
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(value.get("library").is_none());
+        assert_eq!(value["settings_split"], true);
+        assert!(value.get("online").is_some());
+        assert!(fs::metadata(&path).unwrap().len() < 64 * 1024);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_catalog_written_by_an_older_build_keeps_its_own_settings() {
+        let dir = test_dir("settings-older");
+        let _data = use_test_data_dir(&dir);
+        // This build ran first and left a settings.json ...
+        let mut stale = sample_state(0);
+        stale.output_device = "Old choice".into();
+        save_settings(&mut stale).unwrap();
+        // ... then an older build, which knows nothing about that file,
+        // changed a setting and wrote the catalog.
+        let mut older = sample_state(2);
+        older.output_device = "Chosen in the older build".into();
+        let mut value = serde_json::to_value(&older).unwrap();
+        value.as_object_mut().unwrap().remove("settings_split");
+        fs::write(state_path(), serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let loaded = load().unwrap();
+        assert_eq!(loaded.output_device, "Chosen in the older build");
+        assert_eq!(loaded.library.tracks.len(), 2);
+        // Both files were brought up to date, so the next start agrees.
+        assert!(read_state_file(&state_path()).unwrap().settings_split);
+        let settings = read_settings(&settings_path()).unwrap();
+        assert_eq!(settings.output_device, "Chosen in the older build");
+        assert_eq!(load().unwrap().output_device, "Chosen in the older build");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Upgrade of a real catalog: `CHIFI_REAL_CATALOG=<library.json>`.
+    /// The file is copied; the original is only read.
+    #[test]
+    #[ignore]
+    fn a_real_catalog_upgrades_without_losing_anything() {
+        let Some(source) = std::env::var_os("CHIFI_REAL_CATALOG") else {
+            eprintln!("skipped: CHIFI_REAL_CATALOG not set");
+            return;
+        };
+        let dir = test_dir("settings-real");
+        let _data = use_test_data_dir(&dir);
+        fs::copy(&source, state_path()).unwrap();
+        let original = read_state_file(&state_path()).unwrap();
+        assert!(!original.settings_split, "expected a catalog from an older build");
+
+        let started = Instant::now();
+        let loaded = load().unwrap();
+        eprintln!("first load with upgrade: {:?}", started.elapsed());
+        assert_eq!(loaded.library.tracks.len(), original.library.tracks.len());
+        assert_eq!(loaded.library.roots, original.library.roots);
+        assert_eq!(loaded.output_device, original.output_device);
+        assert_eq!(loaded.lyrics_offsets, original.lyrics_offsets);
+        assert_eq!(loaded.profiles.len(), original.profiles.len());
+        assert_eq!(loaded.online, crate::online::OnlineSettings::before_switches());
+
+        let settings_len = fs::metadata(settings_path()).unwrap().len();
+        let catalog_len = fs::metadata(state_path()).unwrap().len();
+        eprintln!("settings.json {settings_len} bytes, library.json {catalog_len} bytes");
+        assert!(settings_len < 1024 * 1024);
+
+        let catalog_written = fs::metadata(state_path()).unwrap().modified().unwrap();
+        let mut settings = AppState {
+            library: Library::default(),
+            ..loaded.clone()
+        };
+        settings.output_device = "changed".into();
+        let started = Instant::now();
+        save_settings(&mut settings).unwrap();
+        eprintln!("settings save: {:?}", started.elapsed());
+        assert_eq!(
+            fs::metadata(state_path()).unwrap().modified().unwrap(),
+            catalog_written
+        );
+        let started = Instant::now();
+        let again = load().unwrap();
+        eprintln!("second load: {:?}", started.elapsed());
+        assert_eq!(again.output_device, "changed");
+        assert_eq!(again.library.tracks.len(), original.library.tracks.len());
+        let started = Instant::now();
+        save(&again).unwrap();
+        eprintln!("catalog save, for comparison: {:?}", started.elapsed());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Where a start spends its time: `CHIFI_REAL_CATALOG=<library.json>`.
+    #[test]
+    #[ignore]
+    fn startup_phases_of_a_real_catalog() {
+        let Some(source) = std::env::var_os("CHIFI_REAL_CATALOG") else {
+            eprintln!("skipped: CHIFI_REAL_CATALOG not set");
+            return;
+        };
+        let t = Instant::now();
+        let mut state = read_state_file(std::path::Path::new(&source)).unwrap();
+        eprintln!("parse: {:?} ({} tracks)", t.elapsed(), state.library.tracks.len());
+        let folders: std::collections::HashSet<&str> =
+            state.library.tracks.iter().map(|t| t.folder.as_str()).collect();
+        eprintln!("distinct folders: {}", folders.len());
+        let t = Instant::now();
+        repair_library_text(&mut state.library);
+        eprintln!("repair_library_text: {:?}", t.elapsed());
+        let t = Instant::now();
+        crate::library::fill_missing_artists(&mut state.library);
+        eprintln!("fill_missing_artists: {:?}", t.elapsed());
+        let t = Instant::now();
+        crate::album_meta::apply_sidecar_to_library(&mut state.library);
+        eprintln!("apply_sidecar_to_library: {:?}", t.elapsed());
+        let t = Instant::now();
+        crate::library::strip_saved_track_prefixes(&mut state.library);
+        eprintln!("strip_saved_track_prefixes: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn settings_survive_a_missing_catalog() {
+        let dir = test_dir("settings-no-catalog");
+        let _data = use_test_data_dir(&dir);
+        assert!(load().is_none(), "an empty data folder is a new installation");
+        let mut settings = sample_state(0);
+        settings.output_device = "Headphones".into();
+        save_settings(&mut settings).unwrap();
+        let loaded = load().unwrap();
+        assert!(loaded.library.tracks.is_empty());
+        assert_eq!(loaded.output_device, "Headphones");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_settings_file_falls_back_to_the_previous_one() {
+        let dir = test_dir("settings-bak");
+        let _data = use_test_data_dir(&dir);
+        let path = dir.join("settings.json");
+        let mut state = sample_state(0);
+        state.output_device = "first".into();
+        save_settings_to(&path, &mut state).unwrap();
+        state.output_device = "second".into();
+        save_settings_to(&path, &mut state).unwrap();
+        assert_eq!(read_settings(&path).unwrap().output_device, "second");
+        fs::write(&path, b"{ cut off").unwrap();
+        assert_eq!(read_settings(&path).unwrap().output_device, "first");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_settings(&path).unwrap().output_device, "first");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

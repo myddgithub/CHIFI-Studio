@@ -460,7 +460,9 @@ pub struct HiFiApp {
     seen_endpoint_gen: u64,
     seen_adopt_gen: u64,
     /// Background library prune (drop missing files without blocking startup).
-    library_prune_rx: Option<mpsc::Receiver<Library>>,
+    /// Startup check of the catalog against the disks, done off the UI
+    /// thread: missing files, covers that appeared, album sidecars.
+    library_prune_rx: Option<mpsc::Receiver<crate::library::ScanChanges>>,
     /// Background metadata probe: track index → duration/sample-rate/channels.
     duration_probe_rx: mpsc::Receiver<(usize, crate::engine::decoder::ProbeInfo)>,
     duration_probe_tx: mpsc::Sender<(usize, crate::engine::decoder::ProbeInfo)>,
@@ -516,6 +518,10 @@ pub struct HiFiApp {
     library_save_rx: Option<mpsc::Receiver<Result<(), String>>>,
     library_save_after: Option<Instant>,
     library_dirty_since: Option<Instant>,
+    /// A setting changed and `settings.json` has not been written yet.
+    settings_dirty: bool,
+    settings_save_after: Option<Instant>,
+    settings_save_rx: Option<mpsc::Receiver<Result<(), String>>>,
     /// Cached playlist indices for the current query and library filter.
     visible_rows: Vec<usize>,
     list_cache_valid: bool,
@@ -1294,11 +1300,19 @@ impl HiFiApp {
             std::thread::Builder::new()
                 .name("lib-prune".into())
                 .spawn(move || {
+                    let before = lib.clone();
                     let mut pruned = persist::prune_missing_tracks(lib);
                     // Pick up Cover.jpg / Folder.jpg that appeared after last save
                     // (also case variants / parent-folder layouts on Z: etc.).
                     let _ = pruned.refresh_missing_sidecar_covers();
-                    let _ = tx.send(pruned);
+                    // Album information saved next to the music. This reads
+                    // one file per album folder, so it must not run before
+                    // the window is up.
+                    let _ = album_meta::apply_sidecar_to_library(&mut pruned);
+                    // Report what changed rather than the checked copy: the
+                    // catalog in the window may have been edited meanwhile
+                    // (an import, a rating), and replacing it would undo that.
+                    let _ = tx.send(crate::library::ScanChanges::between(&before, &pruned));
                 })
                 .ok();
             Some(rx)
@@ -1529,6 +1543,9 @@ impl HiFiApp {
             library_save_rx: None,
             library_save_after: None,
             library_dirty_since: None,
+            settings_dirty: false,
+            settings_save_after: None,
+            settings_save_rx: None,
             visible_rows: Vec::new(),
             list_cache_valid: false,
             list_cache_gen: 0,
@@ -1586,6 +1603,8 @@ impl HiFiApp {
         app
     }
 
+    /// The catalog changed (tracks, ratings, covers, folders). Schedules a
+    /// rewrite of `library.json`; the settings are saved along with it.
     fn mark_persist(&mut self) {
         let now = Instant::now();
         if self.library_dirty_since.is_none() {
@@ -1593,6 +1612,14 @@ impl HiFiApp {
         }
         self.persist_dirty = true;
         self.library_save_after = Some(now + Duration::from_millis(1500));
+        self.mark_settings();
+    }
+
+    /// Only a setting changed. Schedules a write of the small
+    /// `settings.json`; the catalog file is left alone.
+    fn mark_settings(&mut self) {
+        self.settings_dirty = true;
+        self.settings_save_after = Some(Instant::now() + Duration::from_millis(500));
     }
 
     fn invalidate_list_view(&mut self) {
@@ -1681,8 +1708,17 @@ impl HiFiApp {
     }
 
     fn capture_state(&self) -> AppState {
+        self.capture_state_with(self.library.clone())
+    }
+
+    /// The settings alone, for `settings.json`: no copy of the catalog.
+    fn capture_settings(&self) -> AppState {
+        self.capture_state_with(Library::default())
+    }
+
+    fn capture_state_with(&self, library: Library) -> AppState {
         AppState {
-            library: self.library.clone(),
+            library,
             lang: self.lang.into(),
             theme: self.theme_id.into(),
             show_lyrics: self.show_lyrics,
@@ -1727,6 +1763,7 @@ impl HiFiApp {
             output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
             online: self.online.clone(),
+            settings_split: true,
             cue_ratings: self.cue_ratings.clone(),
             prefer_exclusive: self.prefer_exclusive,
             direct: self.direct,
@@ -1766,6 +1803,73 @@ impl HiFiApp {
             self.library_dirty_since = None;
             self.library_save_after = None;
             self.last_pos_persist_secs = self.last_position_secs;
+        }
+        self.save_settings_now();
+    }
+
+    /// Write `settings.json` on this thread (import, exit).
+    fn save_settings_now(&mut self) {
+        self.wait_for_settings_save();
+        let mut state = self.capture_settings();
+        match persist::save_settings(&mut state) {
+            Ok(()) => {
+                self.settings_dirty = false;
+                self.settings_save_after = None;
+            }
+            Err(e) => eprintln!("settings save failed: {e:#}"),
+        }
+    }
+
+    fn spawn_settings_save_if_idle(&mut self) {
+        if !self.settings_dirty || self.settings_save_rx.is_some() {
+            return;
+        }
+        let mut state = self.capture_settings();
+        self.settings_dirty = false;
+        self.settings_save_after = None;
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("hifi-save-settings".into())
+            .spawn(move || {
+                let result = persist::save_settings(&mut state).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(result);
+            }) {
+            Ok(_) => self.settings_save_rx = Some(rx),
+            Err(e) => {
+                eprintln!("settings thread failed: {e}");
+                self.settings_dirty = true;
+            }
+        }
+    }
+
+    fn poll_settings_save(&mut self) {
+        let Some(rx) = self.settings_save_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("settings save failed: {e}");
+                self.mark_settings();
+            }
+            Err(mpsc::TryRecvError::Empty) => self.settings_save_rx = Some(rx),
+            Err(mpsc::TryRecvError::Disconnected) => self.mark_settings(),
+        }
+    }
+
+    /// Let an in-flight background write finish so an older snapshot cannot
+    /// land after a newer one.
+    fn wait_for_settings_save(&mut self) {
+        let Some(rx) = self.settings_save_rx.take() else {
+            return;
+        };
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("settings save failed: {e}");
+                self.settings_dirty = true;
+            }
+            Err(_) => self.settings_dirty = true,
         }
     }
 
@@ -2901,6 +3005,10 @@ impl HiFiApp {
             self.library_save_after = Some(Instant::now());
             self.spawn_library_save_if_idle();
         }
+        if self.settings_dirty {
+            self.settings_save_after = Some(Instant::now());
+            self.spawn_settings_save_if_idle();
+        }
     }
 
     fn tr(&self) -> Tr {
@@ -3090,7 +3198,7 @@ impl HiFiApp {
     fn choose_cast(&mut self, target: Option<crate::cast::CastTarget>) {
         self.cast_target = target.clone();
         self.engine.send(EngineCommand::SetCast(target));
-        self.mark_persist();
+        self.mark_settings();
     }
 
     fn open_upnp_server(&mut self, location: String) {
@@ -4064,7 +4172,7 @@ impl HiFiApp {
         track.rating = rating;
         let key = cue::rating_key(&cue_path, track);
         self.cue_ratings.insert(key, rating);
-        self.mark_persist();
+        self.mark_settings();
     }
 
     fn set_cue_sheet_rating(&mut self, rating: u8) {
@@ -4080,7 +4188,7 @@ impl HiFiApp {
             let key = cue::rating_key(&cue_path, track);
             self.cue_ratings.insert(key, rating);
         }
-        self.mark_persist();
+        self.mark_settings();
     }
 
     fn save_listening_profile(&mut self) {
@@ -4111,7 +4219,7 @@ impl HiFiApp {
             self.profiles.push(profile);
         }
         self.active_profile = name.clone();
-        self.mark_persist();
+        self.mark_settings();
         self.status_line = self.tr().tf("profile_saved", name);
     }
 
@@ -4146,7 +4254,7 @@ impl HiFiApp {
             }
         }
         self.active_profile = profile.name.clone();
-        self.mark_persist();
+        self.mark_settings();
         self.status_line = self.tr().tf("profile_applied", profile.name);
     }
 
@@ -4155,7 +4263,7 @@ impl HiFiApp {
         if self.active_profile == name {
             self.active_profile.clear();
         }
-        self.mark_persist();
+        self.mark_settings();
         self.status_line = self.tr().tf("profile_deleted", name);
     }
 
@@ -4380,7 +4488,7 @@ impl HiFiApp {
             } else {
                 self.lyrics_offsets.insert(key, next);
             }
-            self.mark_persist();
+            self.mark_settings();
         }
     }
 
@@ -4392,7 +4500,7 @@ impl HiFiApp {
         if let Some(key) = self.lyrics_key.as_ref() {
             self.lyrics_offsets.remove(key);
         }
-        self.mark_persist();
+        self.mark_settings();
     }
 
     fn poll_lyrics(&mut self, duration_secs: f64) {
@@ -5998,7 +6106,7 @@ impl HiFiApp {
     fn apply_dsp(&mut self) {
         self.active_profile.clear();
         self.engine.send(EngineCommand::SetDsp(self.dsp.clone()));
-        self.mark_persist();
+        self.mark_settings();
     }
 
     /// Keep the view range and the extraction range in sync, then ask the
@@ -6322,7 +6430,7 @@ impl HiFiApp {
             if self.aligner.dictionary_path.as_os_str().is_empty() {
                 self.aligner.dictionary_path = self.aligner.dictionary();
             }
-            self.mark_persist();
+            self.mark_settings();
         }
     }
 
@@ -6332,7 +6440,7 @@ impl HiFiApp {
             .pick_file()
         {
             self.aligner.model_path = path;
-            self.mark_persist();
+            self.mark_settings();
         }
     }
 
@@ -6470,7 +6578,7 @@ impl HiFiApp {
         match result {
             Ok(()) => {
                 self.aligner.discover();
-                self.mark_persist();
+                self.mark_settings();
                 self.score_status = self.tr().t("sofa_install_done");
                 let again = self.pending_sofa_align;
                 self.pending_sofa_align = false;
@@ -6622,12 +6730,12 @@ impl HiFiApp {
         self.pitch_params.f_min = self.f0_min_hz;
         self.pitch_params.f_max = self.f0_max_hz;
         self.engine.send(EngineCommand::SetPitch(self.pitch_params));
-        self.mark_persist();
+        self.mark_settings();
     }
 
     fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
-        self.mark_persist();
+        self.mark_settings();
         let tr = self.tr();
         if self.library.tracks.is_empty() {
             self.status_line = tr.t("ready");
@@ -7410,7 +7518,7 @@ impl HiFiApp {
             Some(self.output_device.clone())
         };
         self.engine.send(EngineCommand::SetOutputDevice(pref));
-        self.mark_persist();
+        self.mark_settings();
         self.status_line = if self.output_device.is_empty() {
             self.tr().t("output_default")
         } else {
@@ -7763,7 +7871,7 @@ impl HiFiApp {
         let model = separate::normalize_model(&self.separator.model);
         if model != self.separator.model {
             self.separator.model = model;
-            self.mark_persist();
+            self.mark_settings();
         }
         if !separate::env_ready() {
             // No local Demucs yet: ask before downloading anything.
@@ -7867,7 +7975,7 @@ impl HiFiApp {
                     // plain `python` template.
                     if self.separator.cmd.trim() == separate::DEFAULT_CMD {
                         self.separator.cmd = separate::default_command();
-                        self.mark_persist();
+                        self.mark_settings();
                     }
                     let again = self.pending_separate;
                     self.pending_separate = false;
@@ -8089,7 +8197,7 @@ impl HiFiApp {
     /// Apply a change to the online switches: save it, and let the current
     /// track look again for what an earlier setting did not allow.
     fn online_settings_changed(&mut self) {
-        self.mark_persist();
+        self.mark_settings();
         if !self.online.auto_lookup() {
             return;
         }
@@ -8123,7 +8231,7 @@ impl HiFiApp {
                 ui.add_space(6.0);
                 // Edits made here take effect when the notice is confirmed.
                 if self.online_controls(ui) {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.add_space(8.0);
                 if ui.button(tr.t("online_notice_ok")).clicked() {
@@ -8408,7 +8516,7 @@ impl HiFiApp {
             .on_hover_text(tr.t("sep_keep_hf_tip"))
             .changed()
         {
-            self.mark_persist();
+            self.mark_settings();
             if self.separator.keep_hf {
                 self.start_hf_mix();
             } else if self.stem_view == StemKind::Vocals {
@@ -8429,7 +8537,7 @@ impl HiFiApp {
                     .changed()
                 {
                     self.separator.hf_cutoff_hz = cutoff;
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.label(bright(&tr.t("sep_hf_amount")).size(12.0))
                     .on_hover_text(tr.t("sep_hf_amount_tip"));
@@ -8443,7 +8551,7 @@ impl HiFiApp {
                     .changed()
                 {
                     self.separator.hf_amount = amount;
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 if ui
                     .button(bright(&tr.t("sep_hf_apply")))
@@ -8544,7 +8652,7 @@ impl HiFiApp {
                     }
                 });
             if self.separator.model != before {
-                self.mark_persist();
+                self.mark_settings();
             }
             if ui
                 .small_button(bright(&tr.t("install_repair")))
@@ -8581,7 +8689,7 @@ impl HiFiApp {
                 .add(egui::TextEdit::singleline(&mut self.separator.cmd).desired_width(f32::INFINITY))
                 .changed()
             {
-                self.mark_persist();
+                self.mark_settings();
             }
             if ui
                 .checkbox(&mut self.separator.sidecar, bright(&tr.t("sep_sidecar")))
@@ -8593,7 +8701,7 @@ impl HiFiApp {
                 self.sep_cue_index = None;
                 self.sep_cue_start = 0.0;
                 self.sep_cue_end = None;
-                self.mark_persist();
+                self.mark_settings();
             }
             let env = separate::venv_python()
                 .map(|p| p.display().to_string())
@@ -8649,7 +8757,7 @@ impl HiFiApp {
                             .clicked()
                         {
                             self.viz_mode = mode;
-                            self.mark_persist();
+                            self.mark_settings();
                         }
                     }
                 })
@@ -8676,7 +8784,7 @@ impl HiFiApp {
                             .clicked()
                         {
                             self.spec_range = mode;
-                            self.mark_persist();
+                            self.mark_settings();
                         }
                     }
                 })
@@ -8719,7 +8827,7 @@ impl HiFiApp {
                 if next_label != label_mode {
                     self.staff_notes = next_label == 1;
                     self.staff_jianpu = next_label == 2;
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.label(bright(&tr.t("viz_staff_vibrato")).small())
                     .on_hover_text(tr.t("viz_staff_vibrato_tip"));
@@ -8751,7 +8859,7 @@ impl HiFiApp {
                     .response
                     .on_hover_text(tr.t("viz_staff_vibrato_tip"));
                 if self.staff_vibrato_level != vibrato_before {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.label(bright(&tr.t("viz_staff_ledger_above")).small())
                     .on_hover_text(tr.t("viz_staff_ledger_above_tip"));
@@ -8772,7 +8880,7 @@ impl HiFiApp {
                     .response
                     .on_hover_text(tr.t("viz_staff_ledger_above_tip"));
                 if self.staff_ledger_above != above_before {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.label(bright(&tr.t("viz_staff_ledger_below")).small())
                     .on_hover_text(tr.t("viz_staff_ledger_below_tip"));
@@ -8793,7 +8901,7 @@ impl HiFiApp {
                     .response
                     .on_hover_text(tr.t("viz_staff_ledger_below_tip"));
                 if self.staff_ledger_below != below_before {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -8802,7 +8910,7 @@ impl HiFiApp {
                     .on_hover_text(tr.t("staff_lyrics_tip"))
                     .changed()
                 {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 if ui
                     .checkbox(
@@ -8812,7 +8920,7 @@ impl HiFiApp {
                     .on_hover_text(tr.t("staff_pinyin_tip"))
                     .changed()
                 {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
             });
             if self.staff_jianpu {
@@ -8993,7 +9101,7 @@ impl HiFiApp {
                     .response
                     .on_hover_text(tr.t("score_export_secs_tip"));
                 if self.score_export_secs != secs_before {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.label(bright(&tr.t("score_export_height")).small())
                     .on_hover_text(tr.t("score_export_height_tip"));
@@ -9014,7 +9122,7 @@ impl HiFiApp {
                     .response
                     .on_hover_text(tr.t("score_export_height_tip"));
                 if self.score_export_height != height_before {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.label(bright(&tr.t("score_export_font")).small())
                     .on_hover_text(tr.t("score_export_font_tip"));
@@ -9038,7 +9146,7 @@ impl HiFiApp {
                     .response
                     .on_hover_text(tr.t("score_export_font_tip"));
                 if self.score_export_font != font_before {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.label(bright(&tr.t("score_export_time_font")).small())
                     .on_hover_text(tr.t("score_export_time_font_tip"));
@@ -9062,7 +9170,7 @@ impl HiFiApp {
                     .response
                     .on_hover_text(tr.t("score_export_time_font_tip"));
                 if self.score_export_time_font != time_before {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 ui.label(bright(&tr.t("score_export_lyric_font")).small())
                     .on_hover_text(tr.t("score_export_lyric_font_tip"));
@@ -9086,7 +9194,7 @@ impl HiFiApp {
                     .response
                     .on_hover_text(tr.t("score_export_lyric_font_tip"));
                 if self.score_export_lyric_font != lyric_before {
-                    self.mark_persist();
+                    self.mark_settings();
                 }
             });
             let status = if self.score_status.is_empty() {
@@ -9357,7 +9465,7 @@ impl HiFiApp {
                     {
                         self.theme_id = id;
                         theme::apply(ctx, id);
-                        self.mark_persist();
+                        self.mark_settings();
                     }
                 }
             });
@@ -9430,7 +9538,7 @@ impl HiFiApp {
                     self.prefer_exclusive = want_exclusive;
                     self.engine
                         .send(EngineCommand::SetPreferExclusive(want_exclusive));
-                    self.mark_persist();
+                    self.mark_settings();
                 }
                 let mut want_direct = self.direct;
                 let direct_resp = ui
@@ -9440,7 +9548,7 @@ impl HiFiApp {
                     self.active_profile.clear();
                     self.direct = want_direct;
                     self.engine.send(EngineCommand::SetDirect(want_direct));
-                    self.mark_persist();
+                    self.mark_settings();
                 }
             }
 
@@ -9473,7 +9581,7 @@ impl HiFiApp {
                         {
                             self.status_line = tr.t("dsd_asio_stub");
                         }
-                        self.mark_persist();
+                        self.mark_settings();
                     }
                 }
             });
@@ -10481,24 +10589,19 @@ impl eframe::App for HiFiApp {
         }
         if let Some(rx) = self.library_prune_rx.take() {
             match rx.try_recv() {
-                Ok(pruned) => {
-                    let n = pruned.tracks.len();
-                    let changed = n != self.library.tracks.len();
-                    let covers_changed = !changed
-                        && pruned
-                            .tracks
-                            .iter()
-                            .zip(&self.library.tracks)
-                            .any(|(a, b)| a.cover != b.cover);
-                    if changed {
-                        self.status_line = self.tr().tf("library_restored", n);
-                    }
+                Ok(changes) => {
                     let keep_path = self
                         .selected
                         .and_then(|i| self.library.tracks.get(i).map(|t| t.path.clone()));
-                    self.library = pruned;
-                    self.marked.clear();
-                    self.mark_anchor = None;
+                    let (removed, updated) = self.library.apply_scan(&changes);
+                    let changed = removed > 0;
+                    if changed {
+                        let n = self.library.tracks.len();
+                        self.status_line = self.tr().tf("library_restored", n);
+                        // Row numbers shifted; marks by index are no longer valid.
+                        self.marked.clear();
+                        self.mark_anchor = None;
+                    }
                     if let Some(path) = keep_path {
                         self.selected = self.library.tracks.iter().position(|t| t.path == path);
                         if self.selected.is_some() && self.engine.snapshot().path.is_none() {
@@ -10512,7 +10615,7 @@ impl eframe::App for HiFiApp {
                     // Only save when the prune actually removed tracks. Saving on
                     // every startup rotated the .bak copies even when nothing
                     // changed, so an empty catalog could overwrite all backups.
-                    if changed || covers_changed {
+                    if changed || updated > 0 {
                         self.mark_persist();
                     }
                 }
@@ -10546,7 +10649,7 @@ impl eframe::App for HiFiApp {
             if !name.is_empty() && !self.output_device.eq_ignore_ascii_case(name) {
                 self.output_device = name.to_string();
                 self.status_line = self.tr().tf("output_switched", name);
-                self.mark_persist();
+                self.mark_settings();
             }
         }
 
@@ -11252,7 +11355,7 @@ impl eframe::App for HiFiApp {
                                 .clicked()
                             {
                                 self.show_lyrics = !self.show_lyrics;
-                                self.mark_persist();
+                                self.mark_settings();
                             }
                             let font_tip =
                                 tr.tf("lyrics_font_tip", format!("{:.0}", self.lyrics_font_size));
@@ -11271,7 +11374,7 @@ impl eframe::App for HiFiApp {
                                 let next = (self.lyrics_font_size - 1.0).clamp(12.0, 36.0);
                                 if (next - self.lyrics_font_size).abs() > 0.01 {
                                     self.lyrics_font_size = next;
-                                    self.mark_persist();
+                                    self.mark_settings();
                                 }
                             }
                             if ui
@@ -11289,7 +11392,7 @@ impl eframe::App for HiFiApp {
                                 let next = (self.lyrics_font_size + 1.0).clamp(12.0, 36.0);
                                 if (next - self.lyrics_font_size).abs() > 0.01 {
                                     self.lyrics_font_size = next;
-                                    self.mark_persist();
+                                    self.mark_settings();
                                 }
                             }
                         });
@@ -12522,6 +12625,13 @@ impl eframe::App for HiFiApp {
         ) {
             self.spawn_library_save_if_idle();
         }
+        self.poll_settings_save();
+        if self.settings_dirty
+            && self.settings_save_rx.is_none()
+            && self.settings_save_after.is_some_and(|t| Instant::now() >= t)
+        {
+            self.spawn_settings_save_if_idle();
+        }
 
         self.poll_convert();
         self.convert_window(ctx);
@@ -12545,10 +12655,13 @@ impl eframe::App for HiFiApp {
         // other recent edit would be lost. The wait is normally just the tail
         // of one save; a second write is serialized by persist's save lock.
         self.wait_for_library_save();
+        self.wait_for_settings_save();
         self.save_session_now();
         // Only rewrite the whole catalog when something actually changed.
         if self.persist_dirty {
             self.save_state_now();
+        } else if self.settings_dirty {
+            self.save_settings_now();
         }
     }
 }
