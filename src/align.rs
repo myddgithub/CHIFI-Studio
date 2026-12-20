@@ -1141,9 +1141,13 @@ const SOFA_REQUIREMENTS: &[&str] = &[
     "numba>=0.57,<1",
     "pandas>=2,<3",
     "pypinyin>=0.49,<1",
+    // librosa 0.9 imports `pkg_resources`, which setuptools 81 no longer
+    // ships. The app's environment sees the system Python's packages, but a
+    // Python without setuptools must get one that still has it.
+    "setuptools>=65,<81",
     "certifi",
 ];
-const SOFA_IMPORTS: &str = "import click,einops,h5py,librosa,lightning,matplotlib,numpy,yaml,tqdm,textgrid,chardet,numba,pandas,pypinyin,torch";
+const SOFA_IMPORTS: &str = "import click,einops,h5py,librosa,lightning,matplotlib,numpy,yaml,tqdm,textgrid,chardet,numba,pandas,pypinyin,torch,pkg_resources";
 
 /// True when the chosen Python can import the packages SOFA inference needs.
 pub fn deps_ready(python: &Path) -> bool {
@@ -1170,7 +1174,7 @@ fn python_cuda_ok(python: &Path) -> bool {
 /// when Demucs already installed it.
 pub struct SofaInstaller {
     pub started: Instant,
-    /// 0 = venv, 1 = packages, 2 = PyTorch, 3 = SOFA source, 4 = Mandarin model, 5 = English model.
+    /// 0 = venv, 1 = PyTorch, 2 = packages, 3 = SOFA source, 4 = Mandarin model, 5 = English model.
     pub step: u8,
     pub last_line: String,
     child: Arc<Mutex<Option<std::process::Child>>>,
@@ -1285,6 +1289,20 @@ fn install_sofa_steps(
     }
 
     let _ = tx.send(SofaInstallEvent::Step(1));
+    // PyTorch before the other packages: lightning and Demucs pull in the
+    // newest one when it is missing, and the alignment cannot use it.
+    let has_torch = crate::separate::torch_usable(&py);
+    let has_cuda = has_torch && python_cuda_ok(&py);
+    if !has_torch || (gpu && !has_cuda) {
+        crate::separate::install_torch(&py, gpu, slot, cancel, tx, SofaInstallEvent::Line)
+            .map_err(|e| format!("PyTorch: {e}"))?;
+    }
+    if has_cuda && gpu {
+        let _ = tx.send(SofaInstallEvent::Line(
+            "CUDA PyTorch already available; skip GPU download".into(),
+        ));
+    }
+    let _ = tx.send(SofaInstallEvent::Step(2));
     if !deps_ready(&py) {
         let mut cmd = crate::separate::hidden(Command::new(&py));
         cmd.args(["-m", "pip", "install", "--disable-pip-version-check"])
@@ -1292,25 +1310,6 @@ fn install_sofa_steps(
         run_sofa_step(cmd, slot, cancel, tx)?;
     } else {
         let _ = tx.send(SofaInstallEvent::Line("SOFA packages already installed".into()));
-    }
-
-    let _ = tx.send(SofaInstallEvent::Step(2));
-    let has_torch = python_code_ok(&py, "import torch");
-    let has_cuda = has_torch && python_cuda_ok(&py);
-    if !has_torch || (gpu && !has_cuda) {
-        let mut cmd = crate::separate::hidden(Command::new(&py));
-        cmd.args(["-m", "pip", "install", "--disable-pip-version-check"]);
-        if gpu {
-            cmd.args(["--index-url", "https://download.pytorch.org/whl/cu121"]);
-        }
-        cmd.args(crate::separate::TORCH_REQUIREMENTS);
-        run_sofa_step(cmd, slot, cancel, tx)?;
-    } else if has_cuda {
-        let _ = tx.send(SofaInstallEvent::Line(
-            "CUDA PyTorch already available; skip GPU download".into(),
-        ));
-    } else {
-        let _ = tx.send(SofaInstallEvent::Line("PyTorch already installed".into()));
     }
 
     let script = data.join("fetch_sofa.py");
@@ -1519,6 +1518,10 @@ item []:
                 continue;
             }
             assert!(requirement.contains('<'), "no upper bound: {requirement}");
+        }
+        // torchaudio 2.9 cannot read the wav files SOFA gives it.
+        for requirement in crate::separate::TORCH_REQUIREMENTS {
+            assert!(requirement.ends_with("<2.9"), "{requirement}");
         }
     }
 

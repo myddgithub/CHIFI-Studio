@@ -399,10 +399,48 @@ pub fn install(gpu: bool) -> Result<Installer, String> {
 }
 
 /// What the one-click installers ask `pip` for. Each has an upper bound so a
-/// future incompatible major release is not installed without anyone having
-/// tried it, and nothing is upgraded just because a newer release exists.
+/// future incompatible release is not installed without anyone having tried
+/// it, and nothing is upgraded just because a newer release exists.
 pub(crate) const DEMUCS_REQUIREMENT: &str = "demucs>=4.0.1,<5";
-pub(crate) const TORCH_REQUIREMENTS: &[&str] = &["torch>=2.1,<3", "torchaudio>=2.1,<3"];
+/// torchaudio 2.9 moved `torchaudio.load` to TorchCodec, which SOFA's
+/// `infer.py` does not install; 2.8 is the newest that reads the wav files
+/// on its own. torchaudio 2.8 needs torch 2.8.
+pub(crate) const TORCH_REQUIREMENTS: &[&str] = &["torch>=2.1,<2.9", "torchaudio>=2.1,<2.9"];
+/// The CUDA builds come from PyTorch's own index, which holds only those.
+pub(crate) const CUDA_INDEX: &str = "https://download.pytorch.org/whl/cu121";
+
+/// Install PyTorch (and torchaudio) into the app's environment. `cuda`
+/// takes the CUDA builds; otherwise the CPU builds from PyPI.
+pub(crate) fn install_torch<E: Send + 'static>(
+    python: &Path,
+    cuda: bool,
+    slot: &Arc<Mutex<Option<std::process::Child>>>,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<E>,
+    line: fn(String) -> E,
+) -> Result<(), String> {
+    let mut cmd = hidden(Command::new(python));
+    cmd.args(["-m", "pip", "install", "--disable-pip-version-check"]);
+    if cuda {
+        cmd.args(["--index-url", CUDA_INDEX]);
+    }
+    cmd.args(TORCH_REQUIREMENTS);
+    run_child(cmd, slot, cancel, tx, line)
+}
+
+/// True when the Python can import a PyTorch / torchaudio pair that SOFA and
+/// Demucs work with. An environment that already has a newer pair (installed
+/// before the bound existed) gets it replaced.
+pub(crate) fn torch_usable(python: &Path) -> bool {
+    let mut cmd = hidden(Command::new(python));
+    cmd.args([
+        "-c",
+        "import torch,torchaudio,sys; v=lambda m: tuple(int(p) for p in m.__version__.split('+')[0].split('.')[:2]); sys.exit(0 if v(torch) < (2, 9) and v(torchaudio) < (2, 9) else 1)",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    cmd.status().map(|status| status.success()).unwrap_or(false)
+}
 
 fn install_steps(
     venv: &Path,
@@ -422,6 +460,11 @@ fn install_steps(
         return Err("venv 创建失败：找不到 python".into());
     }
     let _ = tx.send(InstallEvent::Step(1));
+    // PyTorch first: Demucs accepts whatever version it finds and would
+    // otherwise fetch the newest one, which SOFA's alignment cannot use.
+    if !torch_usable(&py) {
+        install_torch(&py, false, slot, cancel, tx, InstallEvent::Line)?;
+    }
     let mut cmd = hidden(Command::new(&py));
     cmd.args(["-m", "pip", "install", "--disable-pip-version-check"])
         .arg(DEMUCS_REQUIREMENT);
@@ -429,17 +472,7 @@ fn install_steps(
 
     if gpu {
         let _ = tx.send(InstallEvent::Step(2));
-        let mut cmd = hidden(Command::new(&py));
-        cmd.args([
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--index-url",
-            "https://download.pytorch.org/whl/cu121",
-        ])
-        .arg(TORCH_REQUIREMENTS[0]);
-        run_step(cmd, slot, cancel, tx)?;
+        install_torch(&py, true, slot, cancel, tx, InstallEvent::Line)?;
     }
     Ok(())
 }
@@ -505,10 +538,22 @@ pub(crate) fn system_python() -> Result<PathBuf, String> {
 }
 
 fn run_step(
-    mut cmd: Command,
+    cmd: Command,
     slot: &Arc<Mutex<Option<std::process::Child>>>,
     cancel: &Arc<AtomicBool>,
     tx: &Sender<InstallEvent>,
+) -> Result<(), String> {
+    run_child(cmd, slot, cancel, tx, InstallEvent::Line)
+}
+
+/// Run one installer command, forwarding its output line by line, until it
+/// ends or `cancel` is set (then the whole process tree is stopped).
+pub(crate) fn run_child<E: Send + 'static>(
+    mut cmd: Command,
+    slot: &Arc<Mutex<Option<std::process::Child>>>,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<E>,
+    line: fn(String) -> E,
 ) -> Result<(), String> {
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -518,11 +563,11 @@ fn run_step(
         .map_err(|e| format!("无法启动安装命令: {e}"))?;
     if let Some(out) = child.stdout.take() {
         let tx = tx.clone();
-        std::thread::spawn(move || pump_install(out, tx));
+        std::thread::spawn(move || pump_lines(out, tx, line));
     }
     if let Some(err) = child.stderr.take() {
         let tx = tx.clone();
-        std::thread::spawn(move || pump_install(err, tx));
+        std::thread::spawn(move || pump_lines(err, tx, line));
     }
     *slot.lock().unwrap() = Some(child);
 
@@ -553,7 +598,7 @@ fn run_step(
     Ok(())
 }
 
-fn pump_install<R: Read>(mut reader: R, tx: Sender<InstallEvent>) {
+fn pump_lines<R: Read, E>(mut reader: R, tx: Sender<E>, line: fn(String) -> E) {
     let mut buf = [0u8; 8192];
     let mut pending: Vec<u8> = Vec::new();
     loop {
@@ -564,7 +609,7 @@ fn pump_install<R: Read>(mut reader: R, tx: Sender<InstallEvent>) {
                     if b == b'\r' || b == b'\n' {
                         let text = String::from_utf8_lossy(&pending).trim().to_string();
                         if !text.is_empty() {
-                            let _ = tx.send(InstallEvent::Line(text));
+                            let _ = tx.send(line(text));
                         }
                         pending.clear();
                     } else {
@@ -1823,6 +1868,18 @@ mod tests {
         );
         assert!(!marker.exists(), "the file name was executed as a command");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The check that decides whether an installed PyTorch is kept. The
+    /// environment used for the runtime check (`CHIFI_TORCH_PYTHON`) must
+    /// pass; a Python that does not exist must not.
+    #[test]
+    fn the_pytorch_check_tells_a_usable_install_from_a_missing_one() {
+        assert!(!super::torch_usable(Path::new("no-such-python-for-test")));
+        let Some(python) = std::env::var_os("CHIFI_TORCH_PYTHON").map(PathBuf::from) else {
+            return;
+        };
+        assert!(super::torch_usable(&python), "{}", python.display());
     }
 
     #[test]

@@ -6588,8 +6588,8 @@ impl HiFiApp {
             if let Some((step, last_line)) = progress {
                 let step = match step {
                     0 => self.tr().t("sofa_step_env"),
-                    1 => self.tr().t("sofa_step_deps"),
-                    2 => self.tr().t("sofa_step_torch"),
+                    1 => self.tr().t("sofa_step_torch"),
+                    2 => self.tr().t("sofa_step_deps"),
                     3 => self.tr().t("sofa_step_code"),
                     4 => self.tr().t("sofa_step_model"),
                     _ => self.tr().t("sofa_step_english"),
@@ -8852,7 +8852,8 @@ impl HiFiApp {
             );
             let step = match inst.step {
                 0 => tr.t("install_step_env"),
-                1 => tr.t("install_step_demucs"),
+                1 => tr.t("install_step_torch"),
+                2 => tr.t("install_step_demucs"),
                 _ => tr.t("install_step_cuda"),
             };
             let line = if inst.last_line.is_empty() {
