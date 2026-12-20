@@ -60,18 +60,19 @@ impl ExclusiveHold {
     }
 }
 
-#[derive(Clone)]
 pub struct OutputWorker {
     tx: Sender<OutputRequest>,
+    join: Option<thread::JoinHandle<()>>,
 }
 
 impl OutputWorker {
     pub fn start() -> Self {
         let (tx, rx) = unbounded();
-        let _ = thread::Builder::new()
+        let join = thread::Builder::new()
             .name("hifi-output".into())
-            .spawn(move || output_loop(rx));
-        Self { tx }
+            .spawn(move || output_loop(rx))
+            .ok();
+        Self { tx, join }
     }
 
     pub fn close_timeout(&self, timeout: Duration) {
@@ -139,8 +140,11 @@ impl OutputWorker {
         }
     }
 
-    pub fn shutdown(&self) {
+    pub fn shutdown(&mut self) {
         let _ = self.tx.send(OutputRequest::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 

@@ -572,7 +572,7 @@ fn stop_dop_thread(running: &AtomicBool, join: &mut Option<thread::JoinHandle<()
 fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     elog("engine_loop enter");
     let buffer = Arc::new(Mutex::new(SharedBuffer::new(48000.0)));
-    let output_worker = OutputWorker::start();
+    let mut output_worker = OutputWorker::start();
     // Do NOT open WASAPI/cpal on this thread — sticky DAC/ASIO open can block forever.
     // A dedicated output thread owns the stream; this loop stays responsive.
     {
@@ -749,6 +749,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     drop(casting.take());
                     output_worker.shutdown();
                     elog("shutdown");
+                    snap.lock().status = "engine stopped".into();
                     return;
                 }
                 EngineCommand::SetCast(target) => {
@@ -2998,6 +2999,18 @@ mod tests {
                     tick
                 );
                 engine.send(EngineCommand::Shutdown);
+                let stop_deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    if engine.snapshot().status == "engine stopped" {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < stop_deadline,
+                        "engine did not stop: {}",
+                        engine.snapshot().status
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
                 let _ = std::fs::remove_file(&path);
                 return;
             }
