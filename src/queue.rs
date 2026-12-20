@@ -99,6 +99,7 @@ impl SleepPlan {
         Self::Deadline(Instant::now() + Duration::from_secs(mins * 60))
     }
 
+    #[cfg(test)]
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
         match *self {
             Self::Deadline(deadline) => Some(deadline.saturating_duration_since(now)),

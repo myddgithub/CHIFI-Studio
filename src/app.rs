@@ -1973,27 +1973,17 @@ impl HiFiApp {
         std::thread::Builder::new()
             .name("album-meta-save".into())
             .spawn(move || {
-                let sidecar_path = match album_meta::write_sidecar(&folder, &sidecar) {
-                    Ok(path) => path,
-                    Err(err) => {
-                        let _ = tx.send(Err(err));
-                        return;
-                    }
-                };
+                if let Err(err) = album_meta::write_sidecar(&folder, &sidecar) {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
                 let mut tagged = 0usize;
-                let mut tag_errors = 0usize;
                 for (path, title, artist, album) in jobs {
-                    match album_meta::write_file_tags(&path, &title, &artist, &album) {
-                        Ok(()) => tagged += 1,
-                        Err(_) => tag_errors += 1,
+                    if album_meta::write_file_tags(&path, &title, &artist, &album).is_ok() {
+                        tagged += 1;
                     }
                 }
-                let _ = tx.send(Ok(album_meta::ApplyReport {
-                    playlist,
-                    tagged,
-                    sidecar: sidecar_path,
-                    tag_errors,
-                }));
+                let _ = tx.send(Ok(album_meta::ApplyReport { playlist, tagged }));
             })
             .ok();
     }
@@ -9144,7 +9134,6 @@ impl eframe::App for HiFiApp {
                                         Some(pc) => Some(crate::engine::pitch::KeyEstimate {
                                             tonic_pc: pc,
                                             minor: self.staff_key_override_minor,
-                                            confidence: 1.0,
                                         }),
                                         None => self.key_estimate,
                                     };

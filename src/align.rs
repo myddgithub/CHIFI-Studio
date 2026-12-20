@@ -3,13 +3,12 @@
 //! Files sit next to the audio, using the same stem rules as scores and lyrics.
 //! A TextGrid dropped in the stem cache (`vocals.TextGrid`) is also accepted.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -977,7 +976,6 @@ impl LogTail {
 }
 
 pub struct RunningAlign {
-    pub started: Instant,
     pub last_line: String,
     pub log_path: PathBuf,
     child: Arc<Mutex<Option<std::process::Child>>>,
@@ -1090,7 +1088,6 @@ impl RunningAlign {
             })
             .map_err(|e| format!("start SOFA thread: {e}"))?;
         Ok(Self {
-            started: Instant::now(),
             last_line: String::new(),
             log_path: request.log_path,
             child,
@@ -1124,10 +1121,6 @@ impl RunningAlign {
         if let Some(child) = guard.as_mut() {
             crate::separate::kill_tree(child);
         }
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
     }
 }
 
@@ -1216,7 +1209,6 @@ fn python_cuda_ok(python: &Path) -> bool {
 /// Mandarin model, and install missing Python packages. CUDA PyTorch is reused
 /// when Demucs already installed it.
 pub struct SofaInstaller {
-    pub started: Instant,
     /// 0 = venv, 1 = PyTorch, 2 = packages, 3 = SOFA source, 4 = Mandarin model, 5 = English model.
     pub step: u8,
     pub last_line: String,
@@ -1263,10 +1255,6 @@ impl SofaInstaller {
             crate::separate::kill_tree(child);
         }
     }
-
-    pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
-    }
 }
 
 impl Drop for SofaInstaller {
@@ -1294,7 +1282,6 @@ pub fn install_sofa(gpu: bool) -> Result<SofaInstaller, String> {
             .map_err(|e| format!("spawn SOFA installer: {e}"))?;
     }
     Ok(SofaInstaller {
-        started: Instant::now(),
         step: 0,
         last_line: String::new(),
         child: slot,
@@ -1324,7 +1311,7 @@ fn install_sofa_steps(
         let python = crate::separate::system_python()?;
         let mut cmd = crate::separate::hidden(Command::new(&python));
         cmd.args(["-m", "venv", "--system-site-packages"]).arg(&venv);
-        run_sofa_step(cmd, slot, cancel, tx)?;
+        crate::separate::run_child(cmd, slot, cancel, tx, SofaInstallEvent::Line)?;
         py = crate::separate::venv_python_at(&venv);
     }
     if !py.is_file() {
@@ -1350,7 +1337,7 @@ fn install_sofa_steps(
         let mut cmd = crate::separate::hidden(Command::new(&py));
         cmd.args(["-m", "pip", "install", "--disable-pip-version-check"])
             .args(SOFA_REQUIREMENTS);
-        run_sofa_step(cmd, slot, cancel, tx)?;
+        crate::separate::run_child(cmd, slot, cancel, tx, SofaInstallEvent::Line)?;
     } else {
         let _ = tx.send(SofaInstallEvent::Line("SOFA packages already installed".into()));
     }
@@ -1366,7 +1353,7 @@ fn install_sofa_steps(
         .arg(&sofa_dir)
         .arg("--work-dir")
         .arg(&work);
-    run_sofa_step(cmd, slot, cancel, tx)?;
+    crate::separate::run_child(cmd, slot, cancel, tx, SofaInstallEvent::Line)?;
 
     let _ = tx.send(SofaInstallEvent::Step(4));
     let mut cmd = crate::separate::hidden(Command::new(&py));
@@ -1376,7 +1363,7 @@ fn install_sofa_steps(
         .arg(&sofa_dir)
         .arg("--work-dir")
         .arg(&work);
-    run_sofa_step(cmd, slot, cancel, tx)?;
+    crate::separate::run_child(cmd, slot, cancel, tx, SofaInstallEvent::Line)?;
 
     let _ = tx.send(SofaInstallEvent::Step(5));
     let mut cmd = crate::separate::hidden(Command::new(&py));
@@ -1386,7 +1373,7 @@ fn install_sofa_steps(
         .arg(&sofa_dir)
         .arg("--work-dir")
         .arg(&work);
-    run_sofa_step(cmd, slot, cancel, tx)?;
+    crate::separate::run_child(cmd, slot, cancel, tx, SofaInstallEvent::Line)?;
 
     let mut settings = AlignSettings::default();
     settings.discover();
@@ -1398,82 +1385,6 @@ fn install_sofa_steps(
         return Err("SOFA Python packages are still missing after install".into());
     }
     Ok(())
-}
-
-fn run_sofa_step(
-    mut cmd: Command,
-    slot: &Arc<Mutex<Option<std::process::Child>>>,
-    cancel: &Arc<AtomicBool>,
-    tx: &Sender<SofaInstallEvent>,
-) -> Result<(), String> {
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动安装命令: {e}"))?;
-    if let Some(out) = child.stdout.take() {
-        let tx = tx.clone();
-        std::thread::spawn(move || pump_sofa_install(out, tx));
-    }
-    if let Some(err) = child.stderr.take() {
-        let tx = tx.clone();
-        std::thread::spawn(move || pump_sofa_install(err, tx));
-    }
-    *slot.lock().unwrap() = Some(child);
-
-    let mut cancelled = false;
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-        }
-        let status = {
-            let mut guard = slot.lock().unwrap();
-            let Some(child) = guard.as_mut() else {
-                break;
-            };
-            child.try_wait().map_err(|e| format!("wait: {e}"))?
-        };
-        if let Some(status) = status {
-            *slot.lock().unwrap() = None;
-            if cancelled {
-                return Err("已取消安装".into());
-            }
-            if !status.success() {
-                return Err(format!("安装命令失败（{status}）"));
-            }
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(120));
-    }
-    if cancelled {
-        Err("已取消安装".into())
-    } else {
-        Ok(())
-    }
-}
-
-fn pump_sofa_install<R: Read>(mut reader: R, tx: Sender<SofaInstallEvent>) {
-    let mut buf = [0u8; 8192];
-    let mut pending: Vec<u8> = Vec::new();
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                for &byte in &buf[..n] {
-                    if byte == b'\r' || byte == b'\n' {
-                        let text = String::from_utf8_lossy(&pending).trim().to_string();
-                        if !text.is_empty() {
-                            let _ = tx.send(SofaInstallEvent::Line(text));
-                        }
-                        pending.clear();
-                    } else {
-                        pending.push(byte);
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

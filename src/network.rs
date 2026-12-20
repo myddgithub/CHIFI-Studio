@@ -19,7 +19,6 @@ pub struct UpnpDevice {
     pub name: String,
     pub location: String,
     pub usn: String,
-    pub server: String,
     pub kind: String,
 }
 
@@ -118,7 +117,6 @@ fn parse_ssdp_reply(bytes: &[u8]) -> Option<UpnpDevice> {
         name,
         location,
         usn,
-        server,
         kind,
     })
 }
@@ -162,7 +160,6 @@ pub struct ContentDirectory {
 #[derive(Clone, Debug)]
 pub struct DidlEntry {
     pub id: String,
-    pub parent_id: String,
     pub title: String,
     pub is_container: bool,
     /// First playable HTTP(S) resource, if any.
@@ -407,7 +404,6 @@ fn parse_didl(didl: &str) -> Vec<DidlEntry> {
 
 fn parse_didl_block(block: &str, is_container: bool) -> Option<DidlEntry> {
     let id = attr(block, "id").unwrap_or_default();
-    let parent_id = attr(block, "parentID").unwrap_or_default();
     let title = xml_tag_text(block, "dc:title")
         .or_else(|| xml_tag_text(block, "title"))
         .unwrap_or_else(|| id.clone());
@@ -421,7 +417,6 @@ fn parse_didl_block(block: &str, is_container: bool) -> Option<DidlEntry> {
     }
     Some(DidlEntry {
         id,
-        parent_id,
         title,
         is_container,
         res_url,

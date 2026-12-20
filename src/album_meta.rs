@@ -49,8 +49,6 @@ pub struct SidecarTrack {
 pub struct ApplyReport {
     pub playlist: usize,
     pub tagged: usize,
-    pub sidecar: PathBuf,
-    pub tag_errors: usize,
 }
 
 pub fn sidecar_path(folder: &Path) -> PathBuf {

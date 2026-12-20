@@ -1,5 +1,7 @@
 # 本地 CLI / Build 交接（含 B / C 规划摘要）
 
+> 本文件是 0.2.x 时期的本地 CLI / 构建交接，已过时。当前版本、功能与构建方式见 README.md、CHANGELOG.txt 和 构建说明.txt；macOS 发布步骤仍见 HANDOFF-MACOS.md。
+
 云端已收工。完整版（优先级与验收）：项目 Agent Store  
 `docs/hifi-player-local-cli-handoff.md`
 

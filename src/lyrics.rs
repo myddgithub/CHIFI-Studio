@@ -525,10 +525,6 @@ pub fn load_local_info(
     Some((doc, track_relative))
 }
 
-pub fn load_local(audio_path: &Path, sidecar_stem: Option<&str>) -> Option<LyricsDoc> {
-    load_local_info(audio_path, sidecar_stem).map(|(doc, _)| doc)
-}
-
 fn lrc_timestamp(time: f64) -> String {
     let centis = (time.max(0.0) * 100.0).round() as u64;
     let minutes = centis / 6000;
@@ -2237,7 +2233,7 @@ FILE "disc.flac" WAVE
         };
         let saved = save_local(&doc, &audio, Some("disc.02")).unwrap();
         assert_eq!(saved.file_name().and_then(|s| s.to_str()), Some("disc.02.lrc"));
-        let loaded = load_local(&audio, Some("disc.02")).unwrap();
+        let (loaded, _) = load_local_info(&audio, Some("disc.02")).unwrap();
         assert_eq!(loaded.source, LyricsSource::Local);
         assert_eq!(loaded.lines.len(), 1);
         assert_eq!(loaded.lines[0].text, "track two");

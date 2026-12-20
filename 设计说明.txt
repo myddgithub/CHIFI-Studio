@@ -73,3 +73,11 @@ CUE 只在本次查看里有效。点「全部音乐」、文件夹或打开 M3U
 窗口标题、托盘提示、顶栏、关于页，以及解压目录都叫 CHIFI Player。
 安装包是 dist\CHIFI-Player-windows-x64\CHIFI Player.exe。macOS 是 CHIFI Player.app。
 资料库、播放进度和 UPnP 缓存仍在 %APPDATA%\HiFiPlayer，不另开一份。
+
+6. 审核修改（0.6.3 之后）
+------------------------
+设置与曲库分开：settings.json（约 3 KB）保存除曲库之外的所有设置；library.json 仍保留完整旧格式，供旧版本和「导入曲库」读取。AppState.settings_split 为 true 时以 settings.json 为准；读到没有这个标记的旧曲库时，以曲库里的设置为准，然后把两个文件重写一次。settings.json 保留 .bak，曲库丢失时仍会读它。
+数据目录：persist::data_dir() 是所有非缓存文件的位置，persist::cache_base() 是缓存根。CHIFI_DATA_DIR 可把所有数据放到一个目录，此时缓存放在 <dir>\cache，不往系统目录写东西。资料库目录仍是 %APPDATA%\HiFiPlayer（macOS ~/Library/Application Support/HiFiPlayer），旧曲库照常读取。崩溃日志（panic.log）跟随数据目录，macOS 不再丢失。
+缓存：分 DSD 转换、格式转码、人声分离、UPnP 下载、封面、歌词六类。新装放在 %LOCALAPPDATA%\HiFiPlayer（macOS ~/Library/Caches，Linux $XDG_CACHE_HOME）；已有旧缓存目录原地保留，设置里可把分离缓存和转码缓存移到本机缓存文件夹。自动上限只作用于 DSD 转换和格式转码，各按默认 20 GB 上限、按最久未用先删，10 分钟内用过的不会删；UPnP 下载有自己固定的 20 GB 上限；人声分离、封面、歌词只手动清。播放命中缓存时刷新 mtime。
+联网开关：online.rs 的 lookup（是否联网查封面/歌词）、lyrics_providers（歌词来源）、save_to_music_folders（是否写 .lrc / cover.jpg）、notice_seen（首次提示是否确认）。auto_lookup = notice_seen && lookup。新装只开 LRCLIB 且不写音乐目录；升级保留原来的来源和写入设置，但在确认首次提示前不会自动联网。
+启动与重绘：专辑的 chifi-album.json 由后台线程读取，只把差异应用到曲库，不覆盖期间的导入、评分和改名。界面只在播放时 30 fps，有后台任务时约 8 fps，空闲每秒 1 帧。

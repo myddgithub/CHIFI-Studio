@@ -25,7 +25,6 @@ pub struct FontLoadResult {
     pub name: String,
     pub index: u32,
     pub path: PathBuf,
-    pub read_ms: u128,
     /// Optional system font with musical symbols (treble/bass clefs).
     pub music: Option<(String, Vec<u8>)>,
 }
@@ -51,7 +50,6 @@ pub fn start_cjk_font_load() -> FontLoadRx {
                         name,
                         index,
                         path,
-                        read_ms,
                         music,
                     });
                 }
@@ -75,7 +73,6 @@ pub fn apply_cjk_font(ctx: &egui::Context, loaded: FontLoadResult) -> String {
         name,
         index,
         path,
-        read_ms: _,
         music,
     } = loaded;
     let mut fonts = FontDefinitions::default();
@@ -200,6 +197,7 @@ fn load_cjk_font_bytes() -> Option<(Vec<u8>, String, u32, PathBuf)> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn push_font(list: &mut Vec<(PathBuf, String, u32)>, path: PathBuf, name: &str, index: u32) {
     list.push((path, name.into(), index));
 }

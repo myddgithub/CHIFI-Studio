@@ -13,7 +13,6 @@ use super::output::{OutputDevice, SharedBuffer};
 #[derive(Clone, Debug)]
 pub struct OpenedInfo {
     pub sample_rate: u32,
-    pub channels: u16,
     pub device_name: String,
     pub exclusive: bool,
     pub backend: String,
@@ -186,7 +185,6 @@ fn output_loop(rx: Receiver<OutputRequest>) {
                     Ok(o) => {
                         let info = OpenedInfo {
                             sample_rate: o.sample_rate,
-                            channels: o.channels,
                             device_name: o.device_name.clone(),
                             exclusive: o.exclusive,
                             backend: o.backend.clone(),
@@ -223,7 +221,6 @@ fn open_exclusive_now(
             Ok(session) => {
                 let info = OpenedInfo {
                     sample_rate: session.sample_rate,
-                    channels: 2,
                     device_name: session.device_name.clone(),
                     exclusive: true,
                     backend: format!("WASAPI Exclusive {}", session.layout_label),

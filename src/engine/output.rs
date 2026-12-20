@@ -83,7 +83,6 @@ impl SharedBuffer {
 
 pub struct OutputDevice {
     pub sample_rate: u32,
-    pub channels: u16,
     _stream: Stream,
     #[allow(dead_code)]
     pub buffer: Arc<Mutex<SharedBuffer>>,
@@ -135,7 +134,6 @@ impl OutputDevice {
         let name = device.name().unwrap_or_else(|_| backend.into());
         let config = device.default_output_config().context("output config")?;
         let sample_rate = config.sample_rate().0;
-        let channels = config.channels();
         let stream_ok = {
             let mut b = buffer.lock();
             // Reopen must keep volume / EQ. A fresh chain would snap back to defaults.
@@ -167,7 +165,6 @@ impl OutputDevice {
         let _ = stream_ok; // kept alive via SharedBuffer + err_fn
         Ok(Self {
             sample_rate,
-            channels,
             _stream: stream,
             buffer,
             device_name: name,

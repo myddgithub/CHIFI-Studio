@@ -44,9 +44,6 @@ const PERIOD_HNS: u32 = 100_000;
 
 #[derive(Clone, Debug)]
 pub struct ExclusiveInfo {
-    pub device_name: String,
-    pub exclusive_ok: bool,
-    pub sample_rate: u32,
     pub message: String,
 }
 
@@ -69,9 +66,6 @@ pub fn probe_exclusive_default() -> Result<ExclusiveInfo> {
             .is_ok();
         CoTaskMemFree(Some(mix as *const _ as _));
         Ok(ExclusiveInfo {
-            device_name: "Default Output".into(),
-            exclusive_ok: ok,
-            sample_rate: mix_sr,
             message: if ok {
                 format!("Exclusive float32 stereo @ {mix_sr} Hz available")
             } else {
@@ -102,26 +96,6 @@ fn make_float_stereo(sample_rate: u32, bits: u16) -> WAVEFORMATEXTENSIBLE {
     fmt
 }
 
-/// Best-effort exclusive render loop. Returns Err if exclusive cannot start.
-pub fn start_exclusive_render(
-    buffer: Arc<Mutex<SharedBuffer>>,
-    running: Arc<AtomicBool>,
-) -> Result<(u32, String)> {
-    let info = probe_exclusive_default()?;
-    if !info.exclusive_ok {
-        return Err(anyhow!(info.message));
-    }
-    let sr = info.sample_rate;
-    thread::Builder::new()
-        .name("wasapi-exclusive".into())
-        .spawn(move || {
-            if let Err(e) = exclusive_loop(buffer, running, sr) {
-                eprintln!("WASAPI exclusive ended: {e:#}");
-            }
-        })?;
-    Ok((sr, info.device_name))
-}
-
 fn make_pcm24_stereo(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {
     // 24-bit in 32-bit containers (common for exclusive DoP).
     let bits = 32u16;
@@ -143,22 +117,6 @@ fn make_pcm24_stereo(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {
     };
     fmt.Samples.wValidBitsPerSample = valid;
     fmt
-}
-
-/// Probe whether exclusive 24-in-32 PCM stereo is available at `sample_rate`.
-pub fn probe_exclusive_pcm24(sample_rate: u32) -> Result<bool> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        let fmt = make_pcm24_stereo(sample_rate);
-        let ok = client
-            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt.Format, None)
-            .is_ok();
-        Ok(ok)
-    }
 }
 
 /// Bit-perfect DoP render: interleaved i32 words (low 24 bits = DoP), no DSP.
@@ -419,67 +377,6 @@ fn note_dop_fail(buffer: &Mutex<DopShared>, err: &str) {
     if guard.failed.is_none() {
         guard.failed = Some(err.to_string());
     }
-}
-
-fn exclusive_loop(
-    buffer: Arc<Mutex<SharedBuffer>>,
-    running: Arc<AtomicBool>,
-    sample_rate: u32,
-) -> Result<()> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        let fmt = make_float_stereo(sample_rate, 32);
-        let hns = 100_000i64; // 10 ms
-        client.Initialize(
-            AUDCLNT_SHAREMODE_EXCLUSIVE,
-            0,
-            hns,
-            hns,
-            &fmt.Format,
-            None,
-        )?;
-        let render: IAudioRenderClient = client.GetService()?;
-        let frame_size = client.GetBufferSize()?;
-        client.Start()?;
-
-        while running.load(Ordering::SeqCst) {
-            let mut guard = buffer.lock();
-            if !guard.playing {
-                drop(guard);
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            let need = frame_size as usize;
-            let mut tmp = vec![0.0f32; need * 2];
-            for i in 0..need {
-                if guard.cursor + 1 < guard.samples.len() {
-                    tmp[i * 2] = guard.samples[guard.cursor];
-                    tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
-                    guard.cursor += 2;
-                } else {
-                    guard.playing = false;
-                    guard.finished = true;
-                    break;
-                }
-            }
-            guard.dsp.process_interleaved(&mut tmp);
-            drop(guard);
-
-            let ptr = render.GetBuffer(frame_size)?;
-            let bytes = need * 2 * std::mem::size_of::<f32>();
-            std::ptr::copy_nonoverlapping(tmp.as_ptr() as *const u8, ptr, bytes);
-            render.ReleaseBuffer(frame_size, 0)?;
-            thread::sleep(Duration::from_millis(
-                (frame_size as u64 * 1000 / sample_rate as u64).max(1),
-            ));
-        }
-        let _ = client.Stop();
-    }
-    Ok(())
 }
 
 /// Result of a PCM exclusive open. The render thread stops when `stop` runs.

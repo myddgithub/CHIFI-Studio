@@ -204,7 +204,6 @@ impl ScoreFile {
         self.key_tonic.map(|tonic_pc| KeyEstimate {
             tonic_pc,
             minor: self.key_minor,
-            confidence: if self.key_manual { 1.0 } else { 0.0 },
         })
     }
 

@@ -1,6 +1,8 @@
 CHIFI Studio · C 档（Windows / macOS）· 本机优先
 =================================================
 
+当前状态以 README.md 与 CHANGELOG.txt 为准；下面保留本机打包与云端构建的操作说明。
+
 0.2.21。窗口、托盘和安装目录叫 CHIFI Studio。资料库仍在 %APPDATA%\HiFiPlayer。再次打开只停在上次曲目，不自动解码。找不到歌词时，歌词区显示正在播放的采样率；直推 DSD64 是 176400 Hz。用 SDK 编的程序对立体声 ISO 走 ASIO 1-bit。日常包没有 ASIO，选它时立体声 ISO 走 DoP 独占。波形、语图和音高按 4 秒分页，普通音频边解边播。蓝牙音箱只用共享模式。
 勾选「优先 WASAPI 独占」后，要转成 PCM 的曲目一开始就试独占。DSD 方式选 DoP 时，立体声 DSF 和立体声 SACD ISO 改为 DoP，送到选中的设备。
 网络页可以把普通音频推送到 UPnP 渲染器。Chromecast 会出现在同一次扫描里；要求设备认证时改在本机播放。
@@ -69,8 +71,15 @@ macOS：
 本仓库已从私有库 myddgithub/mypy 拆出，云端构建走公开仓库额度。
 普通 push 不构建。
 推送标签 hifi-player-v* 时自动构建 Windows、Windows ASIO、macOS arm64 与 Intel，并发布 GitHub Release。
-不打新标签时：GitHub → Actions →「HiFi Player Build」→ Run workflow
+不打新标签时：GitHub → Actions →「CHIFI Studio Build」→ Run workflow
 只有勾选「Also publish GitHub Release」才会发布。
+
+发布前先跑测试：CI 先跑 cargo test，测试失败就不构建；ASIO 任务还会跑 native/tests 的原生测试（AddressSanitizer 下的无锁队列压力测试和模拟驱动测试）。只有 Release 任务有仓库写权限。
+Release 说明只取 CHANGELOG.txt 里当前版本那一节的文字：
+
+  bash packaging/release-notes.sh 0.6.3 [CHANGELOG.txt]
+
+该版本在 CHANGELOG.txt 中没有章节时，脚本以状态 1 退出。
 
 
 四、本机 ASIO（可选）

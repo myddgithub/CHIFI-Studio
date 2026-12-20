@@ -65,11 +65,6 @@ pub const F0_MIN_HZ: f32 = 50.0;
 /// Highest fundamental searched by default (and the default plot ceiling).
 /// 1600 Hz covers soprano high C (C6 ≈ 1047 Hz) and F6 (≈ 1397 Hz).
 pub const F0_MAX_HZ: f32 = 1600.0;
-/// Hard ceiling for the pitch-range slider: vocal extremes (whistle register,
-/// coloratura) can reach ~3500 Hz, about A7.
-pub const F0_MAX_CEIL_HZ: f32 = 4000.0;
-/// Lowest floor offered by the pitch-range slider.
-pub const F0_MIN_FLOOR_HZ: f32 = 30.0;
 /// Default plot floor. Old libraries without a saved range use this.
 pub const F0_VIEW_MIN_DEFAULT: f32 = 80.0;
 /// Default plot ceiling.
@@ -92,8 +87,6 @@ pub struct KeyEstimate {
     /// Tonic pitch class, C = 0.
     pub tonic_pc: u8,
     pub minor: bool,
-    /// Pearson correlation of the winning profile, in [-1, 1].
-    pub confidence: f32,
 }
 
 const KEY_PROFILE_MAJOR: [f32; 12] = [
@@ -144,11 +137,7 @@ pub fn estimate_key(hist: &[f32; 12]) -> Option<KeyEstimate> {
             }
         }
     }
-    best.map(|(confidence, tonic_pc, minor)| KeyEstimate {
-        tonic_pc,
-        minor,
-        confidence,
-    })
+    best.map(|(_, tonic_pc, minor)| KeyEstimate { tonic_pc, minor })
 }
 
 impl PitchContour {
@@ -488,6 +477,7 @@ pub fn midi_from_hz(hz: f32) -> f32 {
 /// sharps share the step of their letter (C#4 = C4 = 28), so the staff plot
 /// keeps the usual line/space reading. Values between two semitones are
 /// interpolated for drawing the continuous F0 curve.
+#[cfg(test)]
 pub fn staff_step_from_midi(midi: f32) -> f32 {
     fn exact(midi: i32) -> i32 {
         let octave = midi.div_euclid(12) - 1;
@@ -820,12 +810,10 @@ mod tests {
         let g_major = Some(KeyEstimate {
             tonic_pc: 7,
             minor: false,
-            confidence: 1.0,
         });
         let f_major = Some(KeyEstimate {
             tonic_pc: 5,
             minor: false,
-            confidence: 1.0,
         });
         assert_eq!(key_signature(7, false).count, 1);
         assert_eq!(key_signature_steps(key_signature(7, false), false), vec![(38, 1)]);
@@ -839,7 +827,6 @@ mod tests {
         let bb = Some(KeyEstimate {
             tonic_pc: 10,
             minor: false,
-            confidence: 1.0,
         });
         assert_eq!(super::tonic_name(10, false), "Bb");
         assert_eq!(super::jianpu_degree(66, bb), "b6");

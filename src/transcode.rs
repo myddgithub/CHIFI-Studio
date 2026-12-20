@@ -15,9 +15,6 @@ const NATIVE_EXTS: &[&str] = &[
     "dsdiff",
 ];
 
-/// Formats we transcode when ffmpeg is available.
-pub const FFMPEG_EXTS: &[&str] = &["wma", "wv", "ape", "tta", "mpc", "ofr", "spx"];
-
 pub fn has_native_decoder(path: &Path) -> bool {
     let ext = path
         .extension()

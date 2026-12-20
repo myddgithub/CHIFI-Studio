@@ -58,19 +58,16 @@ pub struct Palette {
     pub bg_panel: Color32,
     pub bg_raised: Color32,
     pub bg_selected: Color32,
-    pub bg_hover: Color32,
     pub border: Color32,
     pub text: Color32,
     pub text_dim: Color32,
     pub text_bright: Color32,
     pub accent: Color32,
     pub accent_soft: Color32,
-    pub meter: Color32,
     pub wave: Color32,
     pub wave_played: Color32,
     pub body_pt: f32,
     pub small_pt: f32,
-    pub title_pt: f32,
     pub heading_pt: f32,
 }
 
@@ -82,19 +79,16 @@ impl Palette {
             bg_panel: Color32::from_rgb(22, 24, 28),
             bg_raised: Color32::from_rgb(36, 39, 45),
             bg_selected: Color32::from_rgb(48, 78, 110),
-            bg_hover: Color32::from_rgb(42, 48, 58),
             border: Color32::from_rgb(58, 62, 70),
             text: Color32::from_rgb(236, 240, 246),
             text_dim: Color32::from_rgb(210, 216, 226),
             text_bright: Color32::from_rgb(252, 253, 255),
             accent: Color32::from_rgb(100, 168, 230),
             accent_soft: Color32::from_rgb(80, 140, 190),
-            meter: Color32::from_rgb(70, 160, 220),
             wave: Color32::from_rgb(90, 130, 180),
             wave_played: Color32::from_rgb(120, 190, 255),
             body_pt: 14.0,
             small_pt: 12.0,
-            title_pt: 17.0,
             heading_pt: 15.0,
         }
     }
@@ -106,19 +100,16 @@ impl Palette {
             bg_panel: Color32::from_rgb(245, 230, 210),
             bg_raised: Color32::from_rgb(255, 248, 238),
             bg_selected: Color32::from_rgb(232, 186, 140),
-            bg_hover: Color32::from_rgb(240, 214, 186),
             border: Color32::from_rgb(210, 176, 140),
             text: Color32::from_rgb(72, 48, 32),
             text_dim: Color32::from_rgb(110, 82, 58),
             text_bright: Color32::from_rgb(42, 28, 18),
             accent: Color32::from_rgb(196, 108, 42),
             accent_soft: Color32::from_rgb(210, 140, 78),
-            meter: Color32::from_rgb(210, 120, 50),
             wave: Color32::from_rgb(180, 120, 80),
             wave_played: Color32::from_rgb(200, 100, 40),
             body_pt: 14.5,
             small_pt: 12.5,
-            title_pt: 17.5,
             heading_pt: 15.5,
         }
     }
@@ -130,19 +121,16 @@ impl Palette {
             bg_panel: Color32::from_rgb(4, 10, 26),
             bg_raised: Color32::from_rgb(14, 36, 72),
             bg_selected: Color32::from_rgb(0, 120, 200),
-            bg_hover: Color32::from_rgb(18, 48, 96),
             border: Color32::from_rgb(40, 110, 190),
             text: Color32::from_rgb(210, 236, 255),
             text_dim: Color32::from_rgb(140, 190, 230),
             text_bright: Color32::from_rgb(240, 252, 255),
             accent: Color32::from_rgb(0, 220, 255),
             accent_soft: Color32::from_rgb(0, 160, 230),
-            meter: Color32::from_rgb(0, 230, 255),
             wave: Color32::from_rgb(30, 100, 200),
             wave_played: Color32::from_rgb(80, 240, 255),
             body_pt: 14.0,
             small_pt: 12.0,
-            title_pt: 17.0,
             heading_pt: 15.0,
         }
     }
@@ -154,19 +142,16 @@ impl Palette {
             bg_panel: Color32::from_rgb(236, 238, 242),
             bg_raised: Color32::from_rgb(255, 255, 255),
             bg_selected: Color32::from_rgb(190, 214, 245),
-            bg_hover: Color32::from_rgb(220, 228, 238),
             border: Color32::from_rgb(196, 202, 212),
             text: Color32::from_rgb(40, 44, 52),
             text_dim: Color32::from_rgb(100, 108, 120),
             text_bright: Color32::from_rgb(16, 18, 24),
             accent: Color32::from_rgb(0, 122, 255),
             accent_soft: Color32::from_rgb(50, 140, 240),
-            meter: Color32::from_rgb(40, 140, 255),
             wave: Color32::from_rgb(120, 150, 190),
             wave_played: Color32::from_rgb(0, 110, 240),
             body_pt: 14.5,
             small_pt: 12.5,
-            title_pt: 17.5,
             heading_pt: 15.5,
         }
     }
@@ -178,19 +163,16 @@ impl Palette {
             bg_panel: Color32::from_rgb(8, 8, 10),
             bg_raised: Color32::from_rgb(22, 18, 20),
             bg_selected: Color32::from_rgb(96, 40, 40),
-            bg_hover: Color32::from_rgb(32, 24, 26),
             border: Color32::from_rgb(56, 40, 42),
             text: Color32::from_rgb(236, 232, 230),
             text_dim: Color32::from_rgb(160, 148, 146),
             text_bright: Color32::from_rgb(255, 252, 250),
             accent: Color32::from_rgb(216, 91, 84),
             accent_soft: Color32::from_rgb(180, 70, 66),
-            meter: Color32::from_rgb(232, 120, 110),
             wave: Color32::from_rgb(110, 70, 68),
             wave_played: Color32::from_rgb(240, 140, 120),
             body_pt: 14.0,
             small_pt: 12.0,
-            title_pt: 17.0,
             heading_pt: 15.0,
         }
     }
@@ -202,19 +184,16 @@ impl Palette {
             bg_panel: Color32::from_rgb(231, 241, 247),
             bg_raised: Color32::from_rgb(255, 255, 255),
             bg_selected: Color32::from_rgb(190, 226, 238),
-            bg_hover: Color32::from_rgb(214, 235, 244),
             border: Color32::from_rgb(189, 211, 222),
             text: Color32::from_rgb(32, 54, 66),
             text_dim: Color32::from_rgb(74, 104, 118),
             text_bright: Color32::from_rgb(12, 32, 42),
             accent: Color32::from_rgb(34, 160, 190),
             accent_soft: Color32::from_rgb(96, 196, 214),
-            meter: Color32::from_rgb(42, 182, 200),
             wave: Color32::from_rgb(128, 180, 200),
             wave_played: Color32::from_rgb(24, 150, 180),
             body_pt: 14.0,
             small_pt: 12.0,
-            title_pt: 17.0,
             heading_pt: 15.0,
         }
     }
@@ -226,19 +205,16 @@ impl Palette {
             bg_panel: Color32::from_rgb(221, 232, 214),
             bg_raised: Color32::from_rgb(246, 250, 242),
             bg_selected: Color32::from_rgb(190, 215, 178),
-            bg_hover: Color32::from_rgb(207, 224, 198),
             border: Color32::from_rgb(180, 199, 171),
             text: Color32::from_rgb(44, 59, 42),
             text_dim: Color32::from_rgb(79, 100, 76),
             text_bright: Color32::from_rgb(27, 41, 25),
             accent: Color32::from_rgb(78, 138, 69),
             accent_soft: Color32::from_rgb(127, 176, 115),
-            meter: Color32::from_rgb(91, 158, 79),
             wave: Color32::from_rgb(143, 175, 134),
             wave_played: Color32::from_rgb(63, 122, 56),
             body_pt: 14.0,
             small_pt: 12.0,
-            title_pt: 17.0,
             heading_pt: 15.0,
         }
     }
@@ -250,19 +226,16 @@ impl Palette {
             bg_panel: Color32::from_rgb(12, 6, 24),
             bg_raised: Color32::from_rgb(30, 18, 51),
             bg_selected: Color32::from_rgb(58, 31, 92),
-            bg_hover: Color32::from_rgb(37, 19, 64),
             border: Color32::from_rgb(60, 36, 102),
             text: Color32::from_rgb(237, 230, 255),
             text_dim: Color32::from_rgb(201, 184, 232),
             text_bright: Color32::from_rgb(255, 255, 255),
             accent: Color32::from_rgb(255, 79, 216),
             accent_soft: Color32::from_rgb(138, 92, 255),
-            meter: Color32::from_rgb(53, 240, 224),
             wave: Color32::from_rgb(122, 92, 255),
             wave_played: Color32::from_rgb(255, 79, 216),
             body_pt: 14.0,
             small_pt: 12.0,
-            title_pt: 17.0,
             heading_pt: 15.0,
         }
     }
@@ -291,19 +264,16 @@ static CURRENT: RwLock<Palette> = RwLock::new(Palette {
     bg_panel: Color32::from_rgb(22, 24, 28),
     bg_raised: Color32::from_rgb(36, 39, 45),
     bg_selected: Color32::from_rgb(48, 78, 110),
-    bg_hover: Color32::from_rgb(42, 48, 58),
     border: Color32::from_rgb(58, 62, 70),
     text: Color32::from_rgb(236, 240, 246),
     text_dim: Color32::from_rgb(210, 216, 226),
     text_bright: Color32::from_rgb(252, 253, 255),
     accent: Color32::from_rgb(100, 168, 230),
     accent_soft: Color32::from_rgb(80, 140, 190),
-    meter: Color32::from_rgb(70, 160, 220),
     wave: Color32::from_rgb(90, 130, 180),
     wave_played: Color32::from_rgb(120, 190, 255),
     body_pt: 14.0,
     small_pt: 12.0,
-    title_pt: 17.0,
     heading_pt: 15.0,
 });
 
@@ -456,11 +426,6 @@ pub fn apply(ctx: &egui::Context, id: ThemeId) {
     style.visuals = ctx.style_of(theme).visuals.clone();
     ctx.set_style_of(egui::Theme::Dark, style.clone());
     ctx.set_style_of(egui::Theme::Light, style);
-}
-
-/// Back-compat entry used at startup.
-pub fn apply_darkone(ctx: &egui::Context) {
-    apply(ctx, ThemeId::Black);
 }
 
 #[cfg(test)]

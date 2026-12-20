@@ -46,8 +46,6 @@ const SVG_MIDDLE_EM: f32 = 0.25;
 const TREBLE_ANCHOR_EM: f32 = 0.196;
 /// Midpoint of the bass-clef dots, in em above the baseline.
 const BASS_ANCHOR_EM: f32 = 0.446;
-/// Segoe UI Symbol galley center sits this far above the baseline (hhea).
-const SEGOE_GALLEY_CENTER_EM: f32 = (2210.0 - (2210.0 + 514.0) / 2.0) / 2048.0;
 /// Sharp and natural cross at the box center. A flat's notehead is the lower half.
 const SHARP_CENTER_EM: f32 = 0.350;
 const FLAT_HEAD_EM: f32 = 0.170;
@@ -98,11 +96,6 @@ fn accidental_px(step_h: f32, spaces: f32) -> f32 {
 /// SVG y that puts a middle-aligned glyph's musical center on `staff_y`.
 pub fn glyph_center_y(staff_y: f32, font_px: f32, ink_center_em: f32) -> f32 {
     staff_y + (ink_center_em - SVG_MIDDLE_EM) * font_px
-}
-
-/// egui `LEFT_CENTER` y that puts the same musical center on `staff_y`.
-pub fn clef_egui_y(staff_y: f32, font_px: f32, anchor_em: f32) -> f32 {
-    staff_y + (anchor_em - SEGOE_GALLEY_CENTER_EM) * font_px
 }
 
 /// Flat heads sit low in the glyph; sharps and naturals cross at mid-height.
@@ -275,10 +268,6 @@ pub fn html_path(score_json: &Path) -> PathBuf {
     score_json.with_file_name(format!("{stem}.html"))
 }
 
-pub fn write_html(path: &Path, score: &ScoreFile, opts: &StaffExport) -> Result<(), String> {
-    write_html_aligned(path, score, opts, None)
-}
-
 pub fn write_html_aligned(
     path: &Path,
     score: &ScoreFile,
@@ -289,6 +278,7 @@ pub fn write_html_aligned(
     std::fs::write(path, html).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+#[cfg(test)]
 pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
     render_html_aligned(score, opts, None)
 }
@@ -1084,17 +1074,6 @@ fn staff_clef_bass(min_hz: f32, max_hz: f32) -> bool {
         return false;
     }
     (min_hz * max_hz).sqrt() < 261.63
-}
-
-fn note_name_from_midi(midi: i32) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    format!(
-        "{}{}",
-        NAMES[midi.rem_euclid(12) as usize],
-        midi.div_euclid(12) - 1
-    )
 }
 
 fn xml_escape(text: &str) -> String {

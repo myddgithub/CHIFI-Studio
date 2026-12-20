@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // Helper APIs are kept for tests and experiments; keep the build log clean.
-#![allow(dead_code)]
 
 mod album_meta;
 mod align;
@@ -178,4 +177,3 @@ fn main() -> eframe::Result<()> {
         }),
     )
 }
-

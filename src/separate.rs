@@ -237,7 +237,6 @@ pub struct RunningSep {
     pub phase: SepPhase,
     pub download_pct: f32,
     pub last_line: String,
-    pub log_path: PathBuf,
     child: Arc<Mutex<Option<std::process::Child>>>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<SepEvent>,
@@ -1168,7 +1167,6 @@ pub fn start_with_input(
         phase: SepPhase::Separate,
         download_pct: 0.0,
         last_line: String::new(),
-        log_path,
         child: child_slot,
         cancel,
         rx,
@@ -1177,7 +1175,8 @@ pub fn start_with_input(
     })
 }
 
-/// Separate a file directly (no DSD conversion).
+/// Separate a file directly (no DSD conversion). Used by the ignored PCM progress test.
+#[cfg(test)]
 pub fn start(source: &Path, settings: &SepSettings) -> Result<RunningSep, String> {
     start_with_input(source, source, settings)
 }
@@ -1507,14 +1506,6 @@ fn write_meta(source: &Path, stems: &StemSet, log_path: &Path) -> Result<(), Str
     let path = stems.dir.join("meta.json");
     let text = serde_json::to_string_pretty(&meta).unwrap_or_default();
     fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))
-}
-
-/// Copy a stem out for analysis (e.g. Praat). Returns the written path.
-pub fn export_copy(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-    let name = src.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "vocals.wav".into());
-    let dest = dest_dir.join(name);
-    fs::copy(src, &dest).map_err(|e| format!("copy to {}: {e}", dest.display()))?;
-    Ok(dest)
 }
 
 /// Copy a stem to an explicit destination (the caller picks a corpus-friendly name).

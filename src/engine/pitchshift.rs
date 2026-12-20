@@ -113,10 +113,6 @@ impl PitchShifter {
         }
     }
 
-    pub fn semitones(&self) -> i32 {
-        self.semitones
-    }
-
     pub fn set_semitones(&mut self, semitones: i32) {
         let next = semitones.clamp(SEMITONE_MIN, SEMITONE_MAX);
         if next != self.semitones {

@@ -1599,7 +1599,6 @@ impl HiFiApp {
             Some(pc) => Some(crate::engine::pitch::KeyEstimate {
                 tonic_pc: pc,
                 minor: self.staff_key_override_minor,
-                confidence: 1.0,
             }),
             None => self.key_estimate,
         };
