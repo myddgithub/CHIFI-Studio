@@ -33,10 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, HMENU,
     IDI_APPLICATION, IMAGE_ICON, LR_SHARED, LWA_ALPHA, MF_STRING, MSG, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const ID_SHOW: usize = 1;
@@ -83,20 +83,22 @@ impl Tray {
     pub fn start(lang_zh: bool) -> Self {
         LANG_ZH.store(lang_zh, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        let _ = thread::Builder::new().name("hifi-tray".into()).spawn(move || {
-            if TX.set(tx).is_err() {
-                TRAY_STATE.store(STATE_FAILED, Ordering::Release);
-                return;
-            }
-            if !setup_and_pump() {
-                let _ = TRAY_STATE.compare_exchange(
-                    STATE_STARTING,
-                    STATE_FAILED,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-            }
-        });
+        let _ = thread::Builder::new()
+            .name("hifi-tray".into())
+            .spawn(move || {
+                if TX.set(tx).is_err() {
+                    TRAY_STATE.store(STATE_FAILED, Ordering::Release);
+                    return;
+                }
+                if !setup_and_pump() {
+                    let _ = TRAY_STATE.compare_exchange(
+                        STATE_STARTING,
+                        STATE_FAILED,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                }
+            });
         Self { rx }
     }
 
@@ -196,22 +198,22 @@ fn player_hwnd() -> Option<HWND> {
 
 unsafe extern "system" fn find_player(hwnd: HWND, lparam: LPARAM) -> BOOL {
     unsafe {
-    let found = &mut *(lparam.0 as *mut HWND);
-    let mut pid = 0u32;
-    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid != std::process::id() {
-        return BOOL(1);
-    }
-    let mut buf = [0u16; 64];
-    let n = GetWindowTextW(hwnd, &mut buf);
-    if n > 0 {
-        let title = String::from_utf16_lossy(&buf[..n as usize]);
-        if title == crate::brand::APP_TITLE {
-            *found = hwnd;
-            return BOOL(0);
+        let found = &mut *(lparam.0 as *mut HWND);
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() {
+            return BOOL(1);
         }
-    }
-    BOOL(1)
+        let mut buf = [0u16; 64];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n > 0 {
+            let title = String::from_utf16_lossy(&buf[..n as usize]);
+            if title == crate::brand::APP_TITLE {
+                *found = hwnd;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
     }
 }
 
@@ -261,7 +263,12 @@ fn send_cmd(cmd: TrayCmd) {
     }
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     unsafe {
         match msg {
             WM_TRAY => {
@@ -385,7 +392,7 @@ fn setup_and_pump() -> bool {
 
 fn load_tray_icon(module: HMODULE) -> HICON {
     unsafe {
-        let res_id = PCWSTR(1 as *const u16);
+        let res_id = PCWSTR(std::ptr::dangling::<u16>());
         if let Ok(handle) = LoadImageW(module, res_id, IMAGE_ICON, 16, 16, LR_SHARED) {
             if !handle.0.is_null() {
                 return HICON(handle.0);

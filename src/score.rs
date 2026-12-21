@@ -173,7 +173,10 @@ fn lerp(from: f32, to: f32, step: u8, steps: u8) -> f32 {
 
 /// Smooth frame pitches. Vibrato uses a median; the firmer levels average the
 /// window so the swing settles toward the sung note.
-pub fn smooth_frame_midi(frame_midi: &[Option<f32>], strength: VibratoStrength) -> Vec<Option<f32>> {
+pub fn smooth_frame_midi(
+    frame_midi: &[Option<f32>],
+    strength: VibratoStrength,
+) -> Vec<Option<f32>> {
     let radius = strength.smooth_radius();
     if radius == 0 {
         return frame_midi.to_vec();
@@ -233,7 +236,8 @@ pub fn load(path: &Path) -> Result<Option<ScoreFile>, String> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let score: ScoreFile =
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
     if score.version != SCORE_VERSION {
@@ -272,7 +276,7 @@ pub fn score_from_stereo(
 ) -> ScoreFile {
     let frames = samples.len() / 2;
     let sr = sample_rate.max(1);
-    let step = ((sr as usize + 31_999) / 32_000).max(1);
+    let step = (sr as usize).div_ceil(32_000).max(1);
     let analysis_sr = (sr as usize / step).max(8_000) as u32;
     let mut mono = Vec::with_capacity(frames / step + 1);
     let mut frame = 0usize;
@@ -290,7 +294,8 @@ pub fn score_from_stereo(
         let page_secs = (duration - page_start).min(PAGE_SECS);
         let cols = ((page_secs / hop_secs).round() as usize).clamp(1, PAGE_COLS);
         let start = ((page_start * analysis_sr as f64).round() as usize).min(mono.len());
-        let end = (((page_start + page_secs) * analysis_sr as f64).round() as usize).min(mono.len());
+        let end =
+            (((page_start + page_secs) * analysis_sr as f64).round() as usize).min(mono.len());
         let contour = if end > start + 64 {
             pitch::contour_from_mono(&mono[start..end], analysis_sr, cols, params)
         } else {
@@ -353,7 +358,10 @@ fn estimate_from_contour(hz: &[f32], conf: &[f32], f_min: f32, f_max: f32) -> Op
 }
 
 /// Note runs from per-frame MIDI. A new pitch must hold before the note switches.
-pub fn note_runs(frame_midi: &[Option<f32>], strength: VibratoStrength) -> Vec<(usize, usize, i32)> {
+pub fn note_runs(
+    frame_midi: &[Option<f32>],
+    strength: VibratoStrength,
+) -> Vec<(usize, usize, i32)> {
     let midi_at = smooth_frame_midi(frame_midi, strength);
     let confirm = strength.confirm_frames();
     let mut runs = Vec::new();
@@ -422,7 +430,8 @@ pub fn quantize_notes(
     let frame_midi: Vec<Option<f32>> = (0..cols)
         .map(|i| voiced(i).map(pitch::midi_from_hz))
         .collect();
-    note_runs(&frame_midi, vibrato).into_iter()
+    note_runs(&frame_midi, vibrato)
+        .into_iter()
         .filter(|run| run.1.saturating_sub(run.0) >= 2)
         .map(|(start, end, midi)| ScoreNote {
             start_secs: start as f64 * hop_secs,
@@ -567,7 +576,7 @@ mod tests {
             let semis = 1.2 * phase.sin();
             hz.push(440.0 * 2f32.powf(semis / 12.0));
         }
-        hz.extend(std::iter::repeat(440.0 * 2f32.powf(4.0 / 12.0)).take(30));
+        hz.extend(std::iter::repeat_n(440.0 * 2f32.powf(4.0 / 12.0), 30));
         let conf = vec![0.9f32; hz.len()];
         let firm = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::FIRM);
         let normal = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::NORMAL);
@@ -589,7 +598,7 @@ mod tests {
     fn strongest_vibrato_still_follows_a_two_semitone_step() {
         let hop = PAGE_SECS / PAGE_COLS as f64;
         let mut hz = vec![440.0f32; 40];
-        hz.extend(std::iter::repeat(440.0 * 2f32.powf(2.0 / 12.0)).take(40));
+        hz.extend(std::iter::repeat_n(440.0 * 2f32.powf(2.0 / 12.0), 40));
         let conf = vec![0.9f32; hz.len()];
         let notes = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::WIDE);
         assert!(notes.iter().any(|note| note.midi == 69));
@@ -598,8 +607,10 @@ mod tests {
 
     #[test]
     fn older_score_flags_still_choose_a_vibrato_level() {
-        let mut score = ScoreFile::default();
-        score.vibrato = true;
+        let mut score = ScoreFile {
+            vibrato: true,
+            ..ScoreFile::default()
+        };
         assert_eq!(score.vibrato_strength(), VibratoStrength::NORMAL);
         score.vibrato_strong = true;
         assert_eq!(score.vibrato_strength(), VibratoStrength::WIDE);

@@ -131,7 +131,10 @@ fn assert_stream(l: &[u8], r: &[u8], gen: u32, from: u64) {
 fn bytes_come_out_in_order_split_by_channel() {
     let q = Queue::new(8, 4);
     assert_eq!(q.ahead(), 0);
-    assert!(!q.drained(), "an empty queue that never held audio is not 'drained'");
+    assert!(
+        !q.drained(),
+        "an empty queue that never held audio is not 'drained'"
+    );
     assert_eq!(q.read(16).0.len(), 0);
 
     q.append(&stream(0, 0, 5));
@@ -232,7 +235,10 @@ fn played_blocks_are_freed_so_memory_stays_bounded() {
     // A cut chain is freed once the reader has moved to the new one.
     q.append(&stream(0, written, 1_000));
     q.cut(&stream(1, 0, 4));
-    assert!(q.live_blocks() > 60, "old chain is kept until the reader switches");
+    assert!(
+        q.live_blocks() > 60,
+        "old chain is kept until the reader switches"
+    );
     let (l, _) = q.read(4);
     assert_eq!(l.len(), 4);
     q.reclaim();
@@ -248,7 +254,11 @@ fn running_dry_in_the_middle_is_counted_but_the_end_of_a_track_is_not() {
     assert_eq!(q.gaps(), 0);
     assert_eq!(q.read(10).0.len(), 0); // ran dry
     assert_eq!(q.read(10).0.len(), 0);
-    assert_eq!(q.gaps(), 0, "dry at the end is not a gap until more audio follows");
+    assert_eq!(
+        q.gaps(),
+        0,
+        "dry at the end is not a gap until more audio follows"
+    );
     q.append(&stream(0, 10, 4));
     assert_eq!(q.read(10).0.len(), 4);
     assert_eq!(q.gaps(), 1);

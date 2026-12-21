@@ -89,7 +89,10 @@ fn main() {
             real.file(host_pc.join("asiolist.cpp"));
             eprintln!("ASIO native DSD: compiling SDK host objects (HIFI_ASIO_NATIVE)");
         } else {
-            eprintln!("ASIO native DSD shim against {}; SDK objects come from asio-sys", common.display());
+            eprintln!(
+                "ASIO native DSD shim against {}; SDK objects come from asio-sys",
+                common.display()
+            );
         }
 
         if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows") {
@@ -122,9 +125,7 @@ fn embed_resource_gnu() {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    let (Ok(manifest), Ok(out_dir)) =
-        (env::var("CARGO_MANIFEST_DIR"), env::var("OUT_DIR"))
-    else {
+    let (Ok(manifest), Ok(out_dir)) = (env::var("CARGO_MANIFEST_DIR"), env::var("OUT_DIR")) else {
         return;
     };
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
@@ -170,7 +171,11 @@ fn embed_resource_gnu() {
         return;
     }
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let target = if arch == "x86_64" { "pe-x86-64" } else { "pe-i386" };
+    let target = if arch == "x86_64" {
+        "pe-x86-64"
+    } else {
+        "pe-i386"
+    };
     let windres = env::var("WINDRES").unwrap_or_else(|_| "windres".to_string());
     // Run through cmd: windres's built-in preprocessor uses popen, which fails
     // when windres is spawned directly from a cargo build script (it reported
@@ -199,4 +204,3 @@ fn embed_resource_gnu() {
         Err(e) => println!("cargo:warning=windres could not run: {e}"),
     }
 }
-

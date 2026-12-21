@@ -1,11 +1,13 @@
 name: CHIFI Studio Build
 
 # 普通 push 不构建，避免每次提交都消耗公开库 Actions 额度。
-# 推送 hifi-player-v* 标签时构建 Windows、Windows ASIO、macOS arm64 与 Intel，并发布 GitHub Release。
+# 推送 chifi-studio-v* 标签时构建 Windows、macOS arm64 与 Intel，并发布 GitHub Release。不含 ASIO 包。
+# 旧标签 hifi-player-v* 仍会触发同一套构建，方便重打已经发布过的版本。
 # 也可手动 Run workflow：只有勾选 publish_release 才发布。该入口的定义必须在默认分支上。
 on:
   push:
     tags:
+      - "chifi-studio-v*"
       - "hifi-player-v*"
   workflow_dispatch:
     inputs:
@@ -19,7 +21,7 @@ permissions:
   contents: read
 
 jobs:
-  # Nothing is built or published unless the tests pass.
+  # Nothing is built or published unless fmt, clippy, and the tests pass.
   test:
     name: Tests
     runs-on: windows-latest
@@ -29,12 +31,26 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
           key: windows-test
+
+      - name: Rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+          CARGO_PROFILE_RELEASE_STRIP: "false"
+        run: cargo clippy --release --locked --all-targets -- -D warnings
 
       # Unoptimised and without LTO: the tests finish in seconds either way,
       # and the optimised build is made by the jobs below.
@@ -76,26 +92,19 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  build-windows-asio:
-    name: Build Windows ASIO exe
+  # Native tests only. The ASIO exe is not built or published: there is no
+  # Steinberg ASIO SDK agreement, so an ASIO build stays a local, personal build.
+  native-windows:
+    name: Native Windows tests
     needs: test
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
-          key: windows-asio
-
-      # Steinberg's SDK is downloaded at build time (not stored in the repo).
-      # Its source is compiled into the released exe, so the archive must be
-      # the one that was reviewed: the build stops if the SHA-256 differs.
+      # Steinberg's SDK is downloaded at build time (not stored in the repo)
+      # and is used only to compile the native tests. The archive must be the
+      # one that was reviewed: the job stops if the SHA-256 differs.
       - name: Fetch ASIO SDK
         shell: pwsh
         env:
@@ -120,20 +129,6 @@ jobs:
       - name: Native tests
         shell: pwsh
         run: ./native/tests/run-native-tests.ps1 -AsioSdk $env:CPAL_ASIO_DIR
-
-      - name: Build + pack ASIO zip
-        shell: pwsh
-        env:
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
-        run: ./packaging/pack-windows.ps1 -Features asio -Suffix "-asio"
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: CHIFI-Studio-windows-x64-asio
-          path: dist/CHIFI-Studio-*-windows-x64-asio.zip
-          if-no-files-found: error
-          retention-days: 30
 
   build-macos:
     name: Build macOS arm64 + Intel apps
@@ -172,12 +167,12 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-windows-asio, build-macos]
+    needs: [build-windows, native-windows, build-macos]
     if: >-
       always()
       && (github.event_name == 'push' || inputs.publish_release)
       && needs.build-windows.result == 'success'
-      && needs.build-windows-asio.result == 'success'
+      && needs.native-windows.result == 'success'
       && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -187,10 +182,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: CHIFI-Studio-windows-x64
-          path: release-assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: CHIFI-Studio-windows-x64-asio
           path: release-assets
       - uses: actions/download-artifact@v4
         with:
@@ -207,12 +198,15 @@ jobs:
         id: tag
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/hifi-player-* ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/chifi-studio-v* ]]; then
+            ver="${GITHUB_REF_NAME#chifi-studio-v}"
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/hifi-player-v* ]]; then
             ver="${GITHUB_REF_NAME#hifi-player-v}"
             echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
             ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-            echo "name=hifi-player-v${ver}" >> "$GITHUB_OUTPUT"
+            echo "name=chifi-studio-v${ver}" >> "$GITHUB_OUTPUT"
           fi
           echo "title=CHIFI Studio ${ver}" >> "$GITHUB_OUTPUT"
           # The notes are this version's section, not the whole history.
@@ -229,5 +223,3 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-

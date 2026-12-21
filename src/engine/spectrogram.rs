@@ -115,7 +115,7 @@ pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize, sample_rate: u32)
 
 /// FFT size the live bar spectrum uses for a buffer of `sample_count` frames.
 pub fn spectrum_fft_n(sample_count: usize) -> usize {
-    next_pow2(sample_count.min(4096).max(512))
+    next_pow2(sample_count.clamp(512, 4096))
 }
 
 /// FFT size matching [`LIVE_SPECTRUM_SECS`] at `sample_rate`.
@@ -231,12 +231,7 @@ pub struct FreqView {
     pub t_cap: f32,
 }
 
-pub fn freq_view(
-    sample_rate: u32,
-    fft_n: usize,
-    curve: f32,
-    ceiling_hz: Option<f32>,
-) -> FreqView {
+pub fn freq_view(sample_rate: u32, fft_n: usize, curve: f32, ceiling_hz: Option<f32>) -> FreqView {
     let full = axis_max_hz(sample_rate, fft_n);
     if full < 1000.0 {
         return FreqView {
@@ -368,7 +363,7 @@ pub fn spectrum_bars_from_mono(mono: &[f32], bars: usize) -> Vec<f32> {
     if mono.len() < 32 || bars == 0 {
         return vec![0.0; bars];
     }
-    let fft_n = next_pow2(mono.len().min(4096).max(512));
+    let fft_n = next_pow2(mono.len().clamp(512, 4096));
     let mut re = vec![0.0f32; fft_n];
     let mut im = vec![0.0f32; fft_n];
     let n = mono.len().min(fft_n);
@@ -448,18 +443,12 @@ mod tests {
     #[test]
     fn hi_res_axis_labels_past_20k() {
         let top_96 = top_hz(96_000);
-        assert!(
-            top_96 >= 40_000.0,
-            "96 kHz axis stopped at {top_96}"
-        );
+        assert!(top_96 >= 40_000.0, "96 kHz axis stopped at {top_96}");
         let marks_96 = freq_axis_marks(axis_max_hz(96_000, spectrogram_fft_n(96_000)));
         assert!(marks_96.iter().any(|hz| *hz >= 30_000.0 && *hz <= 48_000.0));
 
         let top_192 = top_hz(192_000);
-        assert!(
-            top_192 >= 80_000.0,
-            "192 kHz axis stopped at {top_192}"
-        );
+        assert!(top_192 >= 80_000.0, "192 kHz axis stopped at {top_192}");
         let marks_192 = freq_axis_marks(axis_max_hz(192_000, spectrogram_fft_n(192_000)));
         assert!(marks_192.iter().any(|hz| (50_000.0..90_000.0).contains(hz)));
     }
@@ -489,12 +478,7 @@ mod tests {
         let view = freq_view(192_000, fft, SPECTROGRAM_CURVE, Some(20_000.0));
         assert!((view.max_hz - 20_000.0).abs() < 1.0);
         assert!(view.t_cap < 0.9, "t_cap {}", view.t_cap);
-        let marks = mapped_freq_marks_limited(
-            192_000,
-            fft,
-            SPECTROGRAM_CURVE,
-            Some(20_000.0),
-        );
+        let marks = mapped_freq_marks_limited(192_000, fft, SPECTROGRAM_CURVE, Some(20_000.0));
         let (hz, t) = marks.last().copied().unwrap();
         assert!((hz - 20_000.0).abs() < 1.0, "top label {hz}");
         assert!((t - 1.0).abs() < 1e-3);
@@ -510,5 +494,3 @@ mod tests {
         assert!((high.t_cap - 1.0).abs() < 1e-3);
     }
 }
-
-

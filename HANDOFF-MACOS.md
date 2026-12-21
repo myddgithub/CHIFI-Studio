@@ -7,7 +7,7 @@
 | 仓库 | `https://github.com/myddgithub/CHIFI-Studio`（公开） |
 | 分支 | `main` |
 | 工程目录 | 仓库根目录 |
-| 当前版本 | **0.2.8**（Cargo.toml） |
+| 当前版本 | 以 Cargo.toml 为准，现在是 **0.6.7** |
 | 历史 Windows 包 | 仍在私有库 [mypy `hifi-player-v0.2.7`](https://github.com/myddgithub/mypy/releases/tag/hifi-player-v0.2.7)，仅有 `CHIFI-windows-x64.zip`。新包发到本仓库。 |
 | 来源 | 从 [myddgithub/mypy](https://github.com/myddgithub/mypy) 的 `cursor/hifi-player-macos-cfd3` 拆出（[PR #3](https://github.com/myddgithub/mypy/pull/3)） |
 
@@ -99,7 +99,13 @@ ls -lh dist/CHIFI-Studio-macos-*.zip
 
 ## 3. 上传 Release
 
-当前源码是 **0.2.8**。推荐发新 tag，避免和 Windows 0.2.7 混版本：
+当前源码版本以 Cargo.toml 为准。发新版本时用当前标签前缀：
+
+```bash
+./packaging/release-local.sh
+```
+
+下面两条是 0.2.8 时期的上传记录，标签仍是当时的 `hifi-player-v*`：
 
 ```bash
 ./packaging/release-local.sh hifi-player-v0.2.8
@@ -148,7 +154,7 @@ gh release upload hifi-player-v0.2.8 --repo myddgithub/CHIFI-Studio --clobber di
 
 ## 6. 不要做
 
-- 不要在普通 push 上自动跑 Actions。推送 `hifi-player-v*` 会在公开库上构建 Windows、Windows ASIO、macOS arm64 与 Intel 并发布 Release。不要在私有库 mypy 上恢复自动构建（旧自动构建曾触发 spending limit）。
+- 不要在普通 push 上自动跑 Actions。推送 `chifi-studio-v*` 会在公开库上构建 Windows、macOS arm64 与 Intel 并发布 Release，不含 ASIO 包。旧标签 `hifi-player-v*` 仍会触发同一套构建。不要在私有库 mypy 上恢复自动构建（旧自动构建曾触发 spending limit）。
 - 不要在云端 Linux 上打 macOS `.app`
 - 不要改资料库目录名（继续用 `HiFiPlayer`）
 

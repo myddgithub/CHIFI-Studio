@@ -48,12 +48,7 @@ impl WsolaStretch {
 
     /// Fill interleaved stereo `out` (len = frames*2) from `samples`, advancing `cursor`
     /// (sample index, even). Returns whether the source was exhausted.
-    pub fn fill(
-        &mut self,
-        samples: &[f32],
-        cursor: &mut usize,
-        out: &mut [f32],
-    ) -> bool {
+    pub fn fill(&mut self, samples: &[f32], cursor: &mut usize, out: &mut [f32]) -> bool {
         let mut finished = false;
         let mut o = 0usize;
         while o + 1 < out.len() {
@@ -91,8 +86,7 @@ impl WsolaStretch {
         let mut best = cur_frame;
         if !self.prev_grain.is_empty() && frames_total > grain + search {
             let search_start = cur_frame.saturating_sub(search);
-            let search_end = (cur_frame + search)
-                .min(frames_total.saturating_sub(grain));
+            let search_end = (cur_frame + search).min(frames_total.saturating_sub(grain));
             if search_end > search_start {
                 let mut best_corr = f32::NEG_INFINITY;
                 // Step by 2 frames to keep the callback light.
@@ -145,10 +139,8 @@ impl WsolaStretch {
                 let pi = (prev_off + f) * 2;
                 let gi = f * 2;
                 if pi + 1 < self.prev_grain.len() {
-                    grain_buf[gi] =
-                        self.prev_grain[pi] * (1.0 - t) + grain_buf[gi] * t;
-                    grain_buf[gi + 1] =
-                        self.prev_grain[pi + 1] * (1.0 - t) + grain_buf[gi + 1] * t;
+                    grain_buf[gi] = self.prev_grain[pi] * (1.0 - t) + grain_buf[gi] * t;
+                    grain_buf[gi + 1] = self.prev_grain[pi + 1] * (1.0 - t) + grain_buf[gi + 1] * t;
                 }
             }
         }

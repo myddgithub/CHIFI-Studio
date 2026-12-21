@@ -117,8 +117,7 @@ impl OutputDevice {
 
     #[cfg(all(windows, feature = "asio"))]
     fn start_asio(buffer: Arc<Mutex<SharedBuffer>>) -> Result<Self> {
-        let host = cpal::host_from_id(cpal::HostId::Asio)
-            .map_err(|e| anyhow!("ASIO host: {e}"))?;
+        let host = cpal::host_from_id(cpal::HostId::Asio).map_err(|e| anyhow!("ASIO host: {e}"))?;
         Self::start_host(host, buffer, "ASIO", true, None)
     }
 
@@ -156,9 +155,15 @@ impl OutputDevice {
             }
         };
         let stream = match config.sample_format() {
-            SampleFormat::F32 => build_stream::<f32>(&device, &config.into(), buffer.clone(), err_fn)?,
-            SampleFormat::I16 => build_stream::<i16>(&device, &config.into(), buffer.clone(), err_fn)?,
-            SampleFormat::U16 => build_stream::<u16>(&device, &config.into(), buffer.clone(), err_fn)?,
+            SampleFormat::F32 => {
+                build_stream::<f32>(&device, &config.into(), buffer.clone(), err_fn)?
+            }
+            SampleFormat::I16 => {
+                build_stream::<i16>(&device, &config.into(), buffer.clone(), err_fn)?
+            }
+            SampleFormat::U16 => {
+                build_stream::<u16>(&device, &config.into(), buffer.clone(), err_fn)?
+            }
             _ => return Err(anyhow!("unsupported sample format")),
         };
         stream.play()?;
@@ -203,7 +208,12 @@ fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Devi
         fallback = host
             .default_output_device()
             .map(|device| (device, want_set))
-            .or_else(|| named.into_iter().next().map(|(_, device)| (device, want_set)));
+            .or_else(|| {
+                named
+                    .into_iter()
+                    .next()
+                    .map(|(_, device)| (device, want_set))
+            });
         if attempt + 1 < attempts {
             thread::sleep(Duration::from_millis(200));
         }
@@ -224,10 +234,14 @@ pub fn arriving_bluetooth(
     current: &[String],
     bluetooth: &[String],
 ) -> Option<String> {
-    current.iter().rev().find(|name| {
-        bluetooth.iter().any(|b| b.eq_ignore_ascii_case(name))
-            && previous.iter().all(|p| !p.eq_ignore_ascii_case(name))
-    }).cloned()
+    current
+        .iter()
+        .rev()
+        .find(|name| {
+            bluetooth.iter().any(|b| b.eq_ignore_ascii_case(name))
+                && previous.iter().all(|p| !p.eq_ignore_ascii_case(name))
+        })
+        .cloned()
 }
 
 /// Pull `frames` stereo frames and run the in-app DSP chain (volume, EQ, rate).
@@ -300,7 +314,7 @@ pub fn fill_stereo_frames(guard: &mut SharedBuffer, frames: usize) -> Vec<f32> {
         let mut pr = 0.0f32;
         let mut sl = 0.0f64;
         let mut sr = 0.0f64;
-        for f in tmp.chunks_exact(2) {
+        for f in tmp.as_chunks::<2>().0 {
             pl = pl.max(f[0].abs());
             pr = pr.max(f[1].abs());
             sl += f64::from(f[0]) * f64::from(f[0]);
@@ -415,7 +429,7 @@ pub fn list_output_devices() -> Vec<String> {
             }
         }
     }
-    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.sort_by_key(|a| a.to_lowercase());
     names.dedup();
     names
 }
@@ -433,7 +447,9 @@ pub fn default_output_name() -> Option<String> {
 pub enum HotplugAction {
     Stay,
     /// `resume_lost` is set when the endpoint we had open is no longer listed.
-    Reopen { resume_lost: bool },
+    Reopen {
+        resume_lost: bool,
+    },
 }
 
 /// `preferred` empty means follow the OS default.
@@ -457,9 +473,7 @@ pub fn decide_hotplug(
     if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         let on_pref = open_name.is_some_and(|name| name.eq_ignore_ascii_case(pref));
         if listed(pref) && !on_pref {
-            return HotplugAction::Reopen {
-                resume_lost: false,
-            };
+            return HotplugAction::Reopen { resume_lost: false };
         }
         return HotplugAction::Stay;
     }
@@ -473,9 +487,7 @@ pub fn decide_hotplug(
     if default_changed {
         if let Some(def) = next {
             if !open_name.is_some_and(|name| name.eq_ignore_ascii_case(def)) {
-                return HotplugAction::Reopen {
-                    resume_lost: false,
-                };
+                return HotplugAction::Reopen { resume_lost: false };
             }
         }
     }
@@ -486,10 +498,30 @@ pub fn decide_hotplug(
 /// Empty preference means "OS default" and returns `None`.
 pub fn resolve_output_name(names: &[String], preferred: Option<&str>) -> Option<String> {
     let want = preferred.map(str::trim).filter(|s| !s.is_empty())?;
-    names
-        .iter()
-        .find(|n| n.eq_ignore_ascii_case(want))
-        .cloned()
+    names.iter().find(|n| n.eq_ignore_ascii_case(want)).cloned()
+}
+
+/// Whether this binary was built with `--features asio`.
+pub fn asio_feature_enabled() -> bool {
+    cfg!(feature = "asio")
+}
+
+/// ASIO device names via cpal (only when feature `asio` is compiled in).
+pub fn list_asio_cpal_devices() -> Vec<String> {
+    #[cfg(all(windows, feature = "asio"))]
+    {
+        let Ok(host) = cpal::host_from_id(cpal::HostId::Asio) else {
+            return Vec::new();
+        };
+        return host
+            .output_devices()
+            .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
+            .unwrap_or_default();
+    }
+    #[cfg(not(all(windows, feature = "asio")))]
+    {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -537,7 +569,14 @@ mod tests {
     fn idle_plug_does_not_open() {
         let names = vec!["DELL U2722D".into(), "Dynaudio".into()];
         assert_eq!(
-            decide_hotplug(Some("Dynaudio"), Some("DELL U2722D"), false, Some("DELL U2722D"), Some("DELL U2722D"), &names),
+            decide_hotplug(
+                Some("Dynaudio"),
+                Some("DELL U2722D"),
+                false,
+                Some("DELL U2722D"),
+                Some("DELL U2722D"),
+                &names
+            ),
             HotplugAction::Stay
         );
     }
@@ -546,7 +585,14 @@ mod tests {
     fn saved_device_arrival_leaves_fallback() {
         let names = vec!["DELL U2722D".into(), "Dynaudio".into()];
         assert_eq!(
-            decide_hotplug(Some("Dynaudio"), Some("DELL U2722D"), true, Some("DELL U2722D"), Some("DELL U2722D"), &names),
+            decide_hotplug(
+                Some("Dynaudio"),
+                Some("DELL U2722D"),
+                true,
+                Some("DELL U2722D"),
+                Some("DELL U2722D"),
+                &names
+            ),
             HotplugAction::Reopen { resume_lost: false }
         );
     }
@@ -555,7 +601,14 @@ mod tests {
     fn explicit_device_ignores_default_change() {
         let names = vec!["DELL U2722D".into(), "Dynaudio".into()];
         assert_eq!(
-            decide_hotplug(Some("Dynaudio"), Some("Dynaudio"), true, Some("DELL U2722D"), Some("Headphones"), &names),
+            decide_hotplug(
+                Some("Dynaudio"),
+                Some("Dynaudio"),
+                true,
+                Some("DELL U2722D"),
+                Some("Headphones"),
+                &names
+            ),
             HotplugAction::Stay
         );
     }
@@ -563,7 +616,14 @@ mod tests {
     #[test]
     fn missing_saved_device_stays_on_fallback() {
         assert_eq!(
-            decide_hotplug(Some("Dynaudio"), Some("DELL U2722D"), true, Some("DELL U2722D"), Some("DELL U2722D"), &dell()),
+            decide_hotplug(
+                Some("Dynaudio"),
+                Some("DELL U2722D"),
+                true,
+                Some("DELL U2722D"),
+                Some("DELL U2722D"),
+                &dell()
+            ),
             HotplugAction::Stay
         );
     }
@@ -572,7 +632,14 @@ mod tests {
     fn open_device_disappearing_reopens() {
         let names = vec!["Speakers (Realtek)".into()];
         assert_eq!(
-            decide_hotplug(Some("Dynaudio"), Some("Dynaudio"), true, Some("Dynaudio"), Some("Speakers (Realtek)"), &names),
+            decide_hotplug(
+                Some("Dynaudio"),
+                Some("Dynaudio"),
+                true,
+                Some("Dynaudio"),
+                Some("Speakers (Realtek)"),
+                &names
+            ),
             HotplugAction::Reopen { resume_lost: true }
         );
     }
@@ -581,11 +648,25 @@ mod tests {
     fn system_default_follows_default_endpoint() {
         let names = vec!["DELL U2722D".into(), "Headphones".into()];
         assert_eq!(
-            decide_hotplug(None, Some("DELL U2722D"), true, Some("DELL U2722D"), Some("Headphones"), &names),
+            decide_hotplug(
+                None,
+                Some("DELL U2722D"),
+                true,
+                Some("DELL U2722D"),
+                Some("Headphones"),
+                &names
+            ),
             HotplugAction::Reopen { resume_lost: false }
         );
         assert_eq!(
-            decide_hotplug(None, Some("Headphones"), true, Some("Headphones"), Some("Headphones"), &names),
+            decide_hotplug(
+                None,
+                Some("Headphones"),
+                true,
+                Some("Headphones"),
+                Some("Headphones"),
+                &names
+            ),
             HotplugAction::Stay
         );
     }
@@ -601,7 +682,10 @@ mod tests {
     #[test]
     fn new_bluetooth_endpoint_is_adopted() {
         let prev = vec!["DELL S3221QS".into()];
-        let next = vec!["DELL S3221QS".into(), "耳机 (Dynaudio Xeo 2 | Green)".into()];
+        let next = vec![
+            "DELL S3221QS".into(),
+            "耳机 (Dynaudio Xeo 2 | Green)".into(),
+        ];
         let bt = vec!["耳机 (Dynaudio Xeo 2 | Green)".into()];
         assert_eq!(
             arriving_bluetooth(&prev, &next, &bt).as_deref(),
@@ -620,28 +704,5 @@ mod tests {
         assert_eq!(b.base_frames, 52 * 48_000);
         assert!((b.cursor / 2) as f64 / sr <= 8.01);
         assert_eq!(b.samples.len() / 2, 8 * 48_000);
-    }
-}
-
-/// Whether this binary was built with `--features asio`.
-pub fn asio_feature_enabled() -> bool {
-    cfg!(feature = "asio")
-}
-
-/// ASIO device names via cpal (only when feature `asio` is compiled in).
-pub fn list_asio_cpal_devices() -> Vec<String> {
-    #[cfg(all(windows, feature = "asio"))]
-    {
-        let Ok(host) = cpal::host_from_id(cpal::HostId::Asio) else {
-            return Vec::new();
-        };
-        return host
-            .output_devices()
-            .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
-            .unwrap_or_default();
-    }
-    #[cfg(not(all(windows, feature = "asio")))]
-    {
-        Vec::new()
     }
 }

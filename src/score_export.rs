@@ -6,11 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::align::AlignFile;
 use crate::engine::pitch::{
     accidental_mark, jianpu_degree, key_signature, key_signature_steps, midi_from_hz,
     note_accidental, spelled_note_name, staff_step_in_key, tonic_name, KeyEstimate,
 };
-use crate::align::AlignFile;
 use crate::score::{self, ScoreFile};
 
 /// Shortest printed row. The live player still pages every 4 seconds.
@@ -353,7 +353,11 @@ pub fn render_html_aligned(
     }
     let mut height_options = String::new();
     for height in ROW_HEIGHT_CHOICES {
-        let selected = if height == chosen_height { " selected" } else { "" };
+        let selected = if height == chosen_height {
+            " selected"
+        } else {
+            ""
+        };
         height_options.push_str(&format!(
             "<option value=\"{height}\"{selected}>{height}</option>"
         ));
@@ -375,8 +379,8 @@ pub fn render_html_aligned(
             let mut start = 0.0;
             let mut page_h = page_height(height);
             if opts.show_lyrics && align.is_some_and(|align| align.has_syllables()) {
-                let second_row = opts.show_pinyin_tone
-                    || align.is_some_and(|align| align.has_english_phones());
+                let second_row =
+                    opts.show_pinyin_tone || align.is_some_and(|align| align.has_english_phones());
                 page_h += lyric_lane_height(lyric_font, second_row);
             }
             while start < duration - 0.001 {
@@ -551,11 +555,7 @@ pub fn render_html_aligned(
 
 fn score_duration(score: &ScoreFile) -> f64 {
     let from_hz = score.hz.len() as f64 * score.hop_secs.max(0.0);
-    let from_notes = score
-        .notes
-        .last()
-        .map(|note| note.end_secs)
-        .unwrap_or(0.0);
+    let from_notes = score.notes.last().map(|note| note.end_secs).unwrap_or(0.0);
     from_hz.max(from_notes).max(ROW_SECS_MIN as f64)
 }
 
@@ -632,7 +632,11 @@ fn push_note_labels(
         let below_y = y + band_h * 0.5 + 2.0;
         let can_above = above_y >= plot_top + 1.0;
         let can_below = below_y + label_h <= plot_bottom - 1.0;
-        let mut lane = if can_above || !can_below { 0usize } else { 1usize };
+        let mut lane = if can_above || !can_below {
+            0usize
+        } else {
+            1usize
+        };
         if x0 < last_label_x[lane] + 2.0 {
             let other = 1 - lane;
             let other_ok = if other == 0 { can_above } else { can_below };
@@ -701,9 +705,8 @@ fn render_page(
     let below = (opts.ledger_below as i32).clamp(0, 4);
     let step_lo = (main_lo - below * 2) as f32 - 0.8;
     let step_hi = (main_hi + above * 2) as f32 + 0.8;
-    let y_for_step = |step: f32| -> f32 {
-        plot_top + (step_hi - step) / (step_hi - step_lo) * plot_h
-    };
+    let y_for_step =
+        |step: f32| -> f32 { plot_top + (step_hi - step) / (step_hi - step_lo) * plot_h };
     let step_h = plot_h / (step_hi - step_lo).max(1.0);
     let key = score.key();
     let signature = key.map(|k| key_signature(k.tonic_pc, k.minor));
@@ -794,11 +797,8 @@ fn render_page(
             let size = sig_size;
             for (i, (step, alter)) in marks.iter().enumerate() {
                 let x = sig_x + i as f32 * acc_w;
-                let y = glyph_center_y(
-                    y_for_step(*step as f32),
-                    size,
-                    accidental_center_em(*alter),
-                );
+                let y =
+                    glyph_center_y(y_for_step(*step as f32), size, accidental_center_em(*alter));
                 svg.push_str(&format!(
                     "<text x=\"{x:.1}\" y=\"{y:.1}\" fill=\"{INK}\" font-size=\"{size:.1}\" font-family=\"Segoe UI Symbol,Apple Symbols,serif\" dominant-baseline=\"middle\">{}</text>\n",
                     accidental_mark(*alter)
@@ -915,7 +915,7 @@ fn render_page(
             flush(&mut svg, &mut points);
             continue;
         }
-            let y = y_for_step(staff_step_in_key(midi_from_hz(hz), key));
+        let y = y_for_step(staff_step_in_key(midi_from_hz(hz), key));
         if y < plot_top || y > plot_bottom {
             flush(&mut svg, &mut points);
             continue;
@@ -991,7 +991,8 @@ fn push_lyrics(
         // A syllable that began on the previous row keeps its hold line here,
         // but the character itself is drawn only where it starts.
         if syl_start < start_secs {
-            let x_end = plot_left + ((syl_end.min(end_secs) - start_secs) / row_secs) as f32 * plot_w;
+            let x_end =
+                plot_left + ((syl_end.min(end_secs) - start_secs) / row_secs) as f32 * plot_w;
             if x_end > plot_left + 4.0 {
                 svg.push_str(&format!(
                     "<line class=\"lyric-hold\" x1=\"{plot_left:.1}\" x2=\"{x_end:.1}\" y1=\"{:.1}\" y2=\"{:.1}\" stroke=\"{INK}\" stroke-width=\"1\"/>\n",
@@ -1337,7 +1338,10 @@ mod tests {
         assert_eq!(both_row.matches("stroke-dasharray").count(), 4);
         assert!(both_row.contains("stroke-width=\"0.60\""));
         assert_eq!(above_row.matches("stroke-dasharray").count(), 1);
-        assert!(above_only.matches("stroke-dasharray").count() < both.matches("stroke-dasharray").count());
+        assert!(
+            above_only.matches("stroke-dasharray").count()
+                < both.matches("stroke-dasharray").count()
+        );
     }
 
     #[test]

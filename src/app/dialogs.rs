@@ -104,10 +104,8 @@ impl HiFiApp {
                             } else {
                                 format!(" · {}", hit.year)
                             };
-                            let label = format!(
-                                "{} — {}{} · {}",
-                                hit.artist, hit.album, year, hit.source
-                            );
+                            let label =
+                                format!("{} — {}{} · {}", hit.artist, hit.album, year, hit.source);
                             if ui
                                 .selectable_label(self.album_meta_selected == Some(index), label)
                                 .clicked()
@@ -264,11 +262,7 @@ impl HiFiApp {
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.convert_rate, 0, tr.t("convert_keep"));
                         for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
-                            ui.selectable_value(
-                                &mut self.convert_rate,
-                                rate,
-                                format!("{rate} Hz"),
-                            );
+                            ui.selectable_value(&mut self.convert_rate, rate, format!("{rate} Hz"));
                         }
                     });
                 let ch_label = match self.convert_channels {
@@ -300,7 +294,8 @@ impl HiFiApp {
                         .selected_text(format!("{} bit", self.convert_bits))
                         .show_ui(ui, |ui| {
                             for bits in [16, 24, 32] {
-                                if bits == 32 && self.convert_format == crate::transcode::ConvertFormat::Flac
+                                if bits == 32
+                                    && self.convert_format == crate::transcode::ConvertFormat::Flac
                                 {
                                     continue;
                                 }
@@ -361,9 +356,7 @@ impl HiFiApp {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_max_width(430.0);
-                ui.label(
-                    egui::RichText::new(tr.t("install_body")).color(theme::TEXT()),
-                );
+                ui.label(egui::RichText::new(tr.t("install_body")).color(theme::TEXT()));
                 ui.add_space(6.0);
                 if self.install_gpu_avail {
                     ui.checkbox(
@@ -491,9 +484,7 @@ impl HiFiApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_max_width(460.0);
-                ui.label(
-                    egui::RichText::new(tr.t("online_notice_body")).color(theme::TEXT()),
-                );
+                ui.label(egui::RichText::new(tr.t("online_notice_body")).color(theme::TEXT()));
                 ui.add_space(6.0);
                 // Edits made here take effect when the notice is confirmed.
                 if self.online_controls(ui) {
@@ -509,5 +500,4 @@ impl HiFiApp {
             self.online_settings_changed();
         }
     }
-
 }

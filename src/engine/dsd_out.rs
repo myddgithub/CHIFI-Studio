@@ -144,10 +144,7 @@ fn list_asio_drivers_win() -> Vec<AsioDriverInfo> {
     use std::os::windows::process::CommandExt;
     // Use `reg query` so we avoid pulling winreg as a dependency; ASIO keys are small.
     let mut out = Vec::new();
-    for key in [
-        r"HKLM\SOFTWARE\ASIO",
-        r"HKLM\SOFTWARE\WOW6432Node\ASIO",
-    ] {
+    for key in [r"HKLM\SOFTWARE\ASIO", r"HKLM\SOFTWARE\WOW6432Node\ASIO"] {
         let mut cmd = std::process::Command::new("reg");
         cmd.args(["query", key]);
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
@@ -177,7 +174,7 @@ fn list_asio_drivers_win() -> Vec<AsioDriverInfo> {
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -210,8 +207,7 @@ fn query_asio_clsid(parent: &str, name: &str) -> Option<String> {
 pub fn load_dsf_as_dop(path: &Path) -> Result<DopTrack> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut header = [0u8; 92];
-    file.read_exact(&mut header)
-        .context("read DSF header")?;
+    file.read_exact(&mut header).context("read DSF header")?;
     if &header[0..4] != b"DSD " || &header[28..32] != b"fmt " {
         return Err(anyhow!("not a DSF file"));
     }
@@ -221,7 +217,9 @@ pub fn load_dsf_as_dop(path: &Path) -> Result<DopTrack> {
     let sample_count = u64::from_le_bytes(header[64..72].try_into().unwrap());
     let block_size = u32::from_le_bytes(header[72..76].try_into().unwrap()) as usize;
     if channels == 0 || channels > 2 {
-        return Err(anyhow!("DoP path supports mono/stereo DSF only (got {channels} ch)"));
+        return Err(anyhow!(
+            "DoP path supports mono/stereo DSF only (got {channels} ch)"
+        ));
     }
     if dsd_rate == 0 || dsd_rate % 16 != 0 {
         return Err(anyhow!("unsupported DSD rate {dsd_rate}"));
@@ -229,10 +227,11 @@ pub fn load_dsf_as_dop(path: &Path) -> Result<DopTrack> {
     let lsb_first = bits_per_sample == 1;
     // data chunk: after fmt (28 + fmt_chunk_size)
     let fmt_chunk_size = u64::from_le_bytes(header[32..40].try_into().unwrap());
-    let data_hdr_pos = 28 + fmt_chunk_size as u64;
+    let data_hdr_pos = 28 + fmt_chunk_size;
     file.seek(SeekFrom::Start(data_hdr_pos))?;
     let mut data_hdr = [0u8; 12];
-    file.read_exact(&mut data_hdr).context("data chunk header")?;
+    file.read_exact(&mut data_hdr)
+        .context("data chunk header")?;
     if &data_hdr[0..4] != b"data" {
         return Err(anyhow!("DSF missing data chunk"));
     }
@@ -244,7 +243,9 @@ pub fn load_dsf_as_dop(path: &Path) -> Result<DopTrack> {
     // DSF stores per-channel blocks of `block_size` bytes interleaved by channel.
     let block = if block_size == 0 { 4096 } else { block_size };
     let bytes_per_ch = (sample_count.div_ceil(8)) as usize;
-    let mut ch_bytes: Vec<Vec<u8>> = (0..channels).map(|_| Vec::with_capacity(bytes_per_ch)).collect();
+    let mut ch_bytes: Vec<Vec<u8>> = (0..channels)
+        .map(|_| Vec::with_capacity(bytes_per_ch))
+        .collect();
     let mut offset = 0usize;
     while offset + block * channels <= raw.len() {
         for ch in 0..channels {
@@ -396,9 +397,7 @@ fn parse_dff_stereo(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u32)> {
     }
     let dsd_rate = rate.ok_or_else(|| anyhow!("DFF missing sample rate"))?;
     if compression.unwrap_or(*b"DSD ") != *b"DSD " {
-        return Err(anyhow!(
-            "DFF is DST-compressed; DoP needs uncompressed DSD"
-        ));
+        return Err(anyhow!("DFF is DST-compressed; DoP needs uncompressed DSD"));
     }
     let audio = audio.ok_or_else(|| anyhow!("DFF has no DSD audio"))?;
     let nch = ch_ids.len();
@@ -468,20 +467,23 @@ fn be_u64(b: &[u8]) -> u64 {
 }
 
 fn is_dff_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            let e = e.to_ascii_lowercase();
-            e == "dff" || e == "dsdiff"
-        })
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        let e = e.to_ascii_lowercase();
+        e == "dff" || e == "dsdiff"
+    })
 }
 
 /// Pack two MSB-or-LSB DSD byte streams as interleaved stereo DoP words.
 /// Low 24 bits: marker | first-byte << 8 | second-byte. DoP sends the DSD
 /// stream MSB first, so the byte that comes earlier in time sits in the
 /// higher of the two DSD byte positions.
-pub fn pack_dop_stereo(left: &[u8], right: &[u8], lsb_first: bool, dsd_rate: u32) -> Result<DopTrack> {
-    if dsd_rate == 0 || dsd_rate % 16 != 0 {
+pub fn pack_dop_stereo(
+    left: &[u8],
+    right: &[u8],
+    lsb_first: bool,
+    dsd_rate: u32,
+) -> Result<DopTrack> {
+    if dsd_rate == 0 || !dsd_rate.is_multiple_of(16) {
         return Err(anyhow!("unsupported DSD rate {dsd_rate}"));
     }
     let n_dop = left.len().min(right.len()) / 2;
@@ -583,10 +585,7 @@ mod tests {
 
     #[test]
     fn dop_carrier_label_matches_the_playing_rate() {
-        assert_eq!(
-            playback_rate_text(176_400, true),
-            "176400 Hz · DSD64 DoP"
-        );
+        assert_eq!(playback_rate_text(176_400, true), "176400 Hz · DSD64 DoP");
         assert_eq!(
             playback_rate_text(2_822_400, true),
             "2822400 Hz · DSD64 · 1-bit"
@@ -609,10 +608,7 @@ mod tests {
         let dop = pack_dop_stereo(&left, &right, false, 2_822_400).unwrap();
         assert_eq!(dop.sample_rate, 176_400);
         assert_eq!(dop.dsd_rate, 2_822_400);
-        assert_eq!(
-            dop.samples,
-            vec![0x051122, 0x055566, 0xFA3344, 0xFA7788]
-        );
+        assert_eq!(dop.samples, vec![0x051122, 0x055566, 0xFA3344, 0xFA7788]);
     }
 
     #[test]

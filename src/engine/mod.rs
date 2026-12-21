@@ -1,17 +1,17 @@
 pub mod asio_dsd;
 pub mod decoder;
 pub mod dsd;
-pub mod exclusive_plan;
 pub mod dsd_out;
 #[cfg(test)]
 mod dsd_queue_tests;
 pub mod dsp;
+pub mod exclusive_plan;
 pub mod output;
 pub mod output_worker;
 pub mod pitch;
+pub mod pitchshift;
 pub mod player;
 pub mod spectrogram;
-pub mod pitchshift;
 pub mod timestretch;
 
 #[cfg(windows)]
@@ -27,10 +27,10 @@ pub fn log_stamp() -> String {
     {
         use windows::Win32::System::SystemInformation::GetLocalTime;
         let t = unsafe { GetLocalTime() };
-        return format!(
+        format!(
             "{:02}:{:02}:{:02}.{:03} ",
             t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-        );
+        )
     }
     #[cfg(not(windows))]
     String::new()

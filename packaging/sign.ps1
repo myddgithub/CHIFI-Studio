@@ -5,7 +5,7 @@
 #
 # Examples:
 #   .\packaging\sign.ps1 -Path .\dist\msi\HiFiPlayer-0.1.3-win64.msi
-#   .\packaging\sign.ps1 -Path .\target\release\hifi_player.exe -PfxPath C:\certs\code.pfx
+#   .\packaging\sign.ps1 -Path .\target\release\chifi_studio.exe -PfxPath C:\certs\code.pfx
 #   $env:HIFI_SIGN_PFX_PASSWORD = '***'; .\packaging\sign.ps1 -Path .\HiFiPlayer.exe -PfxPath C:\certs\code.pfx
 
 param(

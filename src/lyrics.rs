@@ -241,10 +241,7 @@ fn local_stems(audio_path: &Path, sidecar_stem: Option<&str>) -> Vec<String> {
     stems
 }
 
-fn find_local_lrc_info(
-    audio_path: &Path,
-    sidecar_stem: Option<&str>,
-) -> Option<(PathBuf, bool)> {
+fn find_local_lrc_info(audio_path: &Path, sidecar_stem: Option<&str>) -> Option<(PathBuf, bool)> {
     let parent = audio_path.parent()?;
     for stem in local_stems(audio_path, sidecar_stem) {
         let preferred = sidecar_stem
@@ -487,7 +484,11 @@ fn strip_residual_tags(s: &str) -> String {
 
 fn strip_lyric_marks(text: &str) -> &str {
     text.trim_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}')
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+            )
     })
 }
 
@@ -510,10 +511,7 @@ fn parse_lrc_time(tag: &str) -> Option<f64> {
     Some(minutes * 60.0 + seconds)
 }
 
-pub fn load_local_info(
-    audio_path: &Path,
-    sidecar_stem: Option<&str>,
-) -> Option<(LyricsDoc, bool)> {
+pub fn load_local_info(audio_path: &Path, sidecar_stem: Option<&str>) -> Option<(LyricsDoc, bool)> {
     let (path, track_relative) = find_local_lrc_info(audio_path, sidecar_stem)?;
     let text = fs::read_to_string(&path).ok()?;
     let mut doc = parse_lrc(&text);
@@ -612,7 +610,8 @@ pub fn save_local(
     if doc.lines.is_empty() {
         return Err("empty lyrics".into());
     }
-    let path = local_lrc_path(audio_path, sidecar_stem).ok_or_else(|| "no sidecar path".to_string())?;
+    let path =
+        local_lrc_path(audio_path, sidecar_stem).ok_or_else(|| "no sidecar path".to_string())?;
     fs::write(&path, render_lrc(doc).as_bytes()).map_err(|e| format!("write: {e}"))?;
     Ok(path)
 }
@@ -855,12 +854,12 @@ fn version_penalty(wanted: &str, candidate: &str) -> i32 {
                 let before_ok = text[..index]
                     .chars()
                     .next_back()
-                    .map_or(true, |c| !c.is_ascii_alphanumeric());
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
                 let after = &text[index + marker.len()..];
                 let after_ok = after
                     .chars()
                     .next()
-                    .map_or(true, |c| !c.is_ascii_alphanumeric());
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
                 before_ok && after_ok
             })
         } else {
@@ -868,14 +867,28 @@ fn version_penalty(wanted: &str, candidate: &str) -> i32 {
         }
     };
     let markers = [
-        "伴奏", "ktv", "live", "现场", "演唱会", "翻唱", "cover", "remix", "dj", "纯音乐",
-        "钢琴", "吉他", "弹唱", "片段", "demo", "karaoke", "instrumental", "acoustic",
+        "伴奏",
+        "ktv",
+        "live",
+        "现场",
+        "演唱会",
+        "翻唱",
+        "cover",
+        "remix",
+        "dj",
+        "纯音乐",
+        "钢琴",
+        "吉他",
+        "弹唱",
+        "片段",
+        "demo",
+        "karaoke",
+        "instrumental",
+        "acoustic",
     ];
     markers
         .iter()
-        .filter(|marker| {
-            contains_marker(&candidate, **marker) && !contains_marker(&wanted, **marker)
-        })
+        .filter(|marker| contains_marker(&candidate, marker) && !contains_marker(&wanted, marker))
         .count() as i32
 }
 
@@ -896,12 +909,12 @@ fn score_candidate(
     if title_score == 0 {
         return None;
     }
-    let require_artist =
-        !wanted_artist.trim().is_empty() && !generic_artist(wanted_artist);
-    if require_artist && !candidate_artist.trim().is_empty() {
-        if !artist_matches(wanted_artist, candidate_artist) {
-            return None;
-        }
+    let require_artist = !wanted_artist.trim().is_empty() && !generic_artist(wanted_artist);
+    if require_artist
+        && !candidate_artist.trim().is_empty()
+        && !artist_matches(wanted_artist, candidate_artist)
+    {
+        return None;
     }
     let mut score = title_score;
     if artist_matches(wanted_artist, candidate_artist) {
@@ -956,10 +969,9 @@ fn html_unescape(text: &str) -> String {
                         .ok()
                         .and_then(char::from_u32)
                 }
-                _ if entity.starts_with('#') => entity[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32),
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -1064,7 +1076,7 @@ fn fetch_lrclib_get(
     if !album.is_empty() {
         url.push_str(&format!("&album_name={}", urlencoding::encode(album)));
     }
-    if duration_secs.is_finite() && duration_secs >= 1.0 && duration_secs <= 3600.0 {
+    if duration_secs.is_finite() && (1.0..=3600.0).contains(&duration_secs) {
         url.push_str(&format!("&duration={}", duration_secs.round() as i64));
     }
     let agent = http_agent();
@@ -1122,14 +1134,7 @@ fn fetch_lrclib_source(
         }
     }
     for (query_title, query_artist) in query_variants(title, artist) {
-        match fetch_lrclib_search(
-            &query_title,
-            &query_artist,
-            title,
-            artist,
-            album,
-            duration,
-        ) {
+        match fetch_lrclib_search(&query_title, &query_artist, title, artist, album, duration) {
             Ok(doc) => return Ok(doc),
             Err(error) => errors.push(error),
         }
@@ -1175,10 +1180,7 @@ fn fetch_lrclib_search(
         urlencoding::encode(&q)
     );
     let agent = http_agent();
-    let resp = agent
-        .get(&url)
-        .call()
-        .map_err(|e| format!("{e}"))?;
+    let resp = agent.get(&url).call().map_err(|e| format!("{e}"))?;
     let hits: Vec<LrclibSearchHit> = resp.into_json().map_err(|e| format!("json: {e}"))?;
     if hits.is_empty() {
         return Err("no hits".into());
@@ -1338,7 +1340,9 @@ fn netease_search(title: &str, artist: &str) -> Result<Vec<NeteaseSong>, String>
         .set("Referer", "https://music.163.com/")
         .call()
         .map_err(|e| format!("search: {e}"))?;
-    let body = resp.into_string().map_err(|e| format!("search body: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("search body: {e}"))?;
     let parsed: NeteaseSearchResp =
         serde_json::from_str(&body).map_err(|e| format!("search json: {e}"))?;
     let error = if parsed.code != 0 && parsed.code != 200 {
@@ -1349,10 +1353,7 @@ fn netease_search(title: &str, artist: &str) -> Result<Vec<NeteaseSong>, String>
     } else {
         "no songs".to_string()
     };
-    let songs = parsed
-        .result
-        .and_then(|result| result.songs)
-        .ok_or(error)?;
+    let songs = parsed.result.and_then(|result| result.songs).ok_or(error)?;
     if songs.is_empty() {
         return Err("no songs".into());
     }
@@ -1489,7 +1490,9 @@ fn qq_search(title: &str, artist: &str) -> Result<Vec<QqSong>, String> {
         .set("Referer", "https://y.qq.com/")
         .call()
         .map_err(|e| format!("search: {e}"))?;
-    let body = resp.into_string().map_err(|e| format!("search body: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("search body: {e}"))?;
     let parsed: QqSearchResp =
         serde_json::from_str(&body).map_err(|e| format!("search json: {e}"))?;
     let songs = parsed
@@ -1686,7 +1689,9 @@ fn kugou_search(title: &str, artist: &str) -> Result<Vec<KugouSong>, String> {
         .set("Referer", "https://www.kugou.com/")
         .call()
         .map_err(|e| format!("search: {e}"))?;
-    let body = resp.into_string().map_err(|e| format!("search body: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("search body: {e}"))?;
     let parsed: KugouSearchResp =
         serde_json::from_str(&body).map_err(|e| format!("search json: {e}"))?;
     let songs = parsed
@@ -1714,7 +1719,9 @@ fn kugou_lyric_candidates(
         .set("Referer", "https://www.kugou.com/")
         .call()
         .map_err(|e| format!("lyric search: {e}"))?;
-    let body = resp.into_string().map_err(|e| format!("lyric search body: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("lyric search body: {e}"))?;
     let parsed: KugouLyricSearchResp =
         serde_json::from_str(&body).map_err(|e| format!("lyric search json: {e}"))?;
     Ok(parsed.candidates)
@@ -1731,7 +1738,9 @@ fn fetch_kugou_lyric(candidate: &KugouCandidate) -> Result<LyricsDoc, String> {
         .set("Referer", "https://www.kugou.com/")
         .call()
         .map_err(|e| format!("download: {e}"))?;
-    let body = resp.into_string().map_err(|e| format!("download body: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("download body: {e}"))?;
     let parsed: KugouDownloadResp =
         serde_json::from_str(&body).map_err(|e| format!("download json: {e}"))?;
     if parsed.contenttype == Some(0) {
@@ -1852,8 +1861,13 @@ fn kuwo_search(title: &str, artist: &str) -> Result<Vec<KuwoSong>, String> {
         "https://search.kuwo.cn/r.s?client=kt&all={}&pn=0&rn=10&uid=0&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1",
         urlencoding::encode(&q)
     );
-    let resp = http_agent().get(&url).call().map_err(|e| format!("search: {e}"))?;
-    let body = resp.into_string().map_err(|e| format!("search body: {e}"))?;
+    let resp = http_agent()
+        .get(&url)
+        .call()
+        .map_err(|e| format!("search: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("search body: {e}"))?;
     // The `client=kt` endpoint normally returns valid JSON. Older variants
     // return a JavaScript object with single-quoted keys and values; convert
     // only quote delimiters when that happens (apostrophes in titles such as
@@ -1902,8 +1916,7 @@ fn single_quoted_js_to_json(raw: &str) -> String {
             while next < chars.len() && chars[next].is_whitespace() {
                 next += 1;
             }
-            let closes = next >= chars.len()
-                || matches!(chars[next], ',' | '}' | ']' | ':');
+            let closes = next >= chars.len() || matches!(chars[next], ',' | '}' | ']' | ':');
             if closes {
                 in_string = false;
                 out.push('"');
@@ -2117,7 +2130,11 @@ mod tests {
             tx,
         );
         match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            LyricsMsg::Failed { request_id, message, .. } => {
+            LyricsMsg::Failed {
+                request_id,
+                message,
+                ..
+            } => {
                 assert_eq!(request_id, 7);
                 assert!(message.contains("no lyrics"), "{message}");
             }
@@ -2210,10 +2227,7 @@ FILE "disc.flac" WAVE
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "chifi-lyrics-{}-{stamp}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("chifi-lyrics-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let audio = dir.join("disc.flac");
         std::fs::write(&audio, b"x").unwrap();
@@ -2232,7 +2246,10 @@ FILE "disc.flac" WAVE
             provider: "qq".into(),
         };
         let saved = save_local(&doc, &audio, Some("disc.02")).unwrap();
-        assert_eq!(saved.file_name().and_then(|s| s.to_str()), Some("disc.02.lrc"));
+        assert_eq!(
+            saved.file_name().and_then(|s| s.to_str()),
+            Some("disc.02.lrc")
+        );
         let (loaded, _) = load_local_info(&audio, Some("disc.02")).unwrap();
         assert_eq!(loaded.source, LyricsSource::Local);
         assert_eq!(loaded.lines.len(), 1);
@@ -2308,5 +2325,4 @@ FILE "disc.flac" WAVE
         assert!(version_penalty("晴天", "晴天 (Live)") > 0);
         assert!(version_penalty("晴天", "晴天 (KTV版伴奏)") > 0);
     }
-
 }

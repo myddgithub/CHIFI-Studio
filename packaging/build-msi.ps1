@@ -2,13 +2,13 @@
 # Prerequisites (Windows):
 #   - WiX Toolset 3.11+ on PATH (candle.exe / light.exe)
 #   - Release exe already built. Default search order:
-#       $env:CARGO_TARGET_DIR\release\hifi_player.exe
-#       target\release\hifi_player.exe
+#       $env:CARGO_TARGET_DIR\release\chifi_studio.exe
+#       target\release\chifi_studio.exe
 #       dist\CHIFI-Studio-windows-x64\CHIFI Studio.exe
 #
 # Usage:
 #   .\packaging\build-msi.ps1
-#   .\packaging\build-msi.ps1 -ExePath D:\mypy\hifi-target\release\hifi_player.exe
+#   .\packaging\build-msi.ps1 -ExePath D:\mypy\hifi-target\release\chifi_studio.exe
 
 param(
     [string]$ExePath = "",
@@ -21,15 +21,17 @@ $Root = Split-Path -Parent $PSScriptRoot
 function Resolve-ReleaseExe([string]$Root) {
     $candidates = @()
     if ($env:CARGO_TARGET_DIR) {
+        $candidates += (Join-Path $env:CARGO_TARGET_DIR "release\chifi_studio.exe")
         $candidates += (Join-Path $env:CARGO_TARGET_DIR "release\hifi_player.exe")
     }
+    $candidates += (Join-Path $Root "target\release\chifi_studio.exe")
     $candidates += (Join-Path $Root "target\release\hifi_player.exe")
     $candidates += (Join-Path $Root "dist\CHIFI-Studio-windows-x64\CHIFI Studio.exe")
     foreach ($candidate in $candidates) {
         if (Test-Path $candidate) { return $candidate }
     }
     if ($candidates.Count -gt 0) { return $candidates[0] }
-    return (Join-Path $Root "target\release\hifi_player.exe")
+    return (Join-Path $Root "target\release\chifi_studio.exe")
 }
 
 function Resolve-WixTool([string]$Name) {

@@ -448,7 +448,10 @@ pub fn data_dir() -> PathBuf {
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local").join("share").join("hifi-player");
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("hifi-player");
     }
     PathBuf::from(".").join("hifi-player-data")
 }
@@ -644,9 +647,7 @@ fn autobackup_paths(dir: &std::path::Path) -> Vec<PathBuf> {
             p.is_file()
                 && p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| {
-                        n.starts_with(AUTOBACKUP_PREFIX) && n.ends_with(".json")
-                    })
+                    .is_some_and(|n| n.starts_with(AUTOBACKUP_PREFIX) && n.ends_with(".json"))
         })
         .collect();
     paths.sort();
@@ -719,7 +720,10 @@ pub fn load() -> Option<AppState> {
                         copy.display()
                     ));
                 } else {
-                    log_data(&format!("library load failed ({}): {err:#}", path.display()));
+                    log_data(&format!(
+                        "library load failed ({}): {err:#}",
+                        path.display()
+                    ));
                 }
             }
             // A crash between the renames in `save`, or a save that wrote a
@@ -897,10 +901,7 @@ pub fn save(state: &AppState) -> Result<()> {
             };
             if keep {
                 if let Some(copy) = preserve_copy(&path, "library.recovery") {
-                    log_data(&format!(
-                        "preserved previous library as {}",
-                        copy.display()
-                    ));
+                    log_data(&format!("preserved previous library as {}", copy.display()));
                 }
             }
         }
@@ -928,7 +929,13 @@ mod tests {
     #[test]
     fn save_waits_out_a_quiet_gap_unless_edits_keep_coming() {
         let t0 = Instant::now();
-        assert!(!library_save_due(true, false, Some(t0), Some(t0 + Duration::from_millis(1500)), t0));
+        assert!(!library_save_due(
+            true,
+            false,
+            Some(t0),
+            Some(t0 + Duration::from_millis(1500)),
+            t0
+        ));
         assert!(library_save_due(
             true,
             false,
@@ -1105,10 +1112,7 @@ mod tests {
         let _data = use_test_data_dir(&dir);
 
         let lib = crate::library::Library::default();
-        let json = format!(
-            "{{\"library\":{}}}",
-            serde_json::to_string(&lib).unwrap()
-        );
+        let json = format!("{{\"library\":{}}}", serde_json::to_string(&lib).unwrap());
         let state: AppState = serde_json::from_str(&json).unwrap();
 
         save(&state).unwrap();
@@ -1128,9 +1132,12 @@ mod tests {
         let mut state: AppState =
             serde_json::from_str(r#"{"library":{"tracks":[],"roots":[]}}"#).unwrap();
         for i in 0..tracks {
-            state.library.tracks.push(crate::library::Track::from_path(
-                PathBuf::from(format!("D:/music/{i:02}.flac")),
-            ));
+            state
+                .library
+                .tracks
+                .push(crate::library::Track::from_path(PathBuf::from(format!(
+                    "D:/music/{i:02}.flac"
+                ))));
         }
         state.settings_split = true;
         state
@@ -1161,9 +1168,16 @@ mod tests {
         settings.show_lyrics = false;
         save_settings(&mut settings).unwrap();
 
-        assert_eq!(fs::read(&catalog).unwrap(), before, "library.json was rewritten");
+        assert_eq!(
+            fs::read(&catalog).unwrap(),
+            before,
+            "library.json was rewritten"
+        );
         assert_eq!(fs::metadata(&catalog).unwrap().modified().unwrap(), written);
-        assert!(!dir.join("library.json.bak").exists(), "the catalog was rotated");
+        assert!(
+            !dir.join("library.json.bak").exists(),
+            "the catalog was rotated"
+        );
 
         let loaded = load().unwrap();
         assert_eq!(loaded.library.tracks.len(), 3);
@@ -1178,9 +1192,12 @@ mod tests {
         let path = dir.join("settings.json");
         let mut state = sample_state(5);
         save_settings_to(&path, &mut state).unwrap();
-        assert_eq!(state.library.tracks.len(), 5, "the caller's catalog was lost");
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            state.library.tracks.len(),
+            5,
+            "the caller's catalog was lost"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(value.get("library").is_none());
         assert_eq!(value["settings_split"], true);
         assert!(value.get("online").is_some());
@@ -1228,7 +1245,10 @@ mod tests {
         let _data = use_test_data_dir(&dir);
         fs::copy(&source, state_path()).unwrap();
         let original = read_state_file(&state_path()).unwrap();
-        assert!(!original.settings_split, "expected a catalog from an older build");
+        assert!(
+            !original.settings_split,
+            "expected a catalog from an older build"
+        );
 
         let started = Instant::now();
         let loaded = load().unwrap();
@@ -1238,7 +1258,10 @@ mod tests {
         assert_eq!(loaded.output_device, original.output_device);
         assert_eq!(loaded.lyrics_offsets, original.lyrics_offsets);
         assert_eq!(loaded.profiles.len(), original.profiles.len());
-        assert_eq!(loaded.online, crate::online::OnlineSettings::before_switches());
+        assert_eq!(
+            loaded.online,
+            crate::online::OnlineSettings::before_switches()
+        );
 
         let settings_len = fs::metadata(settings_path()).unwrap().len();
         let catalog_len = fs::metadata(state_path()).unwrap().len();
@@ -1279,9 +1302,17 @@ mod tests {
         };
         let t = Instant::now();
         let mut state = read_state_file(std::path::Path::new(&source)).unwrap();
-        eprintln!("parse: {:?} ({} tracks)", t.elapsed(), state.library.tracks.len());
-        let folders: std::collections::HashSet<&str> =
-            state.library.tracks.iter().map(|t| t.folder.as_str()).collect();
+        eprintln!(
+            "parse: {:?} ({} tracks)",
+            t.elapsed(),
+            state.library.tracks.len()
+        );
+        let folders: std::collections::HashSet<&str> = state
+            .library
+            .tracks
+            .iter()
+            .map(|t| t.folder.as_str())
+            .collect();
         eprintln!("distinct folders: {}", folders.len());
         let t = Instant::now();
         repair_library_text(&mut state.library);
@@ -1301,7 +1332,10 @@ mod tests {
     fn settings_survive_a_missing_catalog() {
         let dir = test_dir("settings-no-catalog");
         let _data = use_test_data_dir(&dir);
-        assert!(load().is_none(), "an empty data folder is a new installation");
+        assert!(
+            load().is_none(),
+            "an empty data folder is a new installation"
+        );
         let mut settings = sample_state(0);
         settings.output_device = "Headphones".into();
         save_settings(&mut settings).unwrap();
@@ -1357,7 +1391,11 @@ mod tests {
         lib.tracks
             .push(crate::library::Track::from_path(dir.join("keep.flac")));
         let pruned = prune_missing_tracks(lib);
-        assert_eq!(pruned.tracks.len(), 1501, "mass disappearance must be ignored");
+        assert_eq!(
+            pruned.tracks.len(),
+            1501,
+            "mass disappearance must be ignored"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1377,10 +1415,7 @@ mod tests {
 
     #[test]
     fn automatic_backups_are_daily_and_capped() {
-        let dir = std::env::temp_dir().join(format!(
-            "chifi-autobackup-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("chifi-autobackup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let main = dir.join("library.json");

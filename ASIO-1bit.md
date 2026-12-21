@@ -1,12 +1,12 @@
-# 在别的 Windows 上使用 ASIO 1-bit
+# 本机使用 ASIO 1-bit
 
 日常安装包里的 `CHIFI Studio.exe` 没有编进 ASIO。把它拷到任何 Windows 电脑，都只会走 DoP，日志是 `ASIO native not in this build`。
 
-能做 ASIO 原生 1-bit 的，是用 Steinberg ASIO SDK 另编的程序。发布页另外提供 `CHIFI-Studio-<版本>-windows-x64-asio.zip`（本机构建，文件名形如 `CHIFI Studio <版本> ASIO.exe`）；日常包仍是 ASIO 桩。把它拷到别的 **64 位 Windows** 即可。对方电脑不用再安装 ASIO SDK，SDK 只在编译这一份 exe 时需要。
+发布页不提供 ASIO 版。仓库也不包含 Steinberg ASIO SDK。要使用 ASIO 原生 1-bit，请自行向 Steinberg 取得 ASIO SDK，在本机编译，并遵守 Steinberg 的 ASIO SDK 协议。编出来的 ASIO 程序只留作本机使用，不要放到发布页或交给别人。
 
-Release 里的 `CHIFI-Studio-<版本>-windows-x64.zip` 是日常包（ASIO 桩），解压后的 `CHIFI Studio <版本>.exe` 不含 ASIO。不要用 ASIO 程序覆盖那个日常包。
+Release 里的 `CHIFI-Studio-<版本>-windows-x64.zip` 是日常包（ASIO 桩），解压后的 `CHIFI Studio <版本>.exe` 不含 ASIO。不要用本机编的 ASIO 程序覆盖那个日常包。
 
-## 对方电脑要满足的条件
+## 本机要满足的条件
 
 - 已经安装能输出 DSD 的 ASIO 驱动。索尼耳放使用 Sony Portable Headphone Amplifier Driver 2.23.2 注册的 **Sony ASIO driver**。64 位驱动文件是 `C:\Program Files\Sony\Headphone_Amplifier\sonyphaasio_x64.dll`。
 - 只装了微软通用 USB 音频的电脑不行。那种设备名是「扬声器 (PHA-3)」，没有 Sony。它没有 ASIO 驱动，也不能按 24-bit 独占打开 DoP。
@@ -31,7 +31,7 @@ SACD ISO 先读约 2 秒再开声，其余边读边播。DSF 仍是整首读完�
 
 ## 本地编译
 
-ASIO 版既可以本机 Windows 编译（推荐，见下），也可以交给 GitHub Actions：工作流的 `build-windows-asio` 任务会在构建时下载 Steinberg ASIO SDK 2.3.3，并使用 runner 自带的 LLVM，产出 `CHIFI-Studio-<版本>-windows-x64-asio.zip`。不带 ASIO 的日常包仍会在日志里写 `ASIO native not in this build` 并走 DoP。源码在公开仓库分支 `chifi-player-split`。
+ASIO 版只在本机 Windows 编译，见下。GitHub Actions 不再构建或发布 ASIO 包。云端仍会下载 Steinberg ASIO SDK 2.3.3，只用来跑原生测试，不产出可下载的 ASIO 程序。不带 ASIO 的日常包仍会在日志里写 `ASIO native not in this build` 并走 DoP。源码在公开仓库分支 `chifi-player-split`。
 
 编译机需要：
 
@@ -47,7 +47,7 @@ ASIO 版既可以本机 Windows 编译（推荐，见下），也可以交给 Gi
 .\build-asio.ps1
 ```
 
-脚本会自动查找 SDK、`libclang.dll`、`vswhere`/`vcvars64.bat` 和 MSVC 工具链，然后用 MSVC 编译，产物是 `target-msvc\release\hifi_player.exe`。缺什么会直接给出提示。
+脚本会自动查找 SDK、`libclang.dll`、`vswhere`/`vcvars64.bat` 和 MSVC 工具链，然后用 MSVC 编译，产物是 `target-msvc\release\chifi_studio.exe`。缺什么会直接给出提示。
 
 手动执行等价于：
 

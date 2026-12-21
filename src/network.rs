@@ -68,8 +68,9 @@ pub fn discover_upnp(timeout: Duration) -> Result<Vec<UpnpDevice>> {
                     by_usn.entry(key).or_insert(dev);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                || e.kind() == std::io::ErrorKind::TimedOut =>
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
             {
                 continue;
             }
@@ -78,7 +79,7 @@ pub fn discover_upnp(timeout: Duration) -> Result<Vec<UpnpDevice>> {
     }
 
     let mut out: Vec<_> = by_usn.into_values().collect();
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     Ok(out)
 }
 
@@ -170,8 +171,7 @@ pub struct DidlEntry {
 pub fn resolve_content_directory(device_location: &str) -> Result<ContentDirectory> {
     let xml = http_get_text(device_location)?;
     let base = base_from_url(device_location);
-    let friendly = xml_tag_text(&xml, "friendlyName")
-        .unwrap_or_else(|| "MediaServer".into());
+    let friendly = xml_tag_text(&xml, "friendlyName").unwrap_or_else(|| "MediaServer".into());
     // Find ContentDirectory service block.
     let lower = xml.to_ascii_lowercase();
     let needle = "urn:schemas-upnp-org:service:contentdirectory:";
@@ -210,10 +210,7 @@ pub fn browse_direct_children(cd: &ContentDirectory, object_id: &str) -> Result<
 </s:Envelope>"#
     );
     let resp = ureq::post(&cd.control_url)
-        .set(
-            "Content-Type",
-            "text/xml; charset=\"utf-8\"",
-        )
+        .set("Content-Type", "text/xml; charset=\"utf-8\"")
         .set(
             "SOAPACTION",
             "\"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\"",
@@ -292,7 +289,10 @@ pub fn cache_media_url(url: &str, title_hint: &str) -> Result<PathBuf> {
         }
         None if out.len() as u64 >= MAX_MEDIA_BYTES => {
             let _ = fs::remove_file(&path);
-            bail!("{url} is larger than {} MB; not cached", MAX_MEDIA_BYTES / (1024 * 1024));
+            bail!(
+                "{url} is larger than {} MB; not cached",
+                MAX_MEDIA_BYTES / (1024 * 1024)
+            );
         }
         _ => {}
     }
@@ -526,11 +526,12 @@ mod tests {
         let url = serve_once(body.len(), body);
         let path = cache_media_url(&url, "whole").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), body.len() as u64);
-        assert!(cache.join(format!(
-            "{}.complete",
-            path.file_name().unwrap().to_string_lossy()
-        ))
-        .is_file());
+        assert!(cache
+            .join(format!(
+                "{}.complete",
+                path.file_name().unwrap().to_string_lossy()
+            ))
+            .is_file());
         drop(data);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -566,10 +567,6 @@ USN: uuid:abc-123::urn:schemas-upnp-org:device:MediaServer:1\r\n\r\n";
 
     #[test]
     fn resolve_url_smoke() {
-        assert_eq!(
-            resolve_url("http://a:80", "/ctl"),
-            "http://a:80/ctl"
-        );
+        assert_eq!(resolve_url("http://a:80", "/ctl"), "http://a:80/ctl");
     }
 }
-

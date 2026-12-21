@@ -15,10 +15,9 @@ use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, AUDCLNT_E_DEVICE_IN_USE,
-    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE,
-    IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_EXCLUSIVE,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
@@ -58,11 +57,7 @@ pub fn probe_exclusive_default() -> Result<ExclusiveInfo> {
         let mix_sr = (*mix).nSamplesPerSec;
         let fmt = make_float_stereo(mix_sr, 32);
         let ok = client
-            .IsFormatSupported(
-                AUDCLNT_SHAREMODE_EXCLUSIVE,
-                &fmt.Format,
-                None,
-            )
+            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt.Format, None)
             .is_ok();
         CoTaskMemFree(Some(mix as *const _ as _));
         Ok(ExclusiveInfo {
@@ -76,7 +71,7 @@ pub fn probe_exclusive_default() -> Result<ExclusiveInfo> {
 }
 
 fn make_float_stereo(sample_rate: u32, bits: u16) -> WAVEFORMATEXTENSIBLE {
-    let block = (2 * bits / 8) as u16;
+    let block = 2 * bits / 8;
     let mut fmt = WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_EXTENSIBLE,
@@ -100,7 +95,7 @@ fn make_pcm24_stereo(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {
     // 24-bit in 32-bit containers (common for exclusive DoP).
     let bits = 32u16;
     let valid = 24u16;
-    let block = (2 * bits / 8) as u16;
+    let block = 2 * bits / 8;
     let mut fmt = WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_EXTENSIBLE,
@@ -131,28 +126,29 @@ pub fn start_exclusive_dop_render(
     let (tx, rx) = mpsc::channel();
     let running_th = running.clone();
     let preferred_owned = preferred.map(str::to_string);
-    let join = thread::Builder::new()
-        .name("wasapi-dop".into())
-        .spawn(move || {
-            match prepare_dop(sample_rate, preferred_owned.as_deref()) {
-                Ok(ready) => {
-                    let msg = format!(
-                        "DoP Exclusive @ {} Hz · {} · {}",
-                        ready.sample_rate,
-                        ready.layout.label(),
-                        ready.device_name
-                    );
-                    let dev = ready.device_name.clone();
-                    if tx.send(Ok((msg, dev))).is_err() {
-                        running_th.store(false, Ordering::SeqCst);
+    let join =
+        thread::Builder::new()
+            .name("wasapi-dop".into())
+            .spawn(
+                move || match prepare_dop(sample_rate, preferred_owned.as_deref()) {
+                    Ok(ready) => {
+                        let msg = format!(
+                            "DoP Exclusive @ {} Hz · {} · {}",
+                            ready.sample_rate,
+                            ready.layout.label(),
+                            ready.device_name
+                        );
+                        let dev = ready.device_name.clone();
+                        if tx.send(Ok((msg, dev))).is_err() {
+                            running_th.store(false, Ordering::SeqCst);
+                        }
+                        pump_dop(ready, samples, running_th);
                     }
-                    pump_dop(ready, samples, running_th);
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(format!("{e:#}")));
-                }
-            }
-        })?;
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("{e:#}")));
+                    }
+                },
+            )?;
     match rx.recv_timeout(Duration::from_secs(7)) {
         Ok(Ok(info)) => Ok((info.0, info.1, join)),
         Ok(Err(e)) => {
@@ -216,10 +212,7 @@ pub fn release_shared_for_asio(preferred: Option<&str>) -> Result<String> {
             Err(e) => last = format!("{e:#}"),
         }
     }
-    Err(anyhow!(
-        "未能独占 {} 以交给 ASIO（{last}）",
-        pick.name
-    ))
+    Err(anyhow!("未能独占 {} 以交给 ASIO（{last}）", pick.name))
 }
 
 struct ReadyDop {
@@ -253,7 +246,8 @@ fn prepare_dop(sample_rate: u32, preferred: Option<&str>) -> Result<ReadyDop> {
             pick.name
         ));
     };
-    let (client, event, frames) = activate_exclusive(&pick.device, candidate, BUFFER_HNS, PERIOD_HNS)?;
+    let (client, event, frames) =
+        activate_exclusive(&pick.device, candidate, BUFFER_HNS, PERIOD_HNS)?;
     let render: IAudioRenderClient = unsafe { client.GetService()? };
     preroll_dop(&render, frames)?;
     unsafe { client.Start()? };
@@ -549,7 +543,11 @@ fn prepare_exclusive(
     }
 }
 
-fn pump_exclusive(ready: ReadyExclusive, buffer: Arc<Mutex<SharedBuffer>>, running: Arc<AtomicBool>) {
+fn pump_exclusive(
+    ready: ReadyExclusive,
+    buffer: Arc<Mutex<SharedBuffer>>,
+    running: Arc<AtomicBool>,
+) {
     let ReadyExclusive {
         client,
         render,
@@ -602,7 +600,11 @@ fn adopt_dsp_rate(buffer: &Arc<Mutex<SharedBuffer>>, sample_rate: u32) {
     guard.dsp.set_settings(settings);
 }
 
-fn preroll_silence(render: &IAudioRenderClient, frames: u32, layout: ExclusiveLayout) -> Result<()> {
+fn preroll_silence(
+    render: &IAudioRenderClient,
+    frames: u32,
+    layout: ExclusiveLayout,
+) -> Result<()> {
     unsafe {
         let ptr = render.GetBuffer(frames)?;
         let bytes = frames as usize * frame_bytes(layout);
@@ -767,8 +769,7 @@ fn pick_render_device(preferred: Option<&str>) -> Result<RenderPick> {
 }
 
 unsafe fn enumerate_render_pick(preferred: Option<&str>) -> Result<RenderPick> {
-    let enumerator: IMMDeviceEnumerator =
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let collection = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
     let count = collection.GetCount().unwrap_or(0);
     let mut names = Vec::new();
@@ -869,9 +870,7 @@ fn open_exclusive_client(
     match init(i64::from(buffer_hns), i64::from(period_hns)) {
         Ok(client) => Ok(client),
         Err(e) => {
-            let code = e
-                .downcast_ref::<windows::core::Error>()
-                .map(|w| w.code());
+            let code = e.downcast_ref::<windows::core::Error>().map(|w| w.code());
             if code == Some(AUDCLNT_E_DEVICE_IN_USE) {
                 return Err(e);
             }
@@ -960,8 +959,7 @@ fn endpoint_friendly_name(device: &IMMDevice) -> Option<String> {
 
 fn endpoint_is_bluetooth(device: &IMMDevice) -> bool {
     // PKEY_Device_EnumeratorName. A2DP is BTHENUM, headset profile is BTHHFENUM.
-    endpoint_prop_string(device, 24)
-        .is_some_and(|name| output::enumerator_is_bluetooth(&name))
+    endpoint_prop_string(device, 24).is_some_and(|name| output::enumerator_is_bluetooth(&name))
 }
 
 fn endpoint_prop_string(device: &IMMDevice, pid: u32) -> Option<String> {
@@ -980,6 +978,3 @@ fn endpoint_prop_string(device: &IMMDevice, pid: u32) -> Option<String> {
         name.filter(|s| !s.trim().is_empty())
     }
 }
-
-
-

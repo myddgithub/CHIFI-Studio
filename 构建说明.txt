@@ -3,13 +3,9 @@ CHIFI Studio · C 档（Windows / macOS）· 本机优先
 
 当前状态以 README.md 与 CHANGELOG.txt 为准；下面保留本机打包与云端构建的操作说明。
 
-0.2.21。窗口、托盘和安装目录叫 CHIFI Studio。资料库仍在 %APPDATA%\HiFiPlayer。再次打开只停在上次曲目，不自动解码。找不到歌词时，歌词区显示正在播放的采样率；直推 DSD64 是 176400 Hz。用 SDK 编的程序对立体声 ISO 走 ASIO 1-bit。日常包没有 ASIO，选它时立体声 ISO 走 DoP 独占。波形、语图和音高按 4 秒分页，普通音频边解边播。蓝牙音箱只用共享模式。
-勾选「优先 WASAPI 独占」后，要转成 PCM 的曲目一开始就试独占。DSD 方式选 DoP 时，立体声 DSF 和立体声 SACD ISO 改为 DoP，送到选中的设备。
-网络页可以把普通音频推送到 UPnP 渲染器。Chromecast 会出现在同一次扫描里；要求设备认证时改在本机播放。
-顶栏可打开 CUE。设置里可保存收听配置（音量、均衡、输出设备、独占、DSD 方式）。
-多声道 SACD、DST 压缩的 DFF 仍转 PCM。未压缩的立体声 DFF 走 DoP。蓝牙音箱只用共享模式，连上后会自动选中，切歌不再回到电脑扬声器。有线设备不接受独占时自动回到共享模式。不勾选独占时，PCM 和 0.1.54 一样。DoP 不加播放器里的音量和均衡。
-日常 zip 不含 ASIO。本机 SDK 另编后，DSD 方式里的 ASIO 原生 1-bit 会对立体声 DSF 和立体声 SACD ISO 建缓冲并送 1-bit；驱动不接受时改走 DoP。
-详见 设计说明.txt。
+当前版本 0.6.7。窗口、托盘、程序名和发布包叫 CHIFI Studio。Cargo 包名和编译产物是 chifi_studio。资料库仍在 %APPDATA%\HiFiPlayer，旧曲库可以继续使用。
+功能与各版本改动见 CHANGELOG.txt。0.2 时期的立项说明仍在 设计说明.txt，文首已标明当前版本。
+日常 zip 不含 ASIO，发布页也不再提供 ASIO 包。仓库不含 Steinberg ASIO SDK。要使用 ASIO，请自行取得 SDK，在本机编译，并遵守 Steinberg 的协议。本机编出的 ASIO 程序只留作自用。日常包选 ASIO 时立体声 ISO 走 DoP 独占。
 
 
 
@@ -37,12 +33,12 @@ CHIFI Studio · C 档（Windows / macOS）· 本机优先
   先 gh auth login（一次性）
   Windows：.\packaging\release-local.ps1
   macOS：  ./packaging/release-local.sh
-  （会按 Cargo.toml 版本打 tag hifi-player-v* 并上传 dist 里的 zip）
-  推送这个标签会同时启动云端构建：Windows、Windows ASIO、macOS arm64 与 Intel，并发布 Release，占用公开库 Actions 额度。
+  （会按 Cargo.toml 版本打 tag chifi-studio-v* 并上传 dist 里的 zip；*-asio.zip 不会上传）
+  推送这个标签会同时启动云端构建：Windows、macOS arm64 与 Intel，并发布 Release，占用公开库 Actions 额度。
 
 可选 MSI / 签名（仅 Windows，需本机 WiX 3 的 candle.exe / light.exe）：
   .\packaging\build-msi.ps1
-  默认用 CARGO_TARGET_DIR\release\hifi_player.exe，否则用 dist\CHIFI-Studio-<版本>-windows-x64\CHIFI Studio <版本>.exe
+  默认用 CARGO_TARGET_DIR\release\chifi_studio.exe，否则用 dist\CHIFI-Studio-<版本>-windows-x64\CHIFI Studio <版本>.exe
   产物：dist\msi\CHIFI-Studio-<版本>-win64.msi
   .\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
 
@@ -70,11 +66,11 @@ macOS：
 ----------------------------------------------
 本仓库已从私有库 myddgithub/mypy 拆出，云端构建走公开仓库额度。
 普通 push 不构建。
-推送标签 hifi-player-v* 时自动构建 Windows、Windows ASIO、macOS arm64 与 Intel，并发布 GitHub Release。
+推送标签 chifi-studio-v* 时自动构建 Windows、macOS arm64 与 Intel，并发布 GitHub Release。旧标签 hifi-player-v* 仍会触发同一套构建。发布内容不含 ASIO 包。
 不打新标签时：GitHub → Actions →「CHIFI Studio Build」→ Run workflow
 只有勾选「Also publish GitHub Release」才会发布。
 
-发布前先跑测试：CI 先跑 cargo test，测试失败就不构建；ASIO 任务还会跑 native/tests 的原生测试（AddressSanitizer 下的无锁队列压力测试和模拟驱动测试）。只有 Release 任务有仓库写权限。
+发布前先跑检查：CI 先跑 cargo fmt、cargo clippy 和 cargo test，任一失败就不构建；另有 native/tests 的原生测试（AddressSanitizer 下的无锁队列压力测试和模拟驱动测试）。这些测试会下载 ASIO SDK，但不产出、不发布 ASIO 程序。只有 Release 任务有仓库写权限。
 Release 说明只取 CHANGELOG.txt 里当前版本那一节的文字：
 
   bash packaging/release-notes.sh 0.6.4 [CHANGELOG.txt]
@@ -82,8 +78,9 @@ Release 说明只取 CHANGELOG.txt 里当前版本那一节的文字：
 该版本在 CHANGELOG.txt 中没有章节时，脚本以状态 1 退出。
 
 
-四、本机 ASIO（可选）
+四、本机 ASIO（可选，仅自用）
 --------------------
+发布页不提供 ASIO 包。仓库不含 Steinberg ASIO SDK。使用前请自行取得 SDK，并遵守 Steinberg 的 ASIO SDK 协议。编出的 ASIO 程序只留作本机使用，不要上传到 Release。
 SDK 示例：D:\SDKs\ASIO-SDK_2.3.4（需含 common\asio.h）
 另需 LLVM，设置 LIBCLANG_PATH。
 

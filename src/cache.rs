@@ -101,7 +101,11 @@ impl CacheKind {
 /// the data directory (where older versions put everything) keeps using it
 /// there; otherwise it goes under `persist::cache_base()`.
 pub fn located(name: &str) -> PathBuf {
-    located_in(&crate::persist::data_dir(), &crate::persist::cache_base(), name)
+    located_in(
+        &crate::persist::data_dir(),
+        &crate::persist::cache_base(),
+        name,
+    )
 }
 
 fn located_in(data_dir: &Path, cache_base: &Path, name: &str) -> PathBuf {
@@ -273,14 +277,17 @@ pub fn movable_legacy() -> Vec<(CacheKind, PathBuf, PathBuf)> {
     if data == base {
         return Vec::new();
     }
-    [(CacheKind::Stems, "stems"), (CacheKind::Transcoded, "transcoded")]
-        .into_iter()
-        .filter_map(|(kind, name)| {
-            let from = data.join(name);
-            let to = base.join(name);
-            (from.is_dir() && !to.exists()).then_some((kind, from, to))
-        })
-        .collect()
+    [
+        (CacheKind::Stems, "stems"),
+        (CacheKind::Transcoded, "transcoded"),
+    ]
+    .into_iter()
+    .filter_map(|(kind, name)| {
+        let from = data.join(name);
+        let to = base.join(name);
+        (from.is_dir() && !to.exists()).then_some((kind, from, to))
+    })
+    .collect()
 }
 
 /// Move one cache folder. This is a rename, so it is immediate and either
@@ -359,7 +366,13 @@ mod tests {
         let now = SystemTime::now();
         file(&dir, "a.wav", 3, now, 60);
         file(&dir, "track-1/vocals.wav", 5, now, 60);
-        assert_eq!(usage(&dir), Usage { bytes: 8 * 1024, files: 2 });
+        assert_eq!(
+            usage(&dir),
+            Usage {
+                bytes: 8 * 1024,
+                files: 2
+            }
+        );
         assert_eq!(usage(&dir.join("not-there")), Usage::default());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -379,7 +392,13 @@ mod tests {
 
         // 160 KB down to at most 100 KB: the two oldest go, no more.
         let removed = trim_at(&dir, 100 * 1024, now);
-        assert_eq!(removed, Usage { bytes: 80 * 1024, files: 2 });
+        assert_eq!(
+            removed,
+            Usage {
+                bytes: 80 * 1024,
+                files: 2
+            }
+        );
         assert_eq!(names(&dir), ["newer.wav", "newest.wav"]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -420,9 +439,19 @@ mod tests {
         let outside = temp_dir("clear-outside");
         fs::write(outside.join("keep.txt"), b"keep").unwrap();
 
-        assert_eq!(clear(&dir), Usage { bytes: 5 * 1024, files: 3 });
+        assert_eq!(
+            clear(&dir),
+            Usage {
+                bytes: 5 * 1024,
+                files: 3
+            }
+        );
         assert!(dir.is_dir());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "subfolders were left");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "subfolders were left"
+        );
         assert!(outside.join("keep.txt").is_file());
         assert_eq!(clear(&dir.join("not-there")), Usage::default());
         let _ = fs::remove_dir_all(&dir);
@@ -436,7 +465,10 @@ mod tests {
         let base = root.join("local");
         fs::create_dir_all(data.join("stems")).unwrap();
         assert_eq!(located_in(&data, &base, "stems"), data.join("stems"));
-        assert_eq!(located_in(&data, &base, "transcoded"), base.join("transcoded"));
+        assert_eq!(
+            located_in(&data, &base, "transcoded"),
+            base.join("transcoded")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -481,7 +513,9 @@ mod tests {
             format_bytes(bytes)
         );
         let day = |t: SystemTime| {
-            t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0)
+            t.duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs() / 86_400)
+                .unwrap_or(0)
         };
         let today = day(SystemTime::now());
         if let (Some(first), Some(last)) = (chosen.first(), chosen.last()) {

@@ -4,7 +4,9 @@
 use serde::{Deserialize, Serialize};
 
 pub const EQ_BANDS: usize = 10;
-pub const EQ_FREQS: [f32; EQ_BANDS] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+pub const EQ_FREQS: [f32; EQ_BANDS] = [
+    32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
 
 /// How ReplayGain tags are applied (B-tier: tag-based only, no online scan).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,7 +372,11 @@ impl DspChain {
             rg = 1.0 / peak;
         }
         let pre = db_to_gain(s.preamp_db) * s.volume.clamp(0.0, 1.0) * rg;
-        let mix = if s.crossfeed { s.crossfeed_mix.clamp(0.0, 0.7) } else { 0.0 };
+        let mix = if s.crossfeed {
+            s.crossfeed_mix.clamp(0.0, 0.7)
+        } else {
+            0.0
+        };
         let dry = 1.0 - mix * 0.5;
         let bal = s.balance.clamp(-1.0, 1.0);
         let mut gain_l = if bal <= 0.0 { 1.0 } else { 1.0 - bal };
@@ -385,7 +391,7 @@ impl DspChain {
         let phase = if s.phase_invert { -1.0 } else { 1.0 };
         let sur = if s.surround { s.surround_amount } else { 0.0 };
 
-        for pair in frames.chunks_exact_mut(2) {
+        for pair in frames.as_chunks_mut::<2>().0 {
             let mut l = pair[0];
             let mut r = pair[1];
 
@@ -418,11 +424,7 @@ impl DspChain {
                 let at = if level > self.env { 0.05 } else { 0.005 };
                 self.env = self.env + at * (level - self.env);
                 let thr = 0.35;
-                let gr = if self.env > thr {
-                    thr / self.env
-                } else {
-                    1.0
-                };
+                let gr = if self.env > thr { thr / self.env } else { 1.0 };
                 l *= gr;
                 r *= gr;
             }
@@ -470,4 +472,3 @@ pub fn db_to_gain(db: f32) -> f32 {
 pub fn gain_to_db(g: f32) -> f32 {
     20.0 * g.max(1e-8).log10()
 }
-

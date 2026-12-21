@@ -11,9 +11,9 @@
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 use std::fs;
-use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
@@ -130,7 +130,9 @@ fn load_music_font_bytes() -> Option<(String, Vec<u8>)> {
     }
     #[cfg(target_os = "linux")]
     {
-        candidates.push(PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"));
+        candidates.push(PathBuf::from(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ));
         candidates.push(PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"));
     }
     for path in candidates {
@@ -217,8 +219,16 @@ fn candidate_fonts() -> Vec<(PathBuf, String, u32)> {
             (fonts.join("msyhbd.ttc"), "microsoft_yahei_bold".into(), 0),
             (fonts.join("msyhl.ttc"), "microsoft_yahei_light".into(), 0),
             (fonts.join("simkai.ttf"), "simkai".into(), 0),
-            (fonts.join("NotoSansSC-Regular.otf"), "noto_sans_sc".into(), 0),
-            (fonts.join("SourceHanSansSC-Regular.otf"), "source_han_sans".into(), 0),
+            (
+                fonts.join("NotoSansSC-Regular.otf"),
+                "noto_sans_sc".into(),
+                0,
+            ),
+            (
+                fonts.join("SourceHanSansSC-Regular.otf"),
+                "source_han_sans".into(),
+                0,
+            ),
             // Large — only used if nothing ≤ soft max exists.
             (fonts.join("msyh.ttc"), "microsoft_yahei".into(), 0),
             (fonts.join("simsun.ttc"), "simsun".into(), 0),
@@ -231,15 +241,31 @@ fn candidate_fonts() -> Vec<(PathBuf, String, u32)> {
         // PingFangUI.ttc (Apple private `hvgl` — egui cannot parse it).
         // Order ≈ preference for smaller / more reliable SC faces.
         let fixed: &[(&str, &str, u32)] = &[
-            ("/System/Library/Fonts/STHeiti Light.ttc", "stheiti_light", 0),
-            ("/System/Library/Fonts/STHeiti Medium.ttc", "stheiti_medium", 0),
-            ("/System/Library/Fonts/Hiragino Sans GB.ttc", "hiragino_sans_gb", 0),
+            (
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "stheiti_light",
+                0,
+            ),
+            (
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "stheiti_medium",
+                0,
+            ),
+            (
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "hiragino_sans_gb",
+                0,
+            ),
             (
                 "/System/Library/Fonts/Supplemental/Songti.ttc",
                 "songti_sc",
                 0,
             ),
-            ("/System/Library/Fonts/Supplemental/Kaiti.ttc", "kaiti_sc", 0),
+            (
+                "/System/Library/Fonts/Supplemental/Kaiti.ttc",
+                "kaiti_sc",
+                0,
+            ),
             (
                 "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
                 "arial_unicode",
@@ -326,10 +352,7 @@ fn discover_assetsv2_pingfang() -> Vec<PathBuf> {
             if let Ok(files) = fs::read_dir(&data) {
                 for f in files.flatten() {
                     let p = f.path();
-                    let fname = p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default();
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
                     // Classic OpenType PingFang only — never PingFangUI (hvgl).
                     if fname.eq_ignore_ascii_case("PingFang.ttc") {
                         out.push(p);

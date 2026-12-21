@@ -67,7 +67,12 @@ fn parse_parametric(text: &str) -> Result<AutoEqImport> {
             || low.contains(" peaking")
             || low.contains(" peq")
             || low.contains(" eq ");
-        if !is_peak && (low.contains(" ls ") || low.contains(" hs ") || low.contains(" lp ") || low.contains(" hp ")) {
+        if !is_peak
+            && (low.contains(" ls ")
+                || low.contains(" hs ")
+                || low.contains(" lp ")
+                || low.contains(" hp "))
+        {
             // Still try to read Fc/Gain; treat as peaking with Q=0.7 for crude map.
         }
         let fc = after_token(&low, "fc").or_else(|| after_token(&low, "freq"));
@@ -99,12 +104,9 @@ fn parse_parametric(text: &str) -> Result<AutoEqImport> {
 
 fn parse_graphic_eq_line(text: &str) -> Result<AutoEqImport> {
     // "GraphicEQ: 20 -0.2; 21 0.1; …" or remainder after keyword
-    let after = text
-        .split_once(':')
-        .map(|(_, r)| r)
-        .unwrap_or(text);
+    let after = text.split_once(':').map(|(_, r)| r).unwrap_or(text);
     let mut points: Vec<(f32, f32)> = Vec::new();
-    for chunk in after.split(|c| c == ';' || c == '\n') {
+    for chunk in after.split([';', '\n']) {
         let mut nums = chunk
             .split_whitespace()
             .filter_map(|t| t.trim_matches(',').parse::<f32>().ok());
@@ -137,7 +139,7 @@ fn parse_csv_points(text: &str) -> Result<AutoEqImport> {
             continue; // header
         }
         let parts: Vec<&str> = line
-            .split(|c| c == ',' || c == '\t' || c == ';' || c == ' ')
+            .split([',', '\t', ';', ' '])
             .filter(|s| !s.is_empty())
             .collect();
         if parts.len() < 2 {

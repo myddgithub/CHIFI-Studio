@@ -294,9 +294,7 @@ fn store_online_cover(
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!(
         "{}.tmp",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("bin")
+        path.extension().and_then(|e| e.to_str()).unwrap_or("bin")
     ));
     {
         let mut f = File::create(&tmp)?;
@@ -583,8 +581,6 @@ pub fn load_color_image(path: &Path) -> Result<egui::ColorImage> {
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
 }
 
-use egui;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,7 +617,11 @@ mod tests {
         let kept = store_online_cover(&album, &cache, &image, "jpg", false).unwrap();
         assert_eq!(kept.parent(), Some(cache.as_path()));
         assert_eq!(fs::read(&kept).unwrap(), image);
-        assert_eq!(names(&album), ["01.flac"], "the album folder was written to");
+        assert_eq!(
+            names(&album),
+            ["01.flac"],
+            "the album folder was written to"
+        );
 
         let saved = store_online_cover(&album, &cache, &image, "jpg", true).unwrap();
         assert_eq!(saved, album.join("cover.jpg"));
@@ -641,7 +641,10 @@ mod tests {
             save_to_folder: true,
         };
         // No sidecar, no embedded picture: nothing, and nothing is written.
-        assert_eq!(resolve_cover_lazy(&track, &album, "Artist", "Album", online), None);
+        assert_eq!(
+            resolve_cover_lazy(&track, &album, "Artist", "Album", online),
+            None
+        );
         assert_eq!(names(&album), ["01.wav"]);
         // A sidecar is found as before.
         fs::write(album.join("cover.jpg"), b"jpg").unwrap();

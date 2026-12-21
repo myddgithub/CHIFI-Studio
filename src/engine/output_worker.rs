@@ -173,7 +173,12 @@ fn output_loop(rx: Receiver<OutputRequest>) {
                 exclusive.stop();
                 hold = None;
                 thread::sleep(Duration::from_millis(80));
-                let result = open_exclusive_now(buffer, preferred_name.as_deref(), native_rate, &mut exclusive);
+                let result = open_exclusive_now(
+                    buffer,
+                    preferred_name.as_deref(),
+                    native_rate,
+                    &mut exclusive,
+                );
                 let _ = reply.send(result);
             }
             OutputRequest::Open {

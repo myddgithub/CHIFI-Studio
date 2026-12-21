@@ -65,15 +65,16 @@ pub(super) fn draw_cover_fill(
             let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
             let draw_w = tex_size.x * scale;
             let draw_h = tex_size.y * scale;
-            let draw_rect =
-                egui::Rect::from_center_size(rect.center(), egui::vec2(draw_w, draw_h));
+            let draw_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(draw_w, draw_h));
             let mut mesh = egui::Mesh::with_texture(tex.id());
             mesh.add_rect_with_uv(
                 draw_rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
-            ui.painter().with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+            ui.painter()
+                .with_clip_rect(rect)
+                .add(egui::Shape::mesh(mesh));
         }
     } else {
         painter.text(
@@ -128,7 +129,8 @@ pub(super) fn draw_spectrum_bars(
     );
     let n_show = ((view.t_cap * n as f32).round() as usize).clamp(1, n);
     let gap = 1.0_f32;
-    let bar_w = ((inner.width() - gap * (n_show.saturating_sub(1) as f32)) / n_show as f32).max(1.0);
+    let bar_w =
+        ((inner.width() - gap * (n_show.saturating_sub(1) as f32)) / n_show as f32).max(1.0);
     for (i, &v) in bars.iter().take(n_show).enumerate() {
         let h = (v.clamp(0.0, 1.0) * inner.height()).max(1.0);
         let x = inner.left() + i as f32 * (bar_w + gap);
@@ -137,11 +139,8 @@ pub(super) fn draw_spectrum_bars(
             egui::pos2(x + bar_w, inner.bottom()),
         );
         let (r, g, b) = crate::engine::spectrogram::mag_to_rgb(v);
-        let color = egui::Color32::from_rgb(
-            (r * 255.0) as u8,
-            (g * 255.0) as u8,
-            (b * 255.0) as u8,
-        );
+        let color =
+            egui::Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8);
         painter.rect_filled(bar, 0.0, color);
     }
     // Level axis in dB. The bars are normalized from -75 dB (bottom) to 0 dB
@@ -290,13 +289,14 @@ pub(super) fn draw_spectrogram(
                 );
             }
         }
-        let image = egui::ColorImage { size: [w, h], pixels };
+        let image = egui::ColorImage {
+            size: [w, h],
+            pixels,
+        };
         // LINEAR so upscaling to the tall 2/5 panel stays smooth (avoid blocky low-res look).
-        let tex = ui.ctx().load_texture(
-            "spectrogram_heatmap",
-            image,
-            egui::TextureOptions::LINEAR,
-        );
+        let tex = ui
+            .ctx()
+            .load_texture("spectrogram_heatmap", image, egui::TextureOptions::LINEAR);
         let view = crate::engine::spectrogram::freq_view(
             spec.sample_rate,
             spec.fft_n,
@@ -312,7 +312,7 @@ pub(super) fn draw_spectrogram(
     }
 
     draw_vertical_hz_axis(
-        &painter,
+        painter,
         plot,
         rect.left() + VIZ_EDGE_PAD,
         spec.sample_rate,
@@ -465,7 +465,7 @@ pub(super) fn draw_vertical_hz_axis(
         painter.text(
             egui::pos2(label_x, label_y),
             egui::Align2::LEFT_CENTER,
-            &format_hz_label(hz),
+            format_hz_label(hz),
             viz_axis_font(),
             theme::TEXT_DIM(),
         );
@@ -490,7 +490,7 @@ pub(super) fn draw_horizontal_hz_axis(
         painter.text(
             egui::pos2(x, baseline),
             egui::Align2::CENTER_BOTTOM,
-            &format_hz_label(hz),
+            format_hz_label(hz),
             egui::FontId::monospace(10.0),
             theme::TEXT_DIM(),
         );
@@ -543,7 +543,7 @@ pub(super) fn draw_pitch_contour(
         painter.text(
             egui::pos2(rect.left() + VIZ_EDGE_PAD, label_y),
             egui::Align2::LEFT_CENTER,
-            &format!("{hz:.0}"),
+            format!("{hz:.0}"),
             viz_axis_font(),
             theme::TEXT_DIM(),
         );
@@ -598,8 +598,7 @@ pub(super) fn draw_pitch_contour(
     // Readout at the playhead: Hz, nearest note, cents. Makes the finer
     // 192-column contour usable at a glance.
     if contour.cols > 0 && !contour.hz.is_empty() {
-        let idx = ((progress.clamp(0.0, 1.0) * contour.cols as f32) as usize)
-            .min(contour.cols - 1);
+        let idx = ((progress.clamp(0.0, 1.0) * contour.cols as f32) as usize).min(contour.cols - 1);
         if let (Some(&hz), Some(&conf)) = (contour.hz.get(idx), contour.conf.get(idx)) {
             if hz >= f_min && hz <= f_max && conf >= 0.25 {
                 painter.text(
@@ -625,7 +624,10 @@ pub(super) fn pitch_readout_text(hz: f32) -> String {
     let midi = 69.0 + 12.0 * (hz / 440.0).log2();
     let nearest = midi.round();
     let cents = (midi - nearest) * 100.0;
-    format!("{hz:.1} Hz  {} {cents:+.0}¢", note_name_from_midi(nearest as i32))
+    format!(
+        "{hz:.1} Hz  {} {cents:+.0}¢",
+        note_name_from_midi(nearest as i32)
+    )
 }
 
 pub(super) fn note_name_from_midi(midi: i32) -> String {
@@ -799,13 +801,20 @@ pub(super) fn draw_staff_band(
     let lyric_on = show_lyrics && align.is_some_and(|align| align.has_syllables());
     let phone_row = align.is_some_and(|align| align.has_english_phones());
     let lyric_h = if lyric_on {
-        if show_pinyin_tone || phone_row { 28.0 } else { 18.0 }
+        if show_pinyin_tone || phone_row {
+            28.0
+        } else {
+            18.0
+        }
     } else {
         0.0
     };
     let staff_rect = egui::Rect::from_min_max(
         rect.min,
-        egui::pos2(rect.right(), (rect.bottom() - lyric_h).max(rect.top() + 24.0)),
+        egui::pos2(
+            rect.right(),
+            (rect.bottom() - lyric_h).max(rect.top() + 24.0),
+        ),
     );
     let plot = viz_time_plot(staff_rect, inset_l, inset_r);
     let n = contour.cols.max(1);
@@ -830,9 +839,8 @@ pub(super) fn draw_staff_band(
     let below = (ledger_below as i32).clamp(0, 4);
     let step_lo = (main_lo - below * 2) as f32 - 0.8;
     let step_hi = (main_hi + above * 2) as f32 + 0.8;
-    let y_for_step = |step: f32| -> f32 {
-        plot.top() + (step_hi - step) / (step_hi - step_lo) * plot.height()
-    };
+    let y_for_step =
+        |step: f32| -> f32 { plot.top() + (step_hi - step) / (step_hi - step_lo) * plot.height() };
     let step_h = plot.height() / (step_hi - step_lo).max(1.0);
     let sig_on_staff = key
         .map(|k| key_signature(k.tonic_pc, k.minor).count > 0)
@@ -867,10 +875,7 @@ pub(super) fn draw_staff_band(
             );
         } else {
             painter.extend(egui::Shape::dashed_line(
-                &[
-                    egui::pos2(staff_left, y),
-                    egui::pos2(plot.right(), y),
-                ],
+                &[egui::pos2(staff_left, y), egui::pos2(plot.right(), y)],
                 egui::Stroke::new(1.2_f32, theme::TEXT_DIM().gamma_multiply(0.5)),
                 6.0,
                 4.0,
@@ -938,10 +943,7 @@ pub(super) fn draw_staff_band(
             };
             for (i, (step, alter)) in marks.iter().enumerate() {
                 painter.text(
-                    egui::pos2(
-                        start_x + i as f32 * acc_step,
-                        y_for_step(*step as f32),
-                    ),
+                    egui::pos2(start_x + i as f32 * acc_step, y_for_step(*step as f32)),
                     egui::Align2::LEFT_CENTER,
                     accidental_mark(*alter),
                     egui::FontId::proportional(size),
@@ -965,16 +967,13 @@ pub(super) fn draw_staff_band(
         // must not produce a string of semitone flicker. With "natural
         // vibrato" enabled, smooth over a longer centered window and require a
         // wider deadband + more confirmation frames before switching notes.
-        let frame_midi: Vec<Option<f32>> = (0..cols)
-            .map(|i| voiced_hz(i).map(midi_from_hz))
-            .collect();
-        let mut runs: Vec<(usize, usize, i32, Option<usize>)> = crate::score::note_runs(
-            &frame_midi,
-            vibrato,
-        )
-        .into_iter()
-        .map(|(start, end, note)| (start, end, note, None))
-        .collect();
+        let frame_midi: Vec<Option<f32>> =
+            (0..cols).map(|i| voiced_hz(i).map(midi_from_hz)).collect();
+        let mut runs: Vec<(usize, usize, i32, Option<usize>)> =
+            crate::score::note_runs(&frame_midi, vibrato)
+                .into_iter()
+                .map(|(start, end, note)| (start, end, note, None))
+                .collect();
         if let Some(saved) = saved_runs {
             runs = saved
                 .iter()
@@ -994,7 +993,10 @@ pub(super) fn draw_staff_band(
             225,
         );
         let mut last_label_x = [f32::NEG_INFINITY; 2];
-        for (start, end, note, index) in runs.iter().filter(|r| r.1 > r.0 && (saved_runs.is_some() || r.1 - r.0 >= 2)) {
+        for (start, end, note, index) in runs
+            .iter()
+            .filter(|r| r.1 > r.0 && (saved_runs.is_some() || r.1 - r.0 >= 2))
+        {
             let step = staff_step_in_key(*note as f32, key);
             let y = y_for_step(step);
             if y < plot.top() - 1.0 || y > plot.bottom() + 1.0 {
@@ -1025,7 +1027,11 @@ pub(super) fn draw_staff_band(
                 let below_y = y + band_h * 0.5 + 2.0;
                 let can_above = above_y >= plot.top() + 1.0;
                 let can_below = below_y + label_h <= plot.bottom() - 1.0;
-                let mut lane = if can_above || !can_below { 0usize } else { 1usize };
+                let mut lane = if can_above || !can_below {
+                    0usize
+                } else {
+                    1usize
+                };
                 if x0 < last_label_x[lane] + 2.0 {
                     let other = 1 - lane;
                     let other_ok = if other == 0 { can_above } else { can_below };
@@ -1114,8 +1120,7 @@ pub(super) fn draw_staff_band(
         }
 
         // Readout at the playhead, same wording as the pitch plot.
-        let idx = ((progress.clamp(0.0, 1.0) * contour.cols as f32) as usize)
-            .min(contour.cols - 1);
+        let idx = ((progress.clamp(0.0, 1.0) * contour.cols as f32) as usize).min(contour.cols - 1);
         if let Some(hz) = voiced_hz(idx) {
             painter.text(
                 egui::pos2(plot.left() + 4.0, plot.top() + 4.0),
@@ -1158,13 +1163,7 @@ pub(super) fn draw_staff_band(
             .map(|step| y_for_step(step as f32))
             .filter(|y| *y >= plot.top() - 0.5 && *y <= plot.bottom() + 0.5)
             .fold(f32::INFINITY, f32::min);
-        let badge = key_badge_rect(
-            staff_rect,
-            galley.rect.size(),
-            top_line,
-            1.8,
-            plot.right(),
-        );
+        let badge = key_badge_rect(staff_rect, galley.rect.size(), top_line, 1.8, plot.right());
         painter.rect_filled(badge, 2.0, theme::BG_PANEL());
         painter.text(
             egui::pos2(badge.right() - KEY_BADGE_PAD_X, badge.center().y),
@@ -1410,7 +1409,9 @@ pub(super) fn shorten(s: &str, n: usize) -> String {
 }
 
 pub(super) fn paths_eq(a: &Path, b: &Path) -> bool {
-    a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    a == b
+        || a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 /// True when laying out `text` at `size` would exceed `max_w` (playlist cell clip).
@@ -1441,9 +1442,9 @@ pub(super) fn path_is_strict_ancestor(ancestor: &Path, descendant: &Path) -> boo
     if !d.starts_with(a.as_str()) {
         return false;
     }
-    d.as_bytes().get(a.len()).is_some_and(|&c| {
-        c == b'\\' || c == b'/'
-    })
+    d.as_bytes()
+        .get(a.len())
+        .is_some_and(|&c| c == b'\\' || c == b'/')
 }
 
 pub(super) fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorImage {
@@ -1470,7 +1471,11 @@ pub(super) fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egu
 }
 
 /// Decode the instrumental, apply the current semitone shift, and write a WAV.
-pub(super) fn write_shifted_instrumental(src: &Path, dest: &Path, semitones: i32) -> Result<(), String> {
+pub(super) fn write_shifted_instrumental(
+    src: &Path,
+    dest: &Path,
+    semitones: i32,
+) -> Result<(), String> {
     let sr = crate::engine::decoder::probe_info(src)
         .map(|info| info.sample_rate)
         .filter(|rate| *rate > 0)

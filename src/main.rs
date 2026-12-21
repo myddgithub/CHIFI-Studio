@@ -1,15 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// GUI and engine helpers pass several related values together. Splitting every
+// one of those signatures is a separate change from keeping clippy clean.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::needless_range_loop,
+    clippy::chunks_exact_to_as_chunks
+)]
 // Helper APIs are kept for tests and experiments; keep the build log clean.
 
 mod album_meta;
 mod align;
 mod app;
+mod autoeq;
 mod brand;
 mod cache;
 mod cast;
-mod cue;
-mod autoeq;
 mod cover;
+mod cue;
 mod engine;
 mod fonts;
 mod i18n;
@@ -20,14 +28,14 @@ mod media_keys;
 mod network;
 mod online;
 mod persist;
+mod queue;
 mod score;
 mod score_export;
-mod study;
-mod queue;
 mod separate;
+mod study;
 mod textfix;
-mod transcode;
 mod theme;
+mod transcode;
 #[cfg(target_os = "windows")]
 mod tray;
 #[cfg(target_os = "windows")]
@@ -144,7 +152,10 @@ fn main() -> eframe::Result<()> {
             std::process::exit(1);
         }
     };
-    startup_log(&format!("engine thread spawned {} ms", t0.elapsed().as_millis()));
+    startup_log(&format!(
+        "engine thread spawned {} ms",
+        t0.elapsed().as_millis()
+    ));
 
     engine.send(EngineCommand::SetDsp(DspSettings::default()));
 
@@ -167,7 +178,10 @@ fn main() -> eframe::Result<()> {
         brand::APP_TITLE,
         native_options,
         Box::new(move |cc| {
-            startup_log(&format!("window create callback {} ms", t0.elapsed().as_millis()));
+            startup_log(&format!(
+                "window create callback {} ms",
+                t0.elapsed().as_millis()
+            ));
             let t1 = Instant::now();
             let app = HiFiApp::new(engine, None);
             startup_log(&format!("HiFiApp::new {} ms", t1.elapsed().as_millis()));

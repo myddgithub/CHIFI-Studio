@@ -172,7 +172,9 @@ impl PitchShifter {
         if self.ana_pos + N <= self.in_l.len() {
             return true;
         }
-        self.flushing && !self.stretch_l.is_empty() && self.resample_pos < self.stretch_l.len() as f64
+        self.flushing
+            && !self.stretch_l.is_empty()
+            && self.resample_pos < self.stretch_l.len() as f64
     }
 
     /// Replace `io` with the same number of pitch-shifted frames.
@@ -181,7 +183,7 @@ impl PitchShifter {
             return;
         }
         self.flushing = false;
-        for frame in io.chunks_exact(2) {
+        for frame in io.as_chunks::<2>().0 {
             self.in_l.push(frame[0]);
             self.in_r.push(frame[1]);
         }
@@ -320,7 +322,11 @@ impl PitchShifter {
             self.ola_r.resize(end, 0.0);
             self.weight.resize(end, 0.0);
         }
-        let dst = if left { &mut self.ola_l } else { &mut self.ola_r };
+        let dst = if left {
+            &mut self.ola_l
+        } else {
+            &mut self.ola_r
+        };
         for i in 0..N {
             let sample = self.time[i];
             let w = self.window[i] * self.window[i];
@@ -482,11 +488,13 @@ fn lock_phases(mag: &[f32], ana_phase: &[f32], synth: &mut [f32]) {
     let mut peaks = [0usize; 1024];
     let mut peak_count = 0usize;
     for k in 1..mag.len() - 1 {
-        if mag[k] > mag[k - 1] && mag[k] >= mag[k + 1] && mag[k] > 1.0e-7 {
-            if peak_count < peaks.len() {
-                peaks[peak_count] = k;
-                peak_count += 1;
-            }
+        if mag[k] > mag[k - 1]
+            && mag[k] >= mag[k + 1]
+            && mag[k] > 1.0e-7
+            && peak_count < peaks.len()
+        {
+            peaks[peak_count] = k;
+            peak_count += 1;
         }
     }
     if peak_count == 0 {
@@ -690,7 +698,11 @@ mod tests {
                 jump < slope * 1.8 + 0.01,
                 "semis={semis} discontinuity {jump:.3} sounds like a click"
             );
-            assert_eq!(dropout_count(&out[20_000 * 2..]), 0, "semis={semis} dropouts");
+            assert_eq!(
+                dropout_count(&out[20_000 * 2..]),
+                0,
+                "semis={semis} dropouts"
+            );
             assert!(
                 (0.47..0.53).contains(&amp),
                 "semis={semis} amplitude {amp:.3} drifted"

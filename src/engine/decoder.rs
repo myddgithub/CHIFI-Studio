@@ -8,8 +8,8 @@ use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{
     Decoder, DecoderOptions, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, CODEC_TYPE_NULL,
 };
-use symphonia::core::formats::FormatReader;
 use symphonia::core::errors::Error as SymError;
+use symphonia::core::formats::FormatReader;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, StandardTagKey, Value};
@@ -64,19 +64,13 @@ pub fn downmix_to_stereo(chans: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
         let mono = chans[0].clone();
         return (mono.clone(), mono);
     }
-    let sample = |i: usize, k: usize| {
-        chans
-            .get(i)
-            .and_then(|v| v.get(k))
-            .copied()
-            .unwrap_or(0.0)
-    };
+    let sample = |i: usize, k: usize| chans.get(i).and_then(|v| v.get(k)).copied().unwrap_or(0.0);
     if chans.len() == 2 {
         let left = (0..frames).map(|k| sample(0, k)).collect();
         let right = (0..frames).map(|k| sample(1, k)).collect();
         return (left, right);
     }
-    const S: f32 = 0.707_106_78;
+    const S: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let (centre, surround_l, surround_r) = match chans.len() {
         3 => (Some(2), None, None),       // FL FR C
         4 => (None, Some(2), Some(3)),    // FL FR SL SR
@@ -108,9 +102,7 @@ pub fn downmix_to_stereo(chans: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
 }
 
 pub fn decode_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
-    if super::dsd::parse_sacd_path(path).is_some()
-        || super::dsd::is_dsd_file(path)
-    {
+    if super::dsd::parse_sacd_path(path).is_some() || super::dsd::is_dsd_file(path) {
         return super::dsd::decode_dsd_or_sacd(path, target_sr);
     }
     // Resolve non-native containers before probing. Some WavPack files carry
@@ -132,7 +124,12 @@ pub fn decode_pcm_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     }
 
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .context("probe audio")?;
 
     let mut format = probed.format;
@@ -393,7 +390,12 @@ impl PcmStream {
             hint.with_extension(ext);
         }
         let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .format(
+                &hint,
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
             .context("probe audio")?;
         let format = probed.format;
         let track = format
@@ -414,8 +416,8 @@ impl PcmStream {
             .map(|c| c.count())
             .unwrap_or(2)
             .max(1);
-        let decoder =
-            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+        let decoder = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())?;
         let duration_secs = probe_info(path).map(|p| p.duration_secs).unwrap_or(0.0);
         let exact_frames = exact_frame_count(&track.codec_params);
         let resampler = if src_sr == dst_sr {
@@ -499,14 +501,8 @@ impl PcmStream {
         self.eof_out = false;
         if self.resampler.is_some() {
             self.resampler = Some(
-                FftFixedIn::<f32>::new(
-                    self.src_sr as usize,
-                    self.dst_sr as usize,
-                    1024,
-                    2,
-                    2,
-                )
-                .context("resample after seek")?,
+                FftFixedIn::<f32>::new(self.src_sr as usize, self.dst_sr as usize, 1024, 2, 2)
+                    .context("resample after seek")?,
             );
         }
         let actual_secs = if let Some(tb) = self.time_base {
@@ -519,8 +515,7 @@ impl PcmStream {
         // Accurate seeks may land slightly before the requested point. Drop
         // that pre-roll here so the audible start is exact.
         let mut pos_secs = actual_secs;
-        let mut skip =
-            ((secs - actual_secs).max(0.0) * self.dst_sr as f64).round() as usize;
+        let mut skip = ((secs - actual_secs).max(0.0) * self.dst_sr as f64).round() as usize;
         while skip > 0 {
             let take = skip.min(8192);
             let chunk = self.pull(take)?;
@@ -595,7 +590,7 @@ impl PcmStream {
                 let r: Vec<f32> = if self.pend_r.len() >= CHUNK {
                     self.pend_r.drain(..CHUNK).collect()
                 } else {
-                    let mut v = self.pend_r.drain(..).collect::<Vec<_>>();
+                    let mut v = std::mem::take(&mut self.pend_r);
                     v.resize(CHUNK, 0.0);
                     v
                 };
@@ -618,8 +613,8 @@ impl PcmStream {
                     }
                     self.eof_out = true;
                 } else {
-                    let l = self.pend_l.drain(..).collect::<Vec<_>>();
-                    let mut r = self.pend_r.drain(..).collect::<Vec<_>>();
+                    let l = std::mem::take(&mut self.pend_l);
+                    let mut r = std::mem::take(&mut self.pend_r);
                     r.resize(l.len(), 0.0);
                     let frames = resampler
                         .process_partial(Some(&[l, r]), None)
@@ -719,7 +714,12 @@ fn push_interleaved(out: &mut Vec<f32>, left: &[f32], right: &[f32]) {
     }
 }
 
-fn push_audio_ref(left: &mut Vec<f32>, right: &mut Vec<f32>, channels: usize, buf: &AudioBufferRef<'_>) {
+fn push_audio_ref(
+    left: &mut Vec<f32>,
+    right: &mut Vec<f32>,
+    channels: usize,
+    buf: &AudioBufferRef<'_>,
+) {
     let before = left.len();
     match buf {
         AudioBufferRef::F32(b) => {
@@ -733,7 +733,9 @@ fn push_audio_ref(left: &mut Vec<f32>, right: &mut Vec<f32>, channels: usize, bu
             }
         }
         AudioBufferRef::S16(b) => push_converted(left, right, b, |x| x as f32 / 32768.0),
-        AudioBufferRef::S24(b) => push_converted(left, right, b, |x| x.inner() as f32 / 8_388_608.0),
+        AudioBufferRef::S24(b) => {
+            push_converted(left, right, b, |x| x.inner() as f32 / 8_388_608.0)
+        }
         AudioBufferRef::S32(b) => push_converted(left, right, b, |x| x as f32 / 2_147_483_648.0),
         AudioBufferRef::F64(b) => push_converted(left, right, b, |x| x as f32),
         AudioBufferRef::U8(b) => push_converted(left, right, b, |x| (x as f32 - 128.0) / 128.0),
@@ -921,9 +923,7 @@ fn ingest_tags(tags: &[symphonia::core::meta::Tag], rg: &mut RgScratch) {
         match tag.std_key {
             Some(StandardTagKey::TrackTitle) => set_tag(&mut rg.title, &tag.value),
             Some(StandardTagKey::Artist) => set_tag(&mut rg.artist, &tag.value),
-            Some(StandardTagKey::AlbumArtist) => {
-                set_tag(&mut rg.album_artist, &tag.value)
-            }
+            Some(StandardTagKey::AlbumArtist) => set_tag(&mut rg.album_artist, &tag.value),
             Some(StandardTagKey::Performer) => set_tag(&mut rg.performer, &tag.value),
             Some(StandardTagKey::Album) => set_tag(&mut rg.album, &tag.value),
             Some(StandardTagKey::Genre) => set_tag(&mut rg.genre, &tag.value),
@@ -1129,8 +1129,7 @@ fn probe_dff_info(path: &Path) -> Option<ProbeInfo> {
                 let mut ip = 4usize;
                 while ip + 12 <= body.len() {
                     let iid = &body[ip..ip + 4];
-                    let isz = u64::from_be_bytes(body[ip + 4..ip + 12].try_into().ok()?)
-                        as usize;
+                    let isz = u64::from_be_bytes(body[ip + 4..ip + 12].try_into().ok()?) as usize;
                     let start = ip + 12;
                     let end = start.saturating_add(isz).min(body.len());
                     if end <= start {
@@ -1202,7 +1201,9 @@ mod tests {
     #[test]
     fn decode_smoke_wav() {
         let p = PathBuf::from("/tmp/hifi-smoke.wav");
-        if !p.exists() { return; }
+        if !p.exists() {
+            return;
+        }
         let d = decode_file(&p, 48000).expect("decode");
         assert!(d.samples.len() > 1000);
         assert_eq!(d.channels, 2);
@@ -1240,10 +1241,8 @@ mod tests {
     /// partly copied file, and the listener should be told.
     #[test]
     fn stream_reports_a_file_that_ends_before_its_header_length() {
-        let path = std::env::temp_dir().join(format!(
-            "hifi-stream-truncated-{}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hifi-stream-truncated-{}.wav", std::process::id()));
         write_tone_wav(&path, 8_000, 64_000);
         let full = std::fs::read(&path).unwrap();
         std::fs::write(&path, &full[..44 + 24_000 * 4]).unwrap();
@@ -1262,10 +1261,8 @@ mod tests {
     /// end of such a file is normal, however short it is.
     #[test]
     fn a_piped_wav_with_placeholder_sizes_is_not_called_incomplete() {
-        let path = std::env::temp_dir().join(format!(
-            "hifi-stream-piped-{}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hifi-stream-piped-{}.wav", std::process::id()));
         write_tone_wav(&path, 8_000, 24_000);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1371,7 +1368,8 @@ mod tests {
     fn write_tone_wav(path: &std::path::Path, sr: u32, frames: u32) {
         let mut body = Vec::with_capacity(frames as usize * 4);
         for i in 0..frames {
-            let s = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / sr as f32).sin() * 8000.0) as i16;
+            let s =
+                ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / sr as f32).sin() * 8000.0) as i16;
             body.extend_from_slice(&s.to_le_bytes());
             body.extend_from_slice(&s.to_le_bytes());
         }
@@ -1541,7 +1539,7 @@ mod tests {
             vec![0.0f32, 0.5],
         ];
         let (l, r) = downmix_to_stereo(&chans);
-        const S: f32 = 0.707_106_78;
+        const S: f32 = std::f32::consts::FRAC_1_SQRT_2;
         let g = 1.0 / (1.0 + S + S);
         // LFE is dropped on purpose.
         assert!((l[0] - (1.0 + S * 0.5 + S * 0.5) * g).abs() < 1e-5);
@@ -1553,31 +1551,44 @@ mod tests {
     #[test]
     #[ignore]
     fn analyze_decoded_clicks() {
-        let Ok(p) = std::env::var("CHIFI_FLAC") else { return };
+        let Ok(p) = std::env::var("CHIFI_FLAC") else {
+            return;
+        };
         for target in [48000u32, 96000u32] {
-        let d = decode_file(std::path::Path::new(&p), target).expect("decode");
-        let s = &d.samples;
-        let mut peak = 0.0f32;
-        let mut maxd = 0.0f32;
-        let mut clicks = 0usize;
-        let mut prev_l = 0.0f32;
-        let mut prev_r = 0.0f32;
-        for (i, &v) in s.iter().enumerate() {
-            assert!(v.is_finite(), "non-finite at {i}");
-            peak = peak.max(v.abs());
-            if i % 2 == 0 {
-                let delta = (v - prev_l).abs();
-                if delta > maxd { maxd = delta; }
-                if delta > 0.5 { clicks += 1; if clicks <= 12 { println!("click at frame {} (mod 512 = {})", i/2, (i/2)%512); } }
-                prev_l = v;
-            } else {
-                let delta = (v - prev_r).abs();
-                if delta > maxd { maxd = delta; }
-                if delta > 0.5 { clicks += 1; }
-                prev_r = v;
+            let d = decode_file(std::path::Path::new(&p), target).expect("decode");
+            let s = &d.samples;
+            let mut peak = 0.0f32;
+            let mut maxd = 0.0f32;
+            let mut clicks = 0usize;
+            let mut prev_l = 0.0f32;
+            let mut prev_r = 0.0f32;
+            for (i, &v) in s.iter().enumerate() {
+                assert!(v.is_finite(), "non-finite at {i}");
+                peak = peak.max(v.abs());
+                if i % 2 == 0 {
+                    let delta = (v - prev_l).abs();
+                    if delta > maxd {
+                        maxd = delta;
+                    }
+                    if delta > 0.5 {
+                        clicks += 1;
+                        if clicks <= 12 {
+                            println!("click at frame {} (mod 512 = {})", i / 2, (i / 2) % 512);
+                        }
+                    }
+                    prev_l = v;
+                } else {
+                    let delta = (v - prev_r).abs();
+                    if delta > maxd {
+                        maxd = delta;
+                    }
+                    if delta > 0.5 {
+                        clicks += 1;
+                    }
+                    prev_r = v;
+                }
             }
-        }
-        println!(
+            println!(
             "target={target} frames={} sr={} peak={peak:.4} max_delta={maxd:.4} clicks={clicks}",
             s.len() / 2, d.sample_rate
         );
@@ -1638,7 +1649,9 @@ mod tests {
     #[test]
     #[ignore]
     fn stream_real_flac() {
-        let Ok(p) = std::env::var("CHIFI_FLAC") else { return };
+        let Ok(p) = std::env::var("CHIFI_FLAC") else {
+            return;
+        };
         let mut s = PcmStream::open(std::path::Path::new(&p), 48000).expect("open");
         let mut frames = 0usize;
         let mut iters = 0usize;
@@ -1649,13 +1662,21 @@ mod tests {
                 break;
             }
             frames += out.len() / 2;
-            if iters % 200 == 0 { println!("iter={iters} frames={frames} secs={:.1}", frames as f64/48000.0); }
+            if iters.is_multiple_of(200) {
+                println!(
+                    "iter={iters} frames={frames} secs={:.1}",
+                    frames as f64 / 48000.0
+                );
+            }
             assert!(iters < 500_000, "runaway pull loop");
             if frames > 20_000_000 {
                 break;
             }
         }
-        println!("frames={frames} iters={iters} secs={:.2}", frames as f64 / 48000.0);
+        println!(
+            "frames={frames} iters={iters} secs={:.2}",
+            frames as f64 / 48000.0
+        );
     }
 
     /// Decodes every file in `CHIFI_EOF_TEST_DIR` to its end and fails when an
@@ -1711,6 +1732,3 @@ mod tests {
         assert!(bad.is_empty(), "{bad:#?}");
     }
 }
-
-
-

@@ -119,7 +119,11 @@ pub fn ensure_playable(path: &Path) -> Result<PathBuf, String> {
         return Ok(path.to_path_buf());
     }
     let out = cache_file(path);
-    if out.is_file() && std::fs::metadata(&out).map(|m| m.len() > 44).unwrap_or(false) {
+    if out.is_file()
+        && std::fs::metadata(&out)
+            .map(|m| m.len() > 44)
+            .unwrap_or(false)
+    {
         // Mark it used so the size limit drops files not played for longest first.
         crate::cache::touch(&out);
         return Ok(out);
@@ -153,9 +157,7 @@ pub fn ensure_playable(path: &Path) -> Result<PathBuf, String> {
         .arg("wav")
         .arg(&tmp);
     hidden(&mut cmd);
-    let status = cmd
-        .status()
-        .map_err(|e| format!("run ffmpeg: {e}"))?;
+    let status = cmd.status().map_err(|e| format!("run ffmpeg: {e}"))?;
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("ffmpeg could not decode {}", path.display()));
@@ -437,9 +439,7 @@ fn run_ffmpeg(
     }
     cmd.arg(dest);
     hidden(&mut cmd);
-    let output = cmd
-        .output()
-        .map_err(|e| format!("run ffmpeg: {e}"))?;
+    let output = cmd.output().map_err(|e| format!("run ffmpeg: {e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         let err = err.trim();
@@ -480,11 +480,15 @@ mod tests {
     fn a_track_title_cannot_break_the_temporary_file_name() {
         let path = Path::new("Z:/music/01 - 小城故事.dff");
         let name = super::temp_wav_name(1234, "小城故事? : / * <song>", path);
-        assert!(!name.contains(['?', ':', '/', '*', '<', '>', '"', '|', '\\']), "{name}");
+        assert!(
+            !name.contains(['?', ':', '/', '*', '<', '>', '"', '|', '\\']),
+            "{name}"
+        );
         assert!(name.starts_with("sacd-1234-"), "{name}");
         assert!(name.ends_with(".wav"), "{name}");
         // Two tracks with the same title still get different files.
-        let other = super::temp_wav_name(1234, "小城故事? : / * <song>", Path::new("Z:/music/02.dff"));
+        let other =
+            super::temp_wav_name(1234, "小城故事? : / * <song>", Path::new("Z:/music/02.dff"));
         assert_ne!(name, other);
     }
 

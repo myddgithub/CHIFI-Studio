@@ -6,7 +6,7 @@
 #   ./packaging/pack-macos.sh --skip-build
 #
 # Upload to existing Release (e.g. 0.2.7):
-#   ./packaging/release-local.sh hifi-player-v0.2.7
+#   ./packaging/release-local.sh chifi-studio-v0.6.7
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -88,7 +88,10 @@ make_icns() {
 
 package_one() {
   local target="$1" zip_name="$2" arch_label="$3"
-  local bin="target/${target}/release/hifi_player"
+  local bin="target/${target}/release/chifi_studio"
+  if [[ ! -f "$bin" && -f "target/${target}/release/hifi_player" ]]; then
+    bin="target/${target}/release/hifi_player"
+  fi
   if [[ ! -f "$bin" ]]; then
     echo "missing $bin" >&2
     return 1
@@ -138,7 +141,7 @@ CHIFI Studio v${ver} (macOS ${arch_label})
 资料库仍在：~/Library/Application Support/HiFiPlayer/
 详见 使用说明.txt 与 CHANGELOG.txt。
 本机打包：./packaging/pack-macos.sh
-上传：./packaging/release-local.sh hifi-player-v${ver}
+上传：./packaging/release-local.sh chifi-studio-v${ver}
 EOF
   ( cd dist && ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip" )
   echo "==> OK  dist/${zip_name}.zip"

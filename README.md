@@ -1,8 +1,8 @@
 # CHIFI Studio
 
-CHIFI Studio is a desktop HiFi listening and score studio (Rust + egui), version **0.6.6**. It plays local music, keeps a library, converts audio, separates vocals, draws a staff pitch band, and can force-align lyrics onto that staff.
+CHIFI Studio is a desktop HiFi listening and score studio (Rust + egui), version **0.6.7**. It plays local music, keeps a library, converts audio, separates vocals, draws a staff pitch band, and can force-align lyrics onto that staff.
 
-- Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit (a prebuilt ASIO zip is attached to each release; building it yourself with the Steinberg ASIO SDK is also supported). How to build that ASIO exe on a local Windows PC, and how to use it on another PC: [ASIO-1bit.md](ASIO-1bit.md).
+- Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit. Releases do not include an ASIO build. The repository does not contain the Steinberg ASIO SDK. To use ASIO, obtain the SDK from Steinberg yourself, build locally, and follow Steinberg's ASIO SDK agreement. Local build notes: [ASIO-1bit.md](ASIO-1bit.md).
 - macOS: CoreAudio shared output. DSD is converted to PCM.
 
 The library folder stays `HiFiPlayer` (`%APPDATA%\HiFiPlayer` on Windows, `~/Library/Application Support/HiFiPlayer` on macOS), so an existing CHIFI Player library keeps loading.
@@ -39,9 +39,9 @@ Details: `构建说明.txt`. macOS pack and upload steps: `HANDOFF-MACOS.md`.
 
 ## Release
 
-Ordinary pushes do not build. Pushing a `hifi-player-v*` tag runs “CHIFI Studio Build” and publishes the GitHub Release: Windows, Windows ASIO, macOS arm64, and macOS Intel. That uses this public repo’s Actions minutes.
+Ordinary pushes do not build. Pushing a `chifi-studio-v*` tag runs “CHIFI Studio Build” and publishes the GitHub Release: Windows, macOS arm64, and macOS Intel. That uses this public repo’s Actions minutes. Older `hifi-player-v*` tags still start the same build. The release does not include an ASIO zip.
 
-- **This machine**: `gh auth login`, then `./packaging/release-local.sh` or `.\packaging\release-local.ps1`. That tags `hifi-player-v<version>` and uploads `dist/CHIFI-*.zip`. Pushing that tag also starts the Actions build above.
+- **This machine**: `gh auth login`, then `./packaging/release-local.sh` or `.\packaging\release-local.ps1`. That tags `chifi-studio-v<version>` and uploads `dist/CHIFI-*.zip`, skipping any `*-asio.zip`. Pushing that tag also starts the Actions build above. The Cargo package and the built binary are `chifi_studio`; the zip still contains `CHIFI Studio`.
 - **Actions, without a new tag**: GitHub → Actions → “CHIFI Studio Build” → Run workflow. Leave “Also publish GitHub Release” off to only keep build artifacts. Turn it on to publish the zips.
 
 License: MIT (`Cargo.toml`).

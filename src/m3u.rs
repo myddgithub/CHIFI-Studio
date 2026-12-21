@@ -145,9 +145,7 @@ fn is_remote_url(raw: &str) -> bool {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return false;
     };
-    !scheme.is_empty()
-        && scheme.chars().all(|c| c.is_ascii_alphabetic())
-        && !rest.is_empty()
+    !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic()) && !rest.is_empty()
 }
 
 fn file_url_to_path(raw: &str) -> Option<PathBuf> {
@@ -226,7 +224,9 @@ fn clean_label(raw: &str) -> String {
 
 fn decode_utf16(bytes: &[u8], little: bool) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| {
             if little {
                 u16::from_le_bytes([c[0], c[1]])
@@ -336,10 +336,7 @@ file:///D:/Music/a%20b.flac
             Path::new(r"D:\lists").join("quoted/song.flac").as_path()
         ));
         if cfg!(windows) {
-            assert!(same_path(
-                &parsed.paths[1],
-                Path::new(r"D:\Music\a b.flac")
-            ));
+            assert!(same_path(&parsed.paths[1], Path::new(r"D:\Music\a b.flac")));
         }
     }
 
@@ -421,9 +418,7 @@ file:///D:/Music/a%20b.flac
             return;
         }
         // 测试.flac in GBK.
-        let bytes = [
-            0xB2, 0xE2, 0xCA, 0xD4, b'.', b'f', b'l', b'a', b'c',
-        ];
+        let bytes = [0xB2, 0xE2, 0xCA, 0xD4, b'.', b'f', b'l', b'a', b'c'];
         assert_eq!(decode_playlist_bytes(&bytes, false), "测试.flac");
     }
 }

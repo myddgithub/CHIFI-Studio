@@ -142,7 +142,12 @@ pub fn env_ready() -> bool {
 }
 
 fn demucs_installed(venv: &Path) -> bool {
-    if venv.join("Lib").join("site-packages").join("demucs").is_dir() {
+    if venv
+        .join("Lib")
+        .join("site-packages")
+        .join("demucs")
+        .is_dir()
+    {
         return true;
     }
     if let Ok(entries) = fs::read_dir(venv.join("lib")) {
@@ -557,9 +562,7 @@ pub(crate) fn run_child<E: Send + 'static>(
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动安装命令: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("无法启动安装命令: {e}"))?;
     if let Some(out) = child.stdout.take() {
         let tx = tx.clone();
         std::thread::spawn(move || pump_lines(out, tx, line));
@@ -727,7 +730,13 @@ pub fn track_key(path: &Path) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "track".into())
         .chars()
-        .map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .take(48)
         .collect();
     format!("{name}-{:08x}", (h.finish() & 0xffff_ffff) as u32)
@@ -742,9 +751,7 @@ pub fn cue_source_path(
     start_secs: f64,
     end_secs: Option<f64>,
 ) -> PathBuf {
-    let cue = cue_path
-        .map(crate::m3u::path_key)
-        .unwrap_or_default();
+    let cue = cue_path.map(crate::m3u::path_key).unwrap_or_default();
     let end = end_secs
         .map(|end| format!("{end:.3}"))
         .unwrap_or_else(|| "end".into());
@@ -771,10 +778,7 @@ pub fn find_stems(path: &Path, sidecar: bool) -> Option<StemSet> {
         return Some(set);
     }
     let virtual_source = path.to_string_lossy();
-    if !sidecar
-        || virtual_source.contains(CUE_MARK)
-        || virtual_source.contains("|SACD|")
-    {
+    if !sidecar || virtual_source.contains(CUE_MARK) || virtual_source.contains("|SACD|") {
         return None;
     }
     let parent = path.parent()?;
@@ -1273,7 +1277,7 @@ fn run_job(
     let mut child = cmd.spawn().map_err(|e| {
         format!(
             "cannot start {}: {e}\n\
-             Install Demucs (`pip install -U demucs`) or set the command template.",
+             Install Demucs (`pip install \"demucs>=4.0.1,<5\"`) or set the command template.",
             program.to_string_lossy()
         )
     })?;
@@ -1313,7 +1317,10 @@ fn run_job(
             if !status.success() {
                 let tail = log_tail(log_path, 2);
                 return Err(if tail.is_empty() {
-                    format!("separation failed (exit {status}); see {}", log_path.display())
+                    format!(
+                        "separation failed (exit {status}); see {}",
+                        log_path.display()
+                    )
                 } else {
                     format!("separation failed (exit {status}): {tail}")
                 });
@@ -1439,7 +1446,10 @@ fn collect_stems(work: &Path, dest: &Path) -> Result<StemSet, String> {
                 stack.push(path);
                 continue;
             }
-            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+            let Some(stem) = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            else {
                 continue;
             };
             let ext = path
@@ -1457,9 +1467,7 @@ fn collect_stems(work: &Path, dest: &Path) -> Result<StemSet, String> {
         }
     }
 
-    let vocals = vocals
-        .map(|p| copy_into(&p, dest, "vocals"))
-        .transpose()?;
+    let vocals = vocals.map(|p| copy_into(&p, dest, "vocals")).transpose()?;
     let instrumental = instrumental
         .map(|p| copy_into(&p, dest, "instrumental"))
         .transpose()?;
@@ -1535,7 +1543,7 @@ impl HighPass {
     fn new(sr: f32, f0: f32) -> Self {
         let w = 2.0 * std::f32::consts::PI * f0.clamp(100.0, sr * 0.45) / sr;
         let (sin_w, cos_w) = w.sin_cos();
-        let alpha = sin_w / (2.0 * 0.707_106_78);
+        let alpha = sin_w / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
         let a0 = 1.0 + alpha;
         Self {
             b0: (1.0 + cos_w) / 2.0 / a0,
@@ -1574,16 +1582,14 @@ pub fn decode_range_44k(
     let start = start_secs.max(0.0);
     let end = end_secs.map(|end| end.max(start));
     if !is_dsd(source) {
-        if let Ok(mut stream) =
-            crate::engine::decoder::PcmStream::open(source, SR)
-        {
+        if let Ok(mut stream) = crate::engine::decoder::PcmStream::open(source, SR) {
             stream
                 .seek(start)
                 .map_err(|e| format!("seek {}: {e:#}", source.display()))?;
             let target = end.map(|end| ((end - start).max(0.0) * SR as f64).round() as usize);
             let mut samples = Vec::new();
             let mut decoded_frames = 0usize;
-            while target.map_or(true, |target| decoded_frames < target) {
+            while target.is_none_or(|target| decoded_frames < target) {
                 let want = target
                     .map(|target| (target - decoded_frames).min(8192))
                     .unwrap_or(8192);
@@ -1674,10 +1680,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "chifi-sep-test-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("chifi-sep-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1804,15 +1807,30 @@ mod tests {
     fn environment_variables_in_the_template_still_expand() {
         std::env::set_var("CHIFI_SEP_TEST_DIR", "C:/tools dir");
         #[cfg(windows)]
-        let got = argv("%CHIFI_SEP_TEST_DIR%/run.exe 50% %NO_SUCH_VAR_X% {in}", "a", "b");
+        let got = argv(
+            "%CHIFI_SEP_TEST_DIR%/run.exe 50% %NO_SUCH_VAR_X% {in}",
+            "a",
+            "b",
+        );
         #[cfg(not(windows))]
-        let got = argv("$CHIFI_SEP_TEST_DIR/run.exe 50% ${NO_SUCH_VAR_X} {in}", "a", "b");
+        let got = argv(
+            "$CHIFI_SEP_TEST_DIR/run.exe 50% ${NO_SUCH_VAR_X} {in}",
+            "a",
+            "b",
+        );
         assert_eq!(got[0], "C:/tools dir/run.exe");
         assert_eq!(got[1], "50%");
-        assert!(got[2].contains("NO_SUCH_VAR_X"), "unknown names stay as written");
+        assert!(
+            got[2].contains("NO_SUCH_VAR_X"),
+            "unknown names stay as written"
+        );
         assert_eq!(got[3], "a");
         // A variable-looking file name is not expanded.
-        let got = argv("tool {in}", "C:/%CHIFI_SEP_TEST_DIR%/$CHIFI_SEP_TEST_DIR.flac", "b");
+        let got = argv(
+            "tool {in}",
+            "C:/%CHIFI_SEP_TEST_DIR%/$CHIFI_SEP_TEST_DIR.flac",
+            "b",
+        );
         assert_eq!(got[1], "C:/%CHIFI_SEP_TEST_DIR%/$CHIFI_SEP_TEST_DIR.flac");
     }
 
@@ -1926,7 +1944,9 @@ mod tests {
         let got = argv("\"C:/Program Files/py/python.exe\" -m x {in}", "a", "b");
         assert_eq!(got[0], "C:/Program Files/py/python.exe");
         assert_eq!(
-            display_command(&command_argv("p \"a b\" c", Path::new("i"), Path::new("o"), "m").unwrap()),
+            display_command(
+                &command_argv("p \"a b\" c", Path::new("i"), Path::new("o"), "m").unwrap()
+            ),
             "p \"a b\" c"
         );
     }

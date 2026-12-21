@@ -20,8 +20,15 @@ use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CastTarget {
-    Upnp { name: String, location: String },
-    Chromecast { name: String, host: String, port: u16 },
+    Upnp {
+        name: String,
+        location: String,
+    },
+    Chromecast {
+        name: String,
+        host: String,
+        port: u16,
+    },
 }
 
 impl CastTarget {
@@ -283,8 +290,8 @@ fn serve_file(path: &Path, toward: &str) -> Result<FileHost> {
     // Bound to the address this machine uses toward the renderer: nothing
     // else on the network can reach the port.
     let ip = lan_ipv4_toward(toward);
-    let listener = TcpListener::bind((ip.as_str(), 0))
-        .with_context(|| format!("bind file host on {ip}"))?;
+    let listener =
+        TcpListener::bind((ip.as_str(), 0)).with_context(|| format!("bind file host on {ip}"))?;
     listener.set_nonblocking(true).ok();
     let port = listener.local_addr().context("file host port")?.port();
     let token = new_token();
@@ -357,11 +364,14 @@ fn serve_one(
     let target = parts.next().unwrap_or("");
     let want = format!("/{token}");
     if target.split('?').next().unwrap_or("") != want {
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Ok(());
     }
     if method != "GET" && method != "HEAD" {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
         return Ok(());
     }
     let mut file = File::open(path)?;
@@ -385,11 +395,17 @@ fn serve_one(
         }
     }
     if len == 0 || start > end || start >= len {
-        let _ = stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
         return Ok(());
     }
     let count = end - start + 1;
-    let status = if partial { "206 Partial Content" } else { "200 OK" };
+    let status = if partial {
+        "206 Partial Content"
+    } else {
+        "200 OK"
+    };
     let mut head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {count}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n"
     );
@@ -589,7 +605,9 @@ pub fn start(target: &CastTarget, path: &Path) -> Result<CastSession> {
         .unwrap_or_else(|| "track".into());
     let mime = audio_mime(path);
     let toward = match target {
-        CastTarget::Upnp { location, .. } => host_from_url(location).unwrap_or_else(|| "127.0.0.1".into()),
+        CastTarget::Upnp { location, .. } => {
+            host_from_url(location).unwrap_or_else(|| "127.0.0.1".into())
+        }
         CastTarget::Chromecast { host, .. } => host.clone(),
     };
     let host = serve_file(path, &toward)?;
@@ -635,7 +653,10 @@ pub fn start(target: &CastTarget, path: &Path) -> Result<CastSession> {
 fn host_from_url(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let hostport = rest.split('/').next()?;
-    let host = hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(hostport);
+    let host = hostport
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(hostport);
     let host = host.trim_matches(['[', ']']);
     if host.is_empty() {
         None
@@ -665,7 +686,10 @@ pub fn discover_chromecast(timeout: Duration) -> Result<Vec<ChromecastDevice>> {
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
                 for dev in parse_mdns_cast(&buf[..n]) {
-                    if !found.iter().any(|d| d.host == dev.host && d.port == dev.port) {
+                    if !found
+                        .iter()
+                        .any(|d| d.host == dev.host && d.port == dev.port)
+                    {
                         found.push(dev);
                     }
                 }
@@ -801,7 +825,10 @@ pub fn parse_mdns_cast(packet: &[u8]) -> Vec<ChromecastDevice> {
         } else {
             key.trim_end_matches('.').to_string()
         };
-        if !out.iter().any(|d: &ChromecastDevice| d.host == host && d.port == port) {
+        if !out
+            .iter()
+            .any(|d: &ChromecastDevice| d.host == host && d.port == port)
+        {
             out.push(ChromecastDevice { name, host, port });
         }
     }
@@ -858,7 +885,11 @@ fn read_dns_name(packet: &[u8], mut off: usize) -> Option<(String, usize)> {
         if off + len as usize > packet.len() {
             return None;
         }
-        labels.push(std::str::from_utf8(&packet[off..off + len as usize]).ok()?.to_string());
+        labels.push(
+            std::str::from_utf8(&packet[off..off + len as usize])
+                .ok()?
+                .to_string(),
+        );
         off += len as usize;
         if !jumped {
             end = off;
@@ -901,7 +932,7 @@ fn proto_varint(mut v: u64, out: &mut Vec<u8>) {
 }
 
 fn proto_varint_field(field: u32, v: u64, out: &mut Vec<u8>) {
-    proto_varint(((field as u64) << 3) | 0, out);
+    proto_varint((field as u64) << 3, out);
     proto_varint(v, out);
 }
 
@@ -924,7 +955,7 @@ pub fn decode_cast_payload(frame: &[u8]) -> Option<(String, String)> {
     let mut namespace = String::new();
     let mut payload = String::new();
     while off < end {
-        let (key, next) = read_varint(&frame, off)?;
+        let (key, next) = read_varint(frame, off)?;
         off = next;
         let field = key >> 3;
         let wire = key & 7;
@@ -938,7 +969,9 @@ pub fn decode_cast_payload(frame: &[u8]) -> Option<(String, String)> {
             if off + n > end {
                 return None;
             }
-            let text = std::str::from_utf8(&frame[off..off + n]).unwrap_or("").to_string();
+            let text = std::str::from_utf8(&frame[off..off + n])
+                .unwrap_or("")
+                .to_string();
             off += n;
             if field == 4 {
                 namespace = text;
@@ -972,7 +1005,13 @@ fn read_varint(buf: &[u8], mut off: usize) -> Option<(u64, usize)> {
 
 fn chromecast_load(host: &str, port: u16, url: &str, mime: &str) -> Result<()> {
     let mut io = cast_connect(host, port)?;
-    cast_write(&mut io, "sender-0", "receiver-0", NS_CONN, r#"{"type":"CONNECT","origin":{}}"#)?;
+    cast_write(
+        &mut io,
+        "sender-0",
+        "receiver-0",
+        NS_CONN,
+        r#"{"type":"CONNECT","origin":{}}"#,
+    )?;
     let first = cast_read(&mut io, Duration::from_secs(3))?;
     if first.0.contains("deviceauth") || first.0 == NS_AUTH {
         bail!("Chromecast 要求设备认证，这一版改在本机播放");
@@ -1012,7 +1051,13 @@ fn chromecast_load(host: &str, port: u16, url: &str, mime: &str) -> Result<()> {
 
 fn chromecast_stop(host: &str, port: u16) -> Result<()> {
     let mut io = cast_connect(host, port)?;
-    cast_write(&mut io, "sender-0", "receiver-0", NS_CONN, r#"{"type":"CONNECT","origin":{}}"#)?;
+    cast_write(
+        &mut io,
+        "sender-0",
+        "receiver-0",
+        NS_CONN,
+        r#"{"type":"CONNECT","origin":{}}"#,
+    )?;
     let _ = cast_read(&mut io, Duration::from_secs(2));
     cast_write(
         &mut io,
@@ -1062,8 +1107,8 @@ fn cast_connect(host: &str, port: u16) -> Result<CastIo> {
         .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| anyhow!("Chromecast 主机名无效"))?;
-    let conn = rustls::ClientConnection::new(Arc::new(config), name)
-        .map_err(|e| anyhow!("TLS：{e}"))?;
+    let conn =
+        rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| anyhow!("TLS：{e}"))?;
     Ok(CastIo {
         stream: rustls::StreamOwned::new(conn, tcp),
     })
@@ -1238,11 +1283,7 @@ mod tests {
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
         // Not a counter: two names differ in more than their last digit.
-        let differing = a
-            .chars()
-            .zip(b.chars())
-            .filter(|(x, y)| x != y)
-            .count();
+        let differing = a.chars().zip(b.chars()).filter(|(x, y)| x != y).count();
         assert!(differing > 2, "{a} / {b}");
     }
 
@@ -1269,7 +1310,7 @@ mod tests {
         use std::io::Write as _;
         write!(first, "GET /{token} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         let mut head = [0u8; 128];
-        first.read(&mut head).unwrap();
+        let _ = first.read(&mut head).unwrap();
 
         let second = TcpStream::connect(&addr).unwrap();
         second

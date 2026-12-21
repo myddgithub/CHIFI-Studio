@@ -440,12 +440,11 @@ fn read_sacd_interleaved(
         .clamp(track_first, track_end.saturating_sub(1));
     let expect = usize::from(channels) * FRAME_BYTES_PER_CHANNEL;
     let read_result = (|| -> Result<()> {
-        let mut batch = Vec::new();
-        batch.reserve(256 * 1024);
-        let mut frames = disc
+        let mut batch = Vec::with_capacity(256 * 1024);
+        let frames = disc
             .range_audio(slot, first, track_end)
             .map_err(|e| anyhow!("SACD range_audio: {e}"))?;
-        while let Some(fr) = frames.next() {
+        for fr in frames {
             if stop.load(Ordering::SeqCst) {
                 return Ok(());
             }
@@ -955,8 +954,7 @@ fn read_dff_from(
         info.data_start + (offset * channels) as u64,
     ))?;
 
-    let mut batch = Vec::new();
-    batch.reserve(256 * 1024);
+    let mut batch = Vec::with_capacity(256 * 1024);
     while frames_left > 0 {
         if stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -1041,8 +1039,7 @@ fn read_dsf_from(
         .total_per_channel
         .saturating_sub(first_block * info.block_size);
     let mut skip = skip_within;
-    let mut batch = Vec::new();
-    batch.reserve(256 * 1024);
+    let mut batch = Vec::with_capacity(256 * 1024);
     while remaining > 0 {
         if stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -2045,7 +2042,7 @@ impl NativeDsdSession {
             let reader_stop = Arc::new(AtomicBool::new(false));
             let done = Arc::new(AtomicBool::new(false));
             let wave = self.attach_wave(duration, 0.0);
-            let reader_join = match spawn_sacd_reader(
+            let reader_join = spawn_sacd_reader(
                 iso.clone(),
                 area_slot,
                 track_no,
@@ -2055,10 +2052,7 @@ impl NativeDsdSession {
                 reader_stop.clone(),
                 done.clone(),
                 Some(wave),
-            ) {
-                Ok(join) => join,
-                Err(e) => return Err(e),
-            };
+            )?;
             self.reader_done = done;
             (rx, reader_stop, reader_join)
         };
@@ -2310,7 +2304,7 @@ pub fn try_start_native_dsd(
     if release_endpoint {
         free_endpoint_for_asio(endpoint);
     }
-    let handle = match open_asio(
+    let handle = open_asio(
         driver_hint,
         track.dsd_rate,
         track.channels as i32,
@@ -2320,10 +2314,7 @@ pub fn try_start_native_dsd(
                 + (f64::from(track.dsd_rate) / 8.0 * START_LEAD_SECS) as usize,
             read_ahead_secs_for(path),
         ),
-    ) {
-        Ok(handle) => handle,
-        Err(e) => return Err(e),
-    };
+    )?;
     let mut queued = leading_silence(track.dsd_rate, START_LEAD_SECS);
     queued.extend_from_slice(&track.bytes);
     engine_log(&format!("ASIO native lead-in {START_LEAD_SECS:.1}s"));
@@ -2524,7 +2515,7 @@ fn decode_wave_cache(bytes: &[u8], bins: usize) -> Option<Vec<WavePoint>> {
         return None;
     }
     let mut out = Vec::with_capacity(bins);
-    for c in bytes.chunks_exact(8) {
+    for c in bytes.as_chunks::<8>().0 {
         out.push(WavePoint {
             l: f32::from_le_bytes(c[0..4].try_into().unwrap()),
             r: f32::from_le_bytes(c[4..8].try_into().unwrap()),
@@ -2647,7 +2638,7 @@ fn sacd_waveform_progressive(
     let mut frames = disc
         .range_audio(slot, track_first, track_end)
         .map_err(|e| anyhow!("SACD range_audio: {e}"))?;
-    while let Some(fr) = frames.next() {
+    for fr in frames.by_ref() {
         if stop.load(Ordering::SeqCst) {
             return Ok(Vec::new());
         }
@@ -2667,7 +2658,7 @@ fn sacd_waveform_progressive(
         b.l = b.l.max((peak[0] * 2.2).min(1.0));
         b.r = b.r.max((peak[1] * 2.2).min(1.0));
         idx += 1;
-        if idx % 16 == 0 {
+        if idx.is_multiple_of(16) {
             publish(&acc);
         }
     }

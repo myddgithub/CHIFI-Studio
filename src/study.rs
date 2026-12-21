@@ -89,7 +89,11 @@ pub fn build_study(title: &str, score: &ScoreFile, align: &AlignFile) -> StudyFi
     }
 }
 
-fn fuse_syllable(score: &ScoreFile, align: &AlignFile, syllable: &AlignedSyllable) -> StudySyllable {
+fn fuse_syllable(
+    score: &ScoreFile,
+    align: &AlignFile,
+    syllable: &AlignedSyllable,
+) -> StudySyllable {
     let (start, end) = align.syllable_time(syllable);
     let (pitch_start, pitch_end) = voiced_span(syllable, start, end);
     let matches = match_notes(score, start, end);
@@ -312,11 +316,11 @@ fn fill_cross_syllable(syllables: &mut [StudySyllable]) {
             (Some(a), Some(b)) => Some(format!("{a}-{b}")),
             _ => None,
         };
-        syllables[i].melody_interval_st = match (syllables[i - 1].primary_midi, syllables[i].primary_midi)
-        {
-            (Some(a), Some(b)) => Some(b - a),
-            _ => None,
-        };
+        syllables[i].melody_interval_st =
+            match (syllables[i - 1].primary_midi, syllables[i].primary_midi) {
+                (Some(a), Some(b)) => Some(b - a),
+                _ => None,
+            };
         syllables[i].melody_dir = syllables[i].melody_interval_st.map(|delta| {
             if delta > 0 {
                 "up".into()
@@ -445,13 +449,9 @@ pub fn write_textgrid(path: &Path, study: &StudyFile, score: &ScoreFile) -> Resu
         .syllables
         .iter()
         .flat_map(|row| {
-            row.phones.iter().map(|phone| {
-                (
-                    phone.start_secs,
-                    phone.end_secs,
-                    phone.label.clone(),
-                )
-            })
+            row.phones
+                .iter()
+                .map(|phone| (phone.start_secs, phone.end_secs, phone.label.clone()))
         })
         .collect();
     let phone_tier = align::cover_intervals(xmax, &phones);

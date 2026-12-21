@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::album_meta::{self, AlbumHit};
+use crate::align::{self, AlignFile};
 use crate::cover;
 use crate::cue;
 use crate::engine::dsp::{DspSettings, ReplayGainMode, EQ_BANDS, EQ_FREQS};
@@ -12,17 +14,15 @@ use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::fonts::{self, FontLoadRx};
 use crate::i18n::{Lang, Tr};
 use crate::library::{search_text, FolderNode, Library};
-use crate::m3u;
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
+use crate::m3u;
 use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, SpecRangePersist, VizModePersist};
-use crate::album_meta::{self, AlbumHit};
-use crate::align::{self, AlignFile};
+use crate::queue::{CueQueueItem, PlayQueue, QueueItem, SleepPlan};
 use crate::score::{self, ScoreFile};
 use crate::score_export::{self, StaffExport};
-use crate::study;
-use crate::queue::{CueQueueItem, PlayQueue, QueueItem, SleepPlan};
 use crate::separate::{self, SepSettings, StemKind, StemSet};
+use crate::study;
 use crate::theme::{self, ThemeId};
 
 mod dialogs;
@@ -72,8 +72,8 @@ const VOICE_PRESETS: [VoicePreset; 6] = [
         window_ms: 35.0,
         min_conf: 0.25,
         jump_semitones: 6.0,
-        staff_min_hz: 82.41,   // E2
-        staff_max_hz: 659.26,  // E5
+        staff_min_hz: 82.41,  // E2
+        staff_max_hz: 659.26, // E5
     },
     VoicePreset {
         key: "pitch_preset_female",
@@ -127,7 +127,12 @@ const VOICE_PRESETS: [VoicePreset; 6] = [
     },
 ];
 
-fn preset_staff_bounds(f0_min: f32, f0_max: f32, window_ms: f32, min_conf: f32) -> Option<(f32, f32)> {
+fn preset_staff_bounds(
+    f0_min: f32,
+    f0_max: f32,
+    window_ms: f32,
+    min_conf: f32,
+) -> Option<(f32, f32)> {
     VOICE_PRESETS
         .iter()
         .find(|p| {
@@ -205,9 +210,14 @@ enum LibFilter {
     Favorites,
     Folder(PathBuf),
     /// Session M3U order. Not saved in library.json — `sort_tracks` would drop it.
-    Playlist { name: String, paths: Vec<PathBuf> },
+    Playlist {
+        name: String,
+        paths: Vec<PathBuf>,
+    },
     /// Session CUE. Track ranges live in `HiFiApp::cue`, not in the library.
-    Cue { name: String },
+    Cue {
+        name: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,7 +292,8 @@ pub struct HiFiApp {
     album_meta_selected: Option<usize>,
     album_meta_status: String,
     album_meta_search_rx: Option<mpsc::Receiver<Result<Vec<AlbumHit>, String>>>,
-    album_meta_tracks_rx: Option<mpsc::Receiver<Result<(usize, Vec<album_meta::AlbumTrackMeta>), String>>>,
+    album_meta_tracks_rx:
+        Option<mpsc::Receiver<Result<(usize, Vec<album_meta::AlbumTrackMeta>), String>>>,
     album_meta_apply_rx: Option<mpsc::Receiver<Result<album_meta::ApplyReport, String>>>,
     last_snap_path: Option<PathBuf>,
     /// Previous-frame gapless_armed — falling edge re-primes after a seamless swap.
@@ -598,7 +609,13 @@ pub struct HiFiApp {
     upnp_scanning: bool,
     upnp_rx: Option<
         mpsc::Receiver<
-            Result<(Vec<crate::network::UpnpDevice>, Vec<crate::cast::ChromecastDevice>), String>,
+            Result<
+                (
+                    Vec<crate::network::UpnpDevice>,
+                    Vec<crate::cast::ChromecastDevice>,
+                ),
+                String,
+            >,
         >,
     >,
     upnp_cd: Option<crate::network::ContentDirectory>,
@@ -631,7 +648,6 @@ enum UpnpBrowseMsg {
 
 impl HiFiApp {
     pub fn new(engine: PlaybackEngine, font_name: Option<String>) -> Self {
-
         let saved = persist::load();
         let lang = saved
             .as_ref()
@@ -650,10 +666,7 @@ impl HiFiApp {
             .unwrap_or_default();
         let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(true);
         let direct = saved.as_ref().map(|s| s.direct).unwrap_or(false);
-        let spec_range = saved
-            .as_ref()
-            .map(|s| s.spec_range)
-            .unwrap_or_default();
+        let spec_range = saved.as_ref().map(|s| s.spec_range).unwrap_or_default();
         let staff_notes = saved.as_ref().map(|s| s.staff_notes).unwrap_or(false);
         let staff_vibrato_level = saved
             .as_ref()
@@ -673,10 +686,7 @@ impl HiFiApp {
             })
             .unwrap_or(0);
         let staff_jianpu = saved.as_ref().map(|s| s.staff_jianpu).unwrap_or(false);
-        let legacy_cols = saved
-            .as_ref()
-            .map(|s| s.score_export_cols)
-            .unwrap_or(2);
+        let legacy_cols = saved.as_ref().map(|s| s.score_export_cols).unwrap_or(2);
         let score_export_secs = score_export::clamp_row_secs(
             saved
                 .as_ref()
@@ -684,10 +694,7 @@ impl HiFiApp {
                 .unwrap_or_else(|| score_export::row_secs_from_frames(legacy_cols)),
         );
         let score_export_height = score_export::clamp_row_height(
-            saved
-                .as_ref()
-                .map(|s| s.score_export_height)
-                .unwrap_or(100),
+            saved.as_ref().map(|s| s.score_export_height).unwrap_or(100),
         );
         let score_export_font = saved
             .as_ref()
@@ -717,10 +724,7 @@ impl HiFiApp {
             .unwrap_or(staff_ledger)
             .clamp(0, 4);
         let staff_lyrics = saved.as_ref().map(|s| s.staff_lyrics).unwrap_or(true);
-        let staff_pinyin_tone = saved
-            .as_ref()
-            .map(|s| s.staff_pinyin_tone)
-            .unwrap_or(false);
+        let staff_pinyin_tone = saved.as_ref().map(|s| s.staff_pinyin_tone).unwrap_or(false);
         let mut aligner = saved
             .as_ref()
             .map(|s| s.aligner.clone())
@@ -837,10 +841,7 @@ impl HiFiApp {
             .as_ref()
             .map(|s| s.cache_limit_gb)
             .unwrap_or(crate::cache::DEFAULT_LIMIT_GB);
-        let online = saved
-            .as_ref()
-            .map(|s| s.online.clone())
-            .unwrap_or_default();
+        let online = saved.as_ref().map(|s| s.online.clone()).unwrap_or_default();
         #[allow(unused_mut)]
         let (
             mut library,
@@ -1407,7 +1408,8 @@ impl HiFiApp {
             staff_max_hz: self.staff_max_hz,
             staff_notes: self.staff_notes,
             staff_vibrato: self.staff_vibrato_level >= 1,
-            staff_vibrato_strong: self.staff_vibrato_level >= crate::score::VibratoStrength::MAX_LEVEL,
+            staff_vibrato_strong: self.staff_vibrato_level
+                >= crate::score::VibratoStrength::MAX_LEVEL,
             staff_vibrato_level: Some(
                 self.staff_vibrato_level
                     .min(crate::score::VibratoStrength::MAX_LEVEL),
@@ -1469,8 +1471,7 @@ impl HiFiApp {
             if let Some(persist_path) = persist_path {
                 self.last_track_path = Some(persist_path);
             }
-            self.last_position_secs =
-                self.base_position_for(path, snap.position_secs);
+            self.last_position_secs = self.base_position_for(path, snap.position_secs);
         }
         let state = self.capture_state();
         if let Err(e) = persist::save(&state) {
@@ -1559,10 +1560,12 @@ impl HiFiApp {
         self.library_dirty_since = None;
         self.library_save_after = None;
         let (tx, rx) = mpsc::channel();
-        match std::thread::Builder::new().name("hifi-save".into()).spawn(move || {
-            let result = persist::save(&state).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(result);
-        }) {
+        match std::thread::Builder::new()
+            .name("hifi-save".into())
+            .spawn(move || {
+                let result = persist::save(&state).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(result);
+            }) {
             Ok(_) => self.library_save_rx = Some(rx),
             Err(e) => {
                 eprintln!("persist thread failed: {e}");
@@ -1840,9 +1843,9 @@ impl HiFiApp {
         if let Some(rx) = self.album_meta_apply_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(report)) => {
-                    self.album_meta_status = self
-                        .tr()
-                        .tf2("album_meta_saved", report.playlist, report.tagged);
+                    self.album_meta_status =
+                        self.tr()
+                            .tf2("album_meta_saved", report.playlist, report.tagged);
                     self.status_line = self.album_meta_status.clone();
                     self.invalidate_list_view();
                     self.mark_persist();
@@ -1901,9 +1904,7 @@ impl HiFiApp {
             .tracks
             .iter()
             .enumerate()
-            .filter(|(_, track)| {
-                crate::library::folder_contains(Path::new(&track.folder), &folder)
-            })
+            .filter(|(_, track)| crate::library::folder_contains(Path::new(&track.folder), &folder))
             .map(|(idx, track)| (idx, track.path.clone(), track.title.clone()))
             .collect();
         if tracks.is_empty() {
@@ -2001,7 +2002,10 @@ impl HiFiApp {
         };
         self.lyrics_manual_title = title;
         self.lyrics_manual_artist = artist;
-        if !matches!(self.lyrics_manual_source, LyricsPick::Auto | LyricsPick::Online(_)) {
+        if !matches!(
+            self.lyrics_manual_source,
+            LyricsPick::Auto | LyricsPick::Online(_)
+        ) {
             self.lyrics_manual_source = LyricsPick::Auto;
         }
         self.lyrics_manual_open = true;
@@ -2013,23 +2017,21 @@ impl HiFiApp {
             self.lyrics_status = self.tr().t("lyrics_manual_need_title");
             return;
         }
-        let (mut query, local_path) = match (
-            self.lyrics_query.clone(),
-            self.lyrics_local_path.clone(),
-        ) {
-            (Some(query), Some(path)) => (query, path),
-            _ => {
-                let Some(track) = self
-                    .selected
-                    .and_then(|index| self.library.tracks.get(index))
-                    .cloned()
-                else {
-                    return;
-                };
-                let query = lyrics::LyricsQuery::from_track(&track);
-                (query, track.path.clone())
-            }
-        };
+        let (mut query, local_path) =
+            match (self.lyrics_query.clone(), self.lyrics_local_path.clone()) {
+                (Some(query), Some(path)) => (query, path),
+                _ => {
+                    let Some(track) = self
+                        .selected
+                        .and_then(|index| self.library.tracks.get(index))
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    let query = lyrics::LyricsQuery::from_track(&track);
+                    (query, track.path.clone())
+                }
+            };
         query.title = title;
         query.artist = self.lyrics_manual_artist.trim().to_string();
         let pick = match self.lyrics_manual_source {
@@ -2243,39 +2245,34 @@ impl HiFiApp {
         let Some(rx) = self.convert_rx.take() else {
             return;
         };
-        loop {
-            match rx.try_recv() {
-                Ok(ConvertMsg::Progress { done, total, title }) => {
-                    self.status_line = self
-                        .tr()
-                        .t("convert_busy")
-                        .replace("{0}", &(done + 1).to_string())
-                        .replace("{1}", &total.to_string())
-                        .replace("{2}", &title);
-                    self.convert_rx = Some(rx);
-                    return;
-                }
-                Ok(ConvertMsg::Finished {
-                    ok,
-                    failed,
-                    dir,
-                    error,
-                }) => {
-                    self.status_line = if failed == 0 {
-                        self.tr().tf2("convert_done", ok, dir.display())
-                    } else {
-                        self.tr()
-                            .tf2("convert_partial", ok, failed)
-                            .replace("{2}", &error)
-                    };
-                    return;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.convert_rx = Some(rx);
-                    return;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => return,
+        match rx.try_recv() {
+            Ok(ConvertMsg::Progress { done, total, title }) => {
+                self.status_line = self
+                    .tr()
+                    .t("convert_busy")
+                    .replace("{0}", &(done + 1).to_string())
+                    .replace("{1}", &total.to_string())
+                    .replace("{2}", &title);
+                self.convert_rx = Some(rx);
             }
+            Ok(ConvertMsg::Finished {
+                ok,
+                failed,
+                dir,
+                error,
+            }) => {
+                self.status_line = if failed == 0 {
+                    self.tr().tf2("convert_done", ok, dir.display())
+                } else {
+                    self.tr()
+                        .tf2("convert_partial", ok, failed)
+                        .replace("{2}", &error)
+                };
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.convert_rx = Some(rx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {}
         }
     }
 
@@ -2348,7 +2345,10 @@ impl HiFiApp {
         const PAIRS: &[(&str, &str)] = &[
             ("正在打开音频设备…", "Opening audio device…"),
             ("正在尝试 WASAPI 独占…", "Trying WASAPI exclusive…"),
-            ("正在按新设备采样率重解码…", "Re-decoding for the new device rate…"),
+            (
+                "正在按新设备采样率重解码…",
+                "Re-decoding for the new device rate…",
+            ),
             (
                 "已停止推送，下一首按新目标播放",
                 "Casting stopped; next track uses the new target",
@@ -2361,7 +2361,10 @@ impl HiFiApp {
                 "独占偏好已记下，下一首 PCM 生效",
                 "Exclusive preference saved; applies to the next PCM track",
             ),
-            ("下次播放优先 WASAPI 独占", "Next playback prefers WASAPI exclusive"),
+            (
+                "下次播放优先 WASAPI 独占",
+                "Next playback prefers WASAPI exclusive",
+            ),
             ("下次播放推送到 ", "Next playback casts to "),
             ("下次播放使用 ", "Next playback uses "),
             ("蓝牙音箱已连接：", "Bluetooth speaker connected: "),
@@ -2392,16 +2395,25 @@ impl HiFiApp {
             ("预转换下一曲", "pre-converting next track"),
             ("独占未打开（", "Exclusive unavailable ("),
             ("），改用共享 · ", "); shared · "),
-            ("播放中 · WASAPI Exclusive · ", "Playing · WASAPI Exclusive · "),
+            (
+                "播放中 · WASAPI Exclusive · ",
+                "Playing · WASAPI Exclusive · ",
+            ),
             ("播放中 · 共享模式 · ", "Playing · shared · "),
             ("播放中 · ", "Playing · "),
             ("未找到「", "\""),
             ("」，改用 ", "\" not found; using "),
             ("引擎线程崩溃: ", "Engine thread crashed: "),
-            ("引擎已停止，无法发送命令: ", "Engine stopped; cannot send command: "),
+            (
+                "引擎已停止，无法发送命令: ",
+                "Engine stopped; cannot send command: ",
+            ),
             ("音频设备打开失败: ", "Opening audio device failed: "),
             ("错误: ", "Error: "),
-            ("只支持 SACD 立体声或单声道（这一区是 ", "SACD stereo/mono only (this area has "),
+            (
+                "只支持 SACD 立体声或单声道（这一区是 ",
+                "SACD stereo/mono only (this area has ",
+            ),
             (" 声道）", " channels)"),
             ("▶ 发送播放: ", "▶ Playing: "),
             ("▶ 无效曲目索引 ", "▶ Invalid track index "),
@@ -2417,15 +2429,27 @@ impl HiFiApp {
                 "Native 1-bit supports uncompressed DSF, DFF and stereo SACD ISO only",
             ),
             ("这台设备没有 AVTransport", "This device has no AVTransport"),
-            ("AVTransport 没有 controlURL", "AVTransport has no controlURL"),
-            ("Chromecast 这一版不跳转", "Chromecast seeking is not supported yet"),
+            (
+                "AVTransport 没有 controlURL",
+                "AVTransport has no controlURL",
+            ),
+            (
+                "Chromecast 这一版不跳转",
+                "Chromecast seeking is not supported yet",
+            ),
             (
                 "Chromecast 要求设备认证，这一版改在本机播放",
                 "Chromecast requires authentication; playing locally",
             ),
-            ("Chromecast 没有返回媒体通道", "Chromecast returned no media channel"),
+            (
+                "Chromecast 没有返回媒体通道",
+                "Chromecast returned no media channel",
+            ),
             ("Chromecast 主机名无效", "Invalid Chromecast host name"),
-            ("无法解析 Chromecast 消息", "Could not decode the Chromecast message"),
+            (
+                "无法解析 Chromecast 消息",
+                "Could not decode the Chromecast message",
+            ),
             ("cast 消息过长", "Cast message too large"),
         ];
         let mut out = text.to_string();
@@ -2592,16 +2616,17 @@ impl HiFiApp {
                 self.upnp_browse_busy = false;
                 match msg {
                     UpnpBrowseMsg::Resolved { cd, entries } => {
-                        self.upnp_status =
-                            self.tr().tf("upnp_browse_ok", format!("{} ({})", cd.friendly_name, entries.len()));
+                        self.upnp_status = self.tr().tf(
+                            "upnp_browse_ok",
+                            format!("{} ({})", cd.friendly_name, entries.len()),
+                        );
                         self.upnp_cd = Some(cd);
                         self.upnp_browse_id = "0".into();
                         self.upnp_browse_stack.clear();
                         self.upnp_entries = entries;
                     }
                     UpnpBrowseMsg::Entries(entries) => {
-                        self.upnp_status =
-                            self.tr().tf("upnp_browse_ok", entries.len());
+                        self.upnp_status = self.tr().tf("upnp_browse_ok", entries.len());
                         self.upnp_entries = entries;
                     }
                     UpnpBrowseMsg::CachedPlay { path, title } => {
@@ -2742,11 +2767,7 @@ impl HiFiApp {
             // Probe when duration, bit-depth, ReplayGain, or embedded tags are
             // still unknown. SACD rows already carry their metadata from the ISO.
             let sacd = t.path.to_string_lossy().contains("|SACD|");
-            if t.duration_secs > 0.05
-                && t.bit_depth > 0
-                && t.rg_probed
-                && (t.tags_probed || sacd)
-            {
+            if t.duration_secs > 0.05 && t.bit_depth > 0 && t.rg_probed && (t.tags_probed || sacd) {
                 continue;
             }
             let path = t.path.clone();
@@ -2838,8 +2859,7 @@ impl HiFiApp {
                     self.engine.send(EngineCommand::Resume);
                 }
             } else {
-                self.engine
-                    .send(EngineCommand::LoadAndPlay(t.path.clone()));
+                self.engine.send(EngineCommand::LoadAndPlay(t.path.clone()));
             }
             // Defer gapless prime so LoadAndPlay is not followed by another full decode
             // in the same engine burst (keeps "click → sound" snappy).
@@ -2969,7 +2989,7 @@ impl HiFiApp {
 
     fn open_cue_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter(&self.tr().t("cue_filter"), &["cue"])
+            .add_filter(self.tr().t("cue_filter"), &["cue"])
             .pick_file()
         {
             self.open_cue_files(&[path]);
@@ -3132,12 +3152,7 @@ impl HiFiApp {
     }
 
     fn save_listening_profile(&mut self) {
-        let name: String = self
-            .profile_draft
-            .trim()
-            .chars()
-            .take(40)
-            .collect();
+        let name: String = self.profile_draft.trim().chars().take(40).collect();
         if name.is_empty() {
             self.status_line = self.tr().t("profile_need_name");
             return;
@@ -3164,12 +3179,7 @@ impl HiFiApp {
     }
 
     fn apply_listening_profile(&mut self, name: &str) {
-        let Some(profile) = self
-            .profiles
-            .iter()
-            .find(|p| p.name == name)
-            .cloned()
-        else {
+        let Some(profile) = self.profiles.iter().find(|p| p.name == name).cloned() else {
             return;
         };
         self.dsp = profile.dsp.clone();
@@ -3210,7 +3220,11 @@ impl HiFiApp {
     fn paint_profiles(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(tr.t("profiles")).color(theme::TEXT_BRIGHT()).strong());
+        ui.label(
+            egui::RichText::new(tr.t("profiles"))
+                .color(theme::TEXT_BRIGHT())
+                .strong(),
+        );
         ui.label(
             egui::RichText::new(tr.t("profiles_hint"))
                 .color(theme::TEXT_DIM())
@@ -3234,7 +3248,10 @@ impl HiFiApp {
             ui.horizontal(|ui| {
                 let selected = self.active_profile == name;
                 if ui
-                    .selectable_label(selected, egui::RichText::new(&name).color(theme::TEXT_BRIGHT()))
+                    .selectable_label(
+                        selected,
+                        egui::RichText::new(&name).color(theme::TEXT_BRIGHT()),
+                    )
                     .clicked()
                     && !selected
                 {
@@ -3293,18 +3310,10 @@ impl HiFiApp {
                 std::thread::Builder::new()
                     .name("lyrics-local".into())
                     .spawn(move || {
-                        let loaded = lyrics::load_local_info(
-                            &local_path,
-                            sidecar_stem.as_deref(),
-                        );
+                        let loaded = lyrics::load_local_info(&local_path, sidecar_stem.as_deref());
                         let (track_relative, doc) = match loaded {
-                            Some((doc, track_relative)) => {
-                                (track_relative, Some(doc))
-                            }
-                            None if use_cache => (
-                                track_relative_cache,
-                                lyrics::load_cached(&key),
-                            ),
+                            Some((doc, track_relative)) => (track_relative, Some(doc)),
+                            None if use_cache => (track_relative_cache, lyrics::load_cached(&key)),
                             None => (false, None),
                         };
                         let _ = tx.send(lyrics::LyricsMsg::LocalChecked {
@@ -3361,10 +3370,8 @@ impl HiFiApp {
 
     /// Re-run the current track's lookup against one manually picked source.
     fn request_lyrics_pick(&mut self, pick: LyricsPick) {
-        let (query, local_path) = match (
-            self.lyrics_query.clone(),
-            self.lyrics_local_path.clone(),
-        ) {
+        let (query, local_path) = match (self.lyrics_query.clone(), self.lyrics_local_path.clone())
+        {
             (Some(query), Some(path)) => (query, path),
             _ => {
                 let Some(track) = self
@@ -3392,10 +3399,9 @@ impl HiFiApp {
         if self.lyrics.lines.is_empty() {
             return;
         }
-        let (Some(query), Some(audio_path)) = (
-            self.lyrics_query.as_ref(),
-            self.lyrics_local_path.as_ref(),
-        ) else {
+        let (Some(query), Some(audio_path)) =
+            (self.lyrics_query.as_ref(), self.lyrics_local_path.as_ref())
+        else {
             return;
         };
         let doc = self.lyrics.clone();
@@ -3468,11 +3474,7 @@ impl HiFiApp {
                                 } else {
                                     let provider =
                                         self.lyrics_provider_label(&self.lyrics.provider);
-                                    format!(
-                                        "{} · {}",
-                                        self.tr().t("lyrics_network"),
-                                        provider
-                                    )
+                                    format!("{} · {}", self.tr().t("lyrics_network"), provider)
                                 }
                             }
                             LyricsSource::None => String::new(),
@@ -3656,8 +3658,7 @@ impl HiFiApp {
         if fresh {
             return;
         }
-        let mut by_path: HashMap<String, usize> =
-            HashMap::with_capacity(self.library.tracks.len());
+        let mut by_path: HashMap<String, usize> = HashMap::with_capacity(self.library.tracks.len());
         for (idx, track) in self.library.tracks.iter().enumerate() {
             by_path.entry(m3u::path_key(&track.path)).or_insert(idx);
         }
@@ -3713,10 +3714,7 @@ impl HiFiApp {
             return;
         }
         if self.mode != PlaybackMode::RepeatOne {
-            loop {
-                let Some(item) = self.play_queue.front().cloned() else {
-                    break;
-                };
+            while let Some(item) = self.play_queue.front().cloned() {
                 match item {
                     QueueItem::Library(path) => {
                         if self
@@ -3927,21 +3925,24 @@ impl HiFiApp {
         ui.menu_button(
             egui::RichText::new(label).color(theme::TEXT_BRIGHT()),
             |ui| {
-            for mins in [15_u64, 30, 45, 60, 90] {
-                if ui.button(tr.tf("sleep_min", mins)).clicked() {
-                    self.arm_sleep_minutes(mins);
+                for mins in [15_u64, 30, 45, 60, 90] {
+                    if ui.button(tr.tf("sleep_min", mins)).clicked() {
+                        self.arm_sleep_minutes(mins);
+                        ui.close_menu();
+                    }
+                }
+                if ui.button(tr.t("sleep_end_track")).clicked() {
+                    self.arm_sleep_end_of_track();
                     ui.close_menu();
                 }
-            }
-            if ui.button(tr.t("sleep_end_track")).clicked() {
-                self.arm_sleep_end_of_track();
-                ui.close_menu();
-            }
-            if !matches!(self.sleep, SleepPlan::Off) && ui.button(tr.t("sleep_cancel")).clicked() {
-                self.cancel_sleep();
-                ui.close_menu();
-            }
-        });
+                if !matches!(self.sleep, SleepPlan::Off)
+                    && ui.button(tr.t("sleep_cancel")).clicked()
+                {
+                    self.cancel_sleep();
+                    ui.close_menu();
+                }
+            },
+        );
     }
 
     fn draw_queue_panel(&mut self, ui: &mut egui::Ui, tr: &crate::i18n::Tr) {
@@ -3955,13 +3956,13 @@ impl HiFiApp {
             } else {
                 None
             };
-            if self.selected.is_some() || cue_current.is_some() {
-                if ui.button(tr.t("queue_add_current")).clicked() {
-                    if let Some(index) = cue_current {
-                        self.enqueue_cue(index, false);
-                    } else if let Some(idx) = self.selected {
-                        self.enqueue(idx, false);
-                    }
+            if (self.selected.is_some() || cue_current.is_some())
+                && ui.button(tr.t("queue_add_current")).clicked()
+            {
+                if let Some(index) = cue_current {
+                    self.enqueue_cue(index, false);
+                } else if let Some(idx) = self.selected {
+                    self.enqueue(idx, false);
                 }
             }
         });
@@ -4138,8 +4139,7 @@ impl HiFiApp {
             .add_filter(
                 &filter,
                 &[
-                    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "dsf", "dff",
-                    "iso",
+                    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "dsf", "dff", "iso",
                 ],
             )
             .pick_files()
@@ -4470,7 +4470,8 @@ impl HiFiApp {
             start: Some(target),
             secs: span,
         });
-        self.engine.send(EngineCommand::Seek(target.min((dur - 0.05).max(0.0))));
+        self.engine
+            .send(EngineCommand::Seek(target.min((dur - 0.05).max(0.0))));
     }
 
     fn clear_page_play(&mut self) {
@@ -4495,7 +4496,12 @@ impl HiFiApp {
         (start, end)
     }
 
-    fn begin_range_play(&mut self, snap: &crate::engine::player::PlayerSnapshot, mut start: f64, mut end: f64) {
+    fn begin_range_play(
+        &mut self,
+        snap: &crate::engine::player::PlayerSnapshot,
+        mut start: f64,
+        mut end: f64,
+    ) {
         if let Some(track) = self.current_cue_track(snap.path.as_deref()) {
             let cue_end = track.end_secs.unwrap_or(snap.duration_secs);
             start = start.max(track.start_secs);
@@ -4504,11 +4510,7 @@ impl HiFiApp {
         if end <= start {
             return;
         }
-        let stop_at = if end - start > 0.08 {
-            end - 0.04
-        } else {
-            end
-        };
+        let stop_at = if end - start > 0.08 { end - 0.04 } else { end };
         self.page_play_pending = false;
         self.page_play = Some(PagePlay {
             start,
@@ -4586,7 +4588,12 @@ impl HiFiApp {
 
     /// Zoom around `anchor`. If zoom-out is already at the limit, pan so more
     /// of the track enters from the side under the mouse.
-    fn zoom_view(&mut self, scroll_y: f32, anchor: f64, snap: &crate::engine::player::PlayerSnapshot) {
+    fn zoom_view(
+        &mut self,
+        scroll_y: f32,
+        anchor: f64,
+        snap: &crate::engine::player::PlayerSnapshot,
+    ) {
         if scroll_y.abs() < f32::EPSILON {
             return;
         }
@@ -4764,9 +4771,9 @@ impl HiFiApp {
             self.viz_drag_from = None;
             return None;
         }
-        let pointer_time = resp.interact_pointer_pos().map(|pos| {
-            self.plot_time_at(rect, inset_l, inset_r, pos.x, live, snap, dur)
-        });
+        let pointer_time = resp
+            .interact_pointer_pos()
+            .map(|pos| self.plot_time_at(rect, inset_l, inset_r, pos.x, live, snap, dur));
         if resp.drag_started() {
             self.viz_drag_from = pointer_time;
         }
@@ -4820,7 +4827,11 @@ impl HiFiApp {
         self.begin_page_play(&snap);
     }
 
-    fn poll_page_play(&mut self, ctx: &egui::Context, snap: &crate::engine::player::PlayerSnapshot) {
+    fn poll_page_play(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &crate::engine::player::PlayerSnapshot,
+    ) {
         if self.page_play_pending && snap.path.is_some() && snap.duration_secs > 0.25 {
             self.begin_page_play(snap);
         }
@@ -4832,9 +4843,8 @@ impl HiFiApp {
         // Arm only after the seek has landed near the page start. The playhead
         // may still be at the end of the page for a frame after the click.
         let landed = pos + 0.05 >= page.start && pos <= page.start + 0.45;
-        let seek_moved = (pos - page.from).abs() > 0.12
-            && pos + 0.05 >= page.start
-            && pos < page.stop_at;
+        let seek_moved =
+            (pos - page.from).abs() > 0.12 && pos + 0.05 >= page.start && pos < page.stop_at;
         if landed || seek_moved {
             page.armed = true;
         }
@@ -4930,23 +4940,21 @@ impl HiFiApp {
 
             if i.consume_key(Modifiers::SHIFT, Key::ArrowLeft) {
                 shift_left = true;
-            } else if !library_keys
+            } else if (!library_keys
                 && (i.consume_key(Modifiers::NONE, Key::ArrowLeft)
-                    || i.consume_key(Modifiers::NONE, Key::J))
+                    || i.consume_key(Modifiers::NONE, Key::J)))
+                || (library_keys && i.consume_key(Modifiers::NONE, Key::J))
             {
-                left = true;
-            } else if library_keys && i.consume_key(Modifiers::NONE, Key::J) {
                 left = true;
             }
 
             if i.consume_key(Modifiers::SHIFT, Key::ArrowRight) {
                 shift_right = true;
-            } else if !library_keys
+            } else if (!library_keys
                 && (i.consume_key(Modifiers::NONE, Key::ArrowRight)
-                    || i.consume_key(Modifiers::NONE, Key::L))
+                    || i.consume_key(Modifiers::NONE, Key::L)))
+                || (library_keys && i.consume_key(Modifiers::NONE, Key::L))
             {
-                right = true;
-            } else if library_keys && i.consume_key(Modifiers::NONE, Key::L) {
                 right = true;
             }
 
@@ -5311,12 +5319,11 @@ impl HiFiApp {
         let _ = std::thread::Builder::new()
             .name("hifi-score".into())
             .spawn(move || {
-                let result = score::analyze_track(&source, start, end, params, vibrato).map(
-                    |mut file| {
+                let result =
+                    score::analyze_track(&source, start, end, params, vibrato).map(|mut file| {
                         file.source_stem = Some(source_stem.into());
                         (track_key, file)
-                    },
-                );
+                    });
                 let _ = tx.send(result);
             });
     }
@@ -5338,7 +5345,8 @@ impl HiFiApp {
             .map(|stems| stems.dir.clone())
             .or_else(|| Some(separate::cache_dir(audio)));
         self.align_checked = true;
-        let Some(source) = align::find_align_source(audio, sidecar_stem, stem_dir.as_deref()) else {
+        let Some(source) = align::find_align_source(audio, sidecar_stem, stem_dir.as_deref())
+        else {
             return;
         };
         match align::load_any(&source) {
@@ -5461,12 +5469,16 @@ impl HiFiApp {
             self.score_status = self.tr().t("sofa_need_lyrics");
             return;
         };
-        if align::lyrics_need_english(&lyrics_path) && !align::english_ready(&self.aligner.sofa_dir) {
+        if align::lyrics_need_english(&lyrics_path) && !align::english_ready(&self.aligner.sofa_dir)
+        {
             self.open_sofa_install(true);
             self.score_status = self.tr().t("sofa_need_english");
             return;
         }
-        let Some(out_align) = self.align_path.clone().or_else(|| align::align_path(&audio, stem.as_deref()))
+        let Some(out_align) = self
+            .align_path
+            .clone()
+            .or_else(|| align::align_path(&audio, stem.as_deref()))
         else {
             self.score_status = self.tr().t("sofa_need_lyrics");
             return;
@@ -5503,10 +5515,14 @@ impl HiFiApp {
     }
 
     fn poll_sofa_install(&mut self) {
-        let install_result = self.sofa_installer.as_mut().and_then(|installer| installer.poll());
-        let progress = self.sofa_installer.as_ref().map(|installer| {
-            (installer.step, installer.last_line.clone())
-        });
+        let install_result = self
+            .sofa_installer
+            .as_mut()
+            .and_then(|installer| installer.poll());
+        let progress = self
+            .sofa_installer
+            .as_ref()
+            .map(|installer| (installer.step, installer.last_line.clone()));
         if install_result.is_none() {
             if let Some((step, last_line)) = progress {
                 let step = match step {
@@ -5605,7 +5621,8 @@ impl HiFiApp {
             self.score_status = self.tr().t("study_need");
             return;
         };
-        let Some(textgrid_path) = align::study_path(&audio, stem.as_deref(), "study.TextGrid") else {
+        let Some(textgrid_path) = align::study_path(&audio, stem.as_deref(), "study.TextGrid")
+        else {
             self.score_status = self.tr().t("study_need");
             return;
         };
@@ -5756,11 +5773,7 @@ impl HiFiApp {
         Some(tex)
     }
 
-    fn cover_texture(
-        &mut self,
-        ctx: &egui::Context,
-        path: &Path,
-    ) -> Option<egui::TextureHandle> {
+    fn cover_texture(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
         if let Some(tex) = self.cover_textures.get(path) {
             return Some(tex.clone());
         }
@@ -6029,7 +6042,9 @@ impl HiFiApp {
                     if ui
                         .selectable_label(
                             sel,
-                            egui::RichText::new(line).color(theme::TEXT_BRIGHT()).small(),
+                            egui::RichText::new(line)
+                                .color(theme::TEXT_BRIGHT())
+                                .small(),
                         )
                         .clicked()
                     {
@@ -6086,16 +6101,22 @@ impl HiFiApp {
             LibFilter::Folder(path) => Some(path.clone()),
             LibFilter::Cue { .. } => self.lib_tree_sel.clone().or_else(|| {
                 self.cue.as_ref().and_then(|sheet| {
-                    sheet.tracks.iter().find(|track| track.audio.is_file()).and_then(|track| {
-                        track.audio.parent().map(|parent| parent.to_path_buf())
-                    })
+                    sheet
+                        .tracks
+                        .iter()
+                        .find(|track| track.audio.is_file())
+                        .and_then(|track| track.audio.parent().map(|parent| parent.to_path_buf()))
                 })
             }),
             _ => self.lib_tree_sel.clone(),
         }
     }
 
-    fn visible_folder_index(rows: &[(PathBuf, bool, bool)], nodes: &[FolderNode], path: &Path) -> Option<usize> {
+    fn visible_folder_index(
+        rows: &[(PathBuf, bool, bool)],
+        nodes: &[FolderNode],
+        path: &Path,
+    ) -> Option<usize> {
         if let Some(index) = rows.iter().position(|(row, _, _)| paths_eq(row, path)) {
             return Some(index);
         }
@@ -6118,8 +6139,7 @@ impl HiFiApp {
             {
                 return Some(node.path.clone());
             }
-            let children: Vec<FolderNode> =
-                node.children_natural().into_iter().cloned().collect();
+            let children: Vec<FolderNode> = node.children_natural().into_iter().cloned().collect();
             if let Some(parent) = Self::folder_parent(&children, target) {
                 return Some(parent);
             }
@@ -6230,10 +6250,10 @@ impl HiFiApp {
                 self.clear_cue();
                 self.auto_open_cue_for_folder(&folder);
             }
-        } else if self.lib_filter != filter_before {
-            if !matches!(self.lib_filter, LibFilter::Cue { .. }) {
-                self.lib_tree_sel = None;
-            }
+        } else if self.lib_filter != filter_before
+            && !matches!(self.lib_filter, LibFilter::Cue { .. })
+        {
+            self.lib_tree_sel = None;
         }
         if let Some(folder) = remove_folder {
             self.remove_folder_from_library(&folder);
@@ -6328,7 +6348,9 @@ impl HiFiApp {
     fn is_stem_path(&self, path: &Path) -> bool {
         self.sep_stems.as_ref().is_some_and(|s| {
             s.vocals.as_deref().is_some_and(|p| m3u::same_path(p, path))
-                || s.instrumental.as_deref().is_some_and(|p| m3u::same_path(p, path))
+                || s.instrumental
+                    .as_deref()
+                    .is_some_and(|p| m3u::same_path(p, path))
                 || m3u::same_path(&s.dir.join("vocals_hf.wav"), path)
         })
     }
@@ -6349,9 +6371,7 @@ impl HiFiApp {
         let snap = self.engine.snapshot();
         if let Some(path) = snap.path.as_ref() {
             if self.is_stem_path(path) {
-                if let (Some(base), Some(key)) =
-                    (self.sep_base.clone(), self.sep_key.clone())
-                {
+                if let (Some(base), Some(key)) = (self.sep_base.clone(), self.sep_key.clone()) {
                     return Some(SepTarget {
                         base,
                         key,
@@ -6370,20 +6390,16 @@ impl HiFiApp {
                     .any(|track| m3u::same_path(&track.audio, path))
             });
             let cue_active = engine_on_cue
-                || (snap.path.is_none()
-                    && matches!(self.lib_filter, LibFilter::Cue { .. }));
+                || (snap.path.is_none() && matches!(self.lib_filter, LibFilter::Cue { .. }));
             if cue_active {
                 let index = self
                     .cue_index
                     .or_else(|| {
-                        snap.path.as_ref().and_then(|path| {
-                            cue::track_at(&sheet.tracks, path, snap.position_secs)
-                        })
+                        snap.path
+                            .as_ref()
+                            .and_then(|path| cue::track_at(&sheet.tracks, path, snap.position_secs))
                     })
-                    .or_else(|| {
-                        matches!(self.lib_filter, LibFilter::Cue { .. })
-                            .then_some(0usize)
-                    });
+                    .or_else(|| matches!(self.lib_filter, LibFilter::Cue { .. }).then_some(0usize));
                 if let Some(index) = index {
                     if let Some(track) = sheet.tracks.get(index) {
                         let base = track.audio.clone();
@@ -6429,9 +6445,7 @@ impl HiFiApp {
             .sep_key
             .as_ref()
             .is_some_and(|key| m3u::same_path(key, &target.key));
-        if same_key
-            && (self.sep_stems.is_some() || self.stem_probe_rx.is_some())
-        {
+        if same_key && (self.sep_stems.is_some() || self.stem_probe_rx.is_some()) {
             return;
         }
         if !same_key {
@@ -6513,14 +6527,8 @@ impl HiFiApp {
             },
         };
         let snap = self.engine.snapshot();
-        let current_is_base = snap
-            .path
-            .as_ref()
-            .is_some_and(|p| m3u::same_path(p, &base));
-        let current_is_stem = snap
-            .path
-            .as_ref()
-            .is_some_and(|p| self.is_stem_path(p));
+        let current_is_base = snap.path.as_ref().is_some_and(|p| m3u::same_path(p, &base));
+        let current_is_stem = snap.path.as_ref().is_some_and(|p| self.is_stem_path(p));
         let here = current_is_base || current_is_stem;
         let raw_pos = if here {
             snap.position_secs
@@ -6573,16 +6581,13 @@ impl HiFiApp {
         let out = set.dir.join("vocals_hf.wav");
         let cutoff = self.separator.hf_cutoff_hz;
         let amount = self.separator.hf_amount;
-        let start_secs = self
-            .sep_cue_index
-            .map(|_| self.sep_cue_start);
+        let start_secs = self.sep_cue_index.map(|_| self.sep_cue_start);
         let end_secs = self.sep_cue_end;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let res = separate::make_vocals_hf(
-                &base, start_secs, end_secs, &voc, &out, cutoff, amount,
-            )
-            .map(|_| out);
+            let res =
+                separate::make_vocals_hf(&base, start_secs, end_secs, &voc, &out, cutoff, amount)
+                    .map(|_| out);
             let _ = tx.send(res);
         });
         self.hf_mix_rx = Some(rx);
@@ -6599,10 +6604,7 @@ impl HiFiApp {
                 // The mix was rewritten at the same path; without forcing a
                 // reload the engine keeps playing the previous buffer.
                 let snap = self.engine.snapshot();
-                let playing = snap
-                    .path
-                    .as_ref()
-                    .is_some_and(|p| m3u::same_path(p, &out));
+                let playing = snap.path.as_ref().is_some_and(|p| m3u::same_path(p, &out));
                 if playing {
                     let pos = snap.position_secs;
                     self.drop_prime();
@@ -6847,11 +6849,7 @@ impl HiFiApp {
             return;
         }
         let shift = self.engine.snapshot().pitch_semitones;
-        let Some(src) = self
-            .sep_stems
-            .as_ref()
-            .and_then(|s| s.instrumental.clone())
-        else {
+        let Some(src) = self.sep_stems.as_ref().and_then(|s| s.instrumental.clone()) else {
             self.status_line = self.tr().t("transpose_save_need");
             return;
         };
@@ -6902,7 +6900,8 @@ impl HiFiApp {
         };
         match rx.try_recv() {
             Ok(Ok(path)) => {
-                self.status_line = format!("{}: {}", self.tr().t("transpose_saved"), path.display());
+                self.status_line =
+                    format!("{}: {}", self.tr().t("transpose_saved"), path.display());
             }
             Ok(Err(e)) => {
                 self.status_line = format!("{}: {e}", self.tr().t("sep_failed"));
@@ -7165,7 +7164,6 @@ impl HiFiApp {
         self.staff_popout_place = true;
         self.staff_popout = true;
     }
-
 }
 
 impl HiFiApp {
@@ -7187,10 +7185,15 @@ impl HiFiApp {
             || self.cache_clear_rx.is_some()
             || self.font_load_rx.is_some()
     }
-}
 
-impl eframe::App for HiFiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn prepare_frame(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (
+        crate::engine::player::PlayerSnapshot,
+        Vec<usize>,
+        Option<egui::TextureHandle>,
+    ) {
         self.poll_stem_probe();
         self.poll_separation();
         #[cfg(target_os = "windows")]
@@ -7404,7 +7407,8 @@ impl eframe::App for HiFiApp {
                 if self.skip_queue_pop {
                     self.skip_queue_pop = false;
                     skip_consumed = true;
-                } else if self.mode != PlaybackMode::RepeatOne && self.play_queue.front_matches(path)
+                } else if self.mode != PlaybackMode::RepeatOne
+                    && self.play_queue.front_matches(path)
                 {
                     self.play_queue.pop_front();
                 }
@@ -7522,9 +7526,12 @@ impl eframe::App for HiFiApp {
                     // The lyrics panel reads the live output rate while it is playing.
                     let dsd_file = t.bit_depth == 1
                         || t.path.to_string_lossy().contains("|SACD|")
-                        || t.path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                            e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff")
-                        });
+                        || t.path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| {
+                                e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff")
+                            });
                     if !dsd_file && t.sample_rate_hz == 0 && snap.sample_rate > 0 {
                         t.sample_rate_hz = snap.sample_rate;
                         changed = true;
@@ -7539,8 +7546,6 @@ impl eframe::App for HiFiApp {
                 }
             }
         }
-        let tr = self.tr();
-
         if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
             if snap.playing && snap.position_secs >= b {
                 self.engine.send(EngineCommand::Seek(a));
@@ -7550,7 +7555,11 @@ impl eframe::App for HiFiApp {
         self.poll_page_play(ctx, &snap);
         self.poll_sleep(ctx, snap.finished);
 
-        if snap.finished && self.advance_armed && self.page_play.is_none() && !self.page_play_pending {
+        if snap.finished
+            && self.advance_armed
+            && self.page_play.is_none()
+            && !self.page_play_pending
+        {
             // Engine has a primed next buffer — let it swap; do not LoadAndPlay over it.
             if snap.gapless_armed {
                 // wait for seamless path change
@@ -7573,10 +7582,12 @@ impl eframe::App for HiFiApp {
         let indices = self.visible_indices();
         self.kick_duration_probes(&indices);
         let cover_path = self.ensure_cover_path();
-        let cover_tex = cover_path
-            .as_ref()
-            .and_then(|p| self.cover_texture(ctx, p));
+        let cover_tex = cover_path.as_ref().and_then(|p| self.cover_texture(ctx, p));
+        (snap, indices, cover_tex)
+    }
 
+    fn draw_top_chrome(&mut self, ctx: &egui::Context) {
+        let tr = self.tr();
         // —— Top chrome ——
         // macOS: native title bar is traffic lights only (no app glyph), so brand the
         // content chrome with the E mark. Windows/Linux: taskbar/title already carry it.
@@ -7593,7 +7604,10 @@ impl eframe::App for HiFiApp {
                 egui::Frame::none()
                     .fill(theme::BG_PANEL())
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER()))
-                    .inner_margin(egui::Margin::symmetric(10.0, if mac_brand { 8.0 } else { 6.0 })),
+                    .inner_margin(egui::Margin::symmetric(
+                        10.0,
+                        if mac_brand { 8.0 } else { 6.0 },
+                    )),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -7634,12 +7648,9 @@ impl eframe::App for HiFiApp {
                                         .strong(),
                                 );
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "v{}",
-                                        env!("CARGO_PKG_VERSION")
-                                    ))
-                                    .color(theme::TEXT_DIM())
-                                    .small(),
+                                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                        .color(theme::TEXT_DIM())
+                                        .small(),
                                 );
                             }
                         },
@@ -7669,7 +7680,13 @@ impl eframe::App for HiFiApp {
                     });
                 });
             });
+    }
 
+    fn draw_engine_status(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &crate::engine::player::PlayerSnapshot,
+    ) {
         // Full-width engine status — never share a row with RTL import/search (was clipped).
         egui::TopBottomPanel::top("engine_status")
             .exact_height(26.0)
@@ -7742,7 +7759,15 @@ impl eframe::App for HiFiApp {
                     }
                 });
             });
+    }
 
+    fn draw_bottom_bar(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &crate::engine::player::PlayerSnapshot,
+        indices: &[usize],
+    ) {
+        let tr = self.tr();
         // —— Bottom bar: title | large centered transport | volume ——
         egui::TopBottomPanel::bottom("bottom")
             .exact_height(104.0)
@@ -7780,10 +7805,8 @@ impl eframe::App for HiFiApp {
                     egui::Sense::hover(),
                 );
                 let col_w = row1.width() / 3.0;
-                let left_r = egui::Rect::from_min_size(
-                    row1.left_top(),
-                    egui::vec2(col_w, row1.height()),
-                );
+                let left_r =
+                    egui::Rect::from_min_size(row1.left_top(), egui::vec2(col_w, row1.height()));
                 let mid_r = egui::Rect::from_min_size(
                     egui::pos2(row1.left() + col_w, row1.top()),
                     egui::vec2(col_w, row1.height()),
@@ -7888,10 +7911,7 @@ impl eframe::App for HiFiApp {
                                 self.seek_page(-1);
                             }
                             let play_label = if snap.playing { "⏸" } else { "▶" };
-                            if ui
-                                .add_sized([btn, btn], icon_btn(play_label))
-                                .clicked()
-                            {
+                            if ui.add_sized([btn, btn], icon_btn(play_label)).clicked() {
                                 self.clear_page_play();
                                 if snap.playing {
                                     self.engine.send(EngineCommand::Pause);
@@ -7929,12 +7949,9 @@ impl eframe::App for HiFiApp {
                             let show_sel_label = tr.t("show_sel");
                             let fit_sel = ui
                                 .add_enabled_ui(self.viz_sel.is_some(), |ui| {
-                                    ui.add_sized(
-                                        [btn, btn],
-                                        text_btn(&show_sel_label, false),
-                                    )
-                                    .on_hover_text(tr.t("show_sel_tip"))
-                                    .clicked()
+                                    ui.add_sized([btn, btn], text_btn(&show_sel_label, false))
+                                        .on_hover_text(tr.t("show_sel_tip"))
+                                        .clicked()
                                 })
                                 .inner;
                             if fit_sel {
@@ -7957,10 +7974,7 @@ impl eframe::App for HiFiApp {
                             } else if fwd.secondary_clicked() {
                                 self.seek_page(1);
                             }
-                            if ui
-                                .add_sized([btn, btn], icon_btn("⏭"))
-                                .clicked()
-                            {
+                            if ui.add_sized([btn, btn], icon_btn("⏭")).clicked() {
                                 self.play_next(1);
                             }
                             let slow_r = ui
@@ -7992,10 +8006,7 @@ impl eframe::App for HiFiApp {
                                 shift.to_string()
                             };
                             let shift_btn = ui
-                                .add_sized(
-                                    [btn, btn],
-                                    text_btn(&shift_label, shift != 0),
-                                )
+                                .add_sized([btn, btn], text_btn(&shift_label, shift != 0))
                                 .on_hover_text(tr.t("transpose_tip"));
                             if shift_btn.clicked() {
                                 self.engine
@@ -8005,10 +8016,7 @@ impl eframe::App for HiFiApp {
                                     .send(EngineCommand::SetPitchShift((shift - 1).clamp(-12, 12)));
                             }
                             if ui
-                                .add_sized(
-                                    [btn, btn],
-                                    text_btn(&tr.t("lyrics"), self.show_lyrics),
-                                )
+                                .add_sized([btn, btn], text_btn(&tr.t("lyrics"), self.show_lyrics))
                                 .clicked()
                             {
                                 self.show_lyrics = !self.show_lyrics;
@@ -8017,10 +8025,7 @@ impl eframe::App for HiFiApp {
                             let font_tip =
                                 tr.tf("lyrics_font_tip", format!("{:.0}", self.lyrics_font_size));
                             if ui
-                                .add_sized(
-                                    [size_btn_w, btn],
-                                    text_btn("A−", false),
-                                )
+                                .add_sized([size_btn_w, btn], text_btn("A−", false))
                                 .on_hover_text(format!(
                                     "{} · {}",
                                     font_tip,
@@ -8035,10 +8040,7 @@ impl eframe::App for HiFiApp {
                                 }
                             }
                             if ui
-                                .add_sized(
-                                    [size_btn_w, btn],
-                                    text_btn("A+", false),
-                                )
+                                .add_sized([size_btn_w, btn], text_btn("A+", false))
                                 .on_hover_text(format!(
                                     "{} · {}",
                                     font_tip,
@@ -8086,10 +8088,7 @@ impl eframe::App for HiFiApp {
                                     self.set_play_mode(*m);
                                 }
                             }
-                            if ui
-                                .button(egui::RichText::new("A-B").size(14.0))
-                                .clicked()
-                            {
+                            if ui.button(egui::RichText::new("A-B").size(14.0)).clicked() {
                                 if self.ab_a.is_none() {
                                     self.ab_a = Some(snap.position_secs);
                                     self.ab_b = None;
@@ -8163,8 +8162,7 @@ impl eframe::App for HiFiApp {
                         crate::engine::dsd::is_dsd_file(p)
                             || crate::engine::dsd::parse_sacd_path(p).is_some()
                     });
-                    let dsd_to_pcm =
-                        dsd_source && !snap.dsd_direct && snap.sample_rate > 0;
+                    let dsd_to_pcm = dsd_source && !snap.dsd_direct && snap.sample_rate > 0;
                     let device = if dsd_to_pcm {
                         format!("{device} · DSD→PCM")
                     } else {
@@ -8185,15 +8183,16 @@ impl eframe::App for HiFiApp {
                         // Seek per frame, so a DSF (whole-track re-read) queues
                         // dozens of jumps and ends up bouncing between stale
                         // positions. Jump once, on release.
-                        let native_seek = self.dsd_mode
-                            == crate::engine::dsd_out::DsdOutputMode::AsioNative;
+                        let native_seek =
+                            self.dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative;
                         let fire = if native_seek {
                             resp.drag_stopped() || resp.clicked()
                         } else {
                             resp.changed()
                         };
                         if fire {
-                            self.engine.send(EngineCommand::Seek(cue_origin + pos as f64));
+                            self.engine
+                                .send(EngineCommand::Seek(cue_origin + pos as f64));
                         }
                     });
                     ui.add_space(8.0);
@@ -8216,9 +8215,10 @@ impl eframe::App for HiFiApp {
                     );
                 });
             });
+    }
 
-        // —— Equal thirds: library | cover | playlist ——
-        let third = ctx.available_rect().width() / 3.0;
+    fn draw_library_panel(&mut self, ctx: &egui::Context, third: f32) {
+        let tr = self.tr();
         egui::SidePanel::left("lib")
             .exact_width(third)
             .resizable(false)
@@ -8282,7 +8282,9 @@ impl eframe::App for HiFiApp {
                     if let Some(name) = playlist_name {
                         let _ = ui.selectable_label(
                             true,
-                            egui::RichText::new(name).color(theme::TEXT_BRIGHT()).small(),
+                            egui::RichText::new(name)
+                                .color(theme::TEXT_BRIGHT())
+                                .small(),
                         );
                     }
                 });
@@ -8306,7 +8308,16 @@ impl eframe::App for HiFiApp {
                     }
                 }
             });
+    }
 
+    fn draw_playlist_panel(
+        &mut self,
+        ctx: &egui::Context,
+        third: f32,
+        indices: &[usize],
+        snap: &crate::engine::player::PlayerSnapshot,
+    ) {
+        let tr = self.tr();
         // —— Right playlist / DSP ——
         egui::SidePanel::right("right")
             .exact_width(third)
@@ -8362,18 +8373,18 @@ impl eframe::App for HiFiApp {
                         self.right_tab = RightTab::Separate;
                     }
                     self.sleep_menu(ui);
-                    let help_label = if self.lang == Lang::En { "Help" } else { "帮助" };
+                    let help_label = if self.lang == Lang::En {
+                        "Help"
+                    } else {
+                        "帮助"
+                    };
                     if ui.button(help_label).clicked() {
                         self.right_tab = RightTab::Help;
                     }
                     // Language toggle sits just right of Help (was buried in Settings).
                     ui.add_space(10.0);
                     let lang_label = if self.lang == Lang::Zh { "EN" } else { "中" };
-                    if ui
-                        .button(lang_label)
-                        .on_hover_text(tr.t("lang"))
-                        .clicked()
-                    {
+                    if ui.button(lang_label).on_hover_text(tr.t("lang")).clicked() {
                         self.set_lang(if self.lang == Lang::Zh {
                             Lang::En
                         } else {
@@ -8387,127 +8398,126 @@ impl eframe::App for HiFiApp {
                         if matches!(self.lib_filter, LibFilter::Cue { .. }) {
                             self.paint_cue_playlist(ui);
                         } else {
-                        let list_caption = match &self.lib_filter {
-                            LibFilter::Playlist { name, .. } => {
-                                tr.tf2("m3u_header", name, indices.len())
-                            }
-                            _ => tr.tf("tracks_in_folder", indices.len()),
-                        };
-                        ui.label(
-                            egui::RichText::new(list_caption)
-                                .color(theme::TEXT())
-                                .small(),
-                        );
-                        // Columns: # | title | artist | rating | duration (rightmost).
-                        let num_w = 32.0_f32;
-                        let star_w = 92.0_f32;
-                        let dur_w = 48.0_f32;
-                        let gap = 6.0_f32;
-                        let header_h = 18.0_f32;
-                        let row_h = 26.0_f32;
-                        let unknown_artist = tr.t("unknown_artist");
-                        let title_hdr = tr.t("title");
-                        let artist_hdr = tr.t("artist");
-                        let rating_hdr = tr.t("rating");
-                        let duration_hdr = tr.t("duration");
-                        // Split flexible width between title / artist; never let fixed
-                        // columns force title_w into overlapping the artist cell.
-                        let col_widths = |total: f32| -> (f32, f32) {
-                            let fixed = num_w + star_w + dur_w + gap * 4.0;
-                            let rest = (total - fixed).max(0.0);
-                            let artist_w = (rest * 0.28).clamp(0.0, 110.0).min(rest * 0.45);
-                            let title_w = (rest - artist_w).max(0.0);
-                            (title_w, artist_w)
-                        };
-
-                        let paint_header = |ui: &mut egui::Ui| {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), header_h),
-                                egui::Sense::hover(),
+                            let list_caption = match &self.lib_filter {
+                                LibFilter::Playlist { name, .. } => {
+                                    tr.tf2("m3u_header", name, indices.len())
+                                }
+                                _ => tr.tf("tracks_in_folder", indices.len()),
+                            };
+                            ui.label(
+                                egui::RichText::new(list_caption)
+                                    .color(theme::TEXT())
+                                    .small(),
                             );
-                            let (title_w, artist_w) = col_widths(rect.width());
-                            let cells = [
-                                (num_w, "#"),
-                                (title_w, title_hdr.as_str()),
-                                (artist_w, artist_hdr.as_str()),
-                                (star_w, rating_hdr.as_str()),
-                                (dur_w, duration_hdr.as_str()),
-                            ];
-                            let mut x = rect.left();
-                            for (i, (w, label)) in cells.iter().enumerate() {
-                                let cell = egui::Rect::from_min_size(
-                                    egui::pos2(x, rect.top()),
-                                    egui::vec2(*w, rect.height()),
-                                );
-                                let align = if i == cells.len() - 1 {
-                                    egui::Align2::RIGHT_CENTER
-                                } else {
-                                    egui::Align2::LEFT_CENTER
-                                };
-                                let pos = if i == cells.len() - 1 {
-                                    egui::pos2(cell.right() - 2.0, cell.center().y)
-                                } else {
-                                    egui::pos2(cell.left() + 2.0, cell.center().y)
-                                };
-                                ui.painter().with_clip_rect(cell).text(
-                                    pos,
-                                    align,
-                                    *label,
-                                    egui::FontId::proportional(12.0),
-                                    theme::TEXT(),
-                                );
-                                x += *w;
-                                if i + 1 < cells.len() {
-                                    ui.painter().vline(
-                                        x + gap * 0.5,
-                                        rect.y_range(),
-                                        egui::Stroke::new(1.0_f32, theme::BORDER()),
-                                    );
-                                    x += gap;
-                                }
-                            }
-                        };
-                        paint_header(ui);
-                        ui.separator();
+                            // Columns: # | title | artist | rating | duration (rightmost).
+                            let num_w = 32.0_f32;
+                            let star_w = 92.0_f32;
+                            let dur_w = 48.0_f32;
+                            let gap = 6.0_f32;
+                            let header_h = 18.0_f32;
+                            let row_h = 26.0_f32;
+                            let unknown_artist = tr.t("unknown_artist");
+                            let title_hdr = tr.t("title");
+                            let artist_hdr = tr.t("artist");
+                            let rating_hdr = tr.t("rating");
+                            let duration_hdr = tr.t("duration");
+                            // Split flexible width between title / artist; never let fixed
+                            // columns force title_w into overlapping the artist cell.
+                            let col_widths = |total: f32| -> (f32, f32) {
+                                let fixed = num_w + star_w + dur_w + gap * 4.0;
+                                let rest = (total - fixed).max(0.0);
+                                let artist_w = (rest * 0.28).clamp(0.0, 110.0).min(rest * 0.45);
+                                let title_w = (rest - artist_w).max(0.0);
+                                (title_w, artist_w)
+                            };
 
-                        let mut play_clicked: Option<usize> = None;
-                        // Click anywhere on the row (except stars) to play.
-                        let mut rating_set: Option<(usize, u8)> = None;
-                        let mut album_rating_set: Option<(usize, u8)> = None;
-                        let mut album_fav_toggle: Option<(usize, bool)> = None;
-                        let mut remove_track: Option<usize> = None;
-                        let mut queue_action: Option<(usize, bool)> = None;
-                        let rate_hint = tr.t("rate_album_hint");
-                        let album_fav_add = tr.t("album_fav_add");
-                        let album_fav_clear = tr.t("album_fav_clear");
-                        let queue_add = tr.t("queue_add");
-                        let queue_next_label = tr.t("queue_next");
-                        let remove_track_label = tr.t("lib_remove_track");
-                        let google_track = tr.t("google_track");
-                        let google_album = tr.t("google_album");
-                        let convert_menu = tr.t("convert_menu");
-                        let playlist_edit = tr.t("playlist_edit");
-                        let mut google_query: Option<(String, String)> = None;
-                        let mut convert_marked = false;
-                        let mut edit_track: Option<usize> = None;
-                        let mut list_scroll =
-                            egui::ScrollArea::vertical().auto_shrink([false, false]);
-                        if self.scroll_track_frames > 0 {
-                            if let Some(sel) = self.selected {
-                                if let Some(row) = indices.iter().position(|&i| i == sel) {
-                                    let spacing = ui.spacing().item_spacing.y;
-                                    list_scroll = list_scroll.vertical_scroll_offset(
-                                        row as f32 * (row_h + spacing),
+                            let paint_header = |ui: &mut egui::Ui| {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), header_h),
+                                    egui::Sense::hover(),
+                                );
+                                let (title_w, artist_w) = col_widths(rect.width());
+                                let cells = [
+                                    (num_w, "#"),
+                                    (title_w, title_hdr.as_str()),
+                                    (artist_w, artist_hdr.as_str()),
+                                    (star_w, rating_hdr.as_str()),
+                                    (dur_w, duration_hdr.as_str()),
+                                ];
+                                let mut x = rect.left();
+                                for (i, (w, label)) in cells.iter().enumerate() {
+                                    let cell = egui::Rect::from_min_size(
+                                        egui::pos2(x, rect.top()),
+                                        egui::vec2(*w, rect.height()),
                                     );
-                                    self.scroll_track_frames = 0;
+                                    let align = if i == cells.len() - 1 {
+                                        egui::Align2::RIGHT_CENTER
+                                    } else {
+                                        egui::Align2::LEFT_CENTER
+                                    };
+                                    let pos = if i == cells.len() - 1 {
+                                        egui::pos2(cell.right() - 2.0, cell.center().y)
+                                    } else {
+                                        egui::pos2(cell.left() + 2.0, cell.center().y)
+                                    };
+                                    ui.painter().with_clip_rect(cell).text(
+                                        pos,
+                                        align,
+                                        *label,
+                                        egui::FontId::proportional(12.0),
+                                        theme::TEXT(),
+                                    );
+                                    x += *w;
+                                    if i + 1 < cells.len() {
+                                        ui.painter().vline(
+                                            x + gap * 0.5,
+                                            rect.y_range(),
+                                            egui::Stroke::new(1.0_f32, theme::BORDER()),
+                                        );
+                                        x += gap;
+                                    }
+                                }
+                            };
+                            paint_header(ui);
+                            ui.separator();
+
+                            let mut play_clicked: Option<usize> = None;
+                            // Click anywhere on the row (except stars) to play.
+                            let mut rating_set: Option<(usize, u8)> = None;
+                            let mut album_rating_set: Option<(usize, u8)> = None;
+                            let mut album_fav_toggle: Option<(usize, bool)> = None;
+                            let mut remove_track: Option<usize> = None;
+                            let mut queue_action: Option<(usize, bool)> = None;
+                            let rate_hint = tr.t("rate_album_hint");
+                            let album_fav_add = tr.t("album_fav_add");
+                            let album_fav_clear = tr.t("album_fav_clear");
+                            let queue_add = tr.t("queue_add");
+                            let queue_next_label = tr.t("queue_next");
+                            let remove_track_label = tr.t("lib_remove_track");
+                            let google_track = tr.t("google_track");
+                            let google_album = tr.t("google_album");
+                            let convert_menu = tr.t("convert_menu");
+                            let playlist_edit = tr.t("playlist_edit");
+                            let mut google_query: Option<(String, String)> = None;
+                            let mut convert_marked = false;
+                            let mut edit_track: Option<usize> = None;
+                            let mut list_scroll =
+                                egui::ScrollArea::vertical().auto_shrink([false, false]);
+                            if self.scroll_track_frames > 0 {
+                                if let Some(sel) = self.selected {
+                                    if let Some(row) = indices.iter().position(|&i| i == sel) {
+                                        let spacing = ui.spacing().item_spacing.y;
+                                        list_scroll = list_scroll
+                                            .vertical_scroll_offset(row as f32 * (row_h + spacing));
+                                        self.scroll_track_frames = 0;
+                                    }
+                                }
+                                if self.scroll_track_frames > 0 {
+                                    self.scroll_track_frames -= 1;
+                                    ui.ctx().request_repaint();
                                 }
                             }
-                            if self.scroll_track_frames > 0 {
-                                self.scroll_track_frames -= 1;
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                        list_scroll.show_rows(ui, row_h, indices.len(), |ui, row_range| {
+                            list_scroll.show_rows(ui, row_h, indices.len(), |ui, row_range| {
                                 for row in row_range {
                                     let idx = indices[row];
                                     let track = &self.library.tracks[idx];
@@ -8596,25 +8606,26 @@ impl eframe::App for HiFiApp {
                                     };
 
                                     // Clip to cell so long titles never paint over artist.
-                                    let paint_left = |ui: &mut egui::Ui,
-                                                     rect: egui::Rect,
-                                                     text: &str,
-                                                     color: egui::Color32,
-                                                     size: f32,
-                                                     mono: bool| {
-                                        let font = if mono {
-                                            egui::FontId::monospace(size)
-                                        } else {
-                                            egui::FontId::proportional(size)
+                                    let paint_left =
+                                        |ui: &mut egui::Ui,
+                                         rect: egui::Rect,
+                                         text: &str,
+                                         color: egui::Color32,
+                                         size: f32,
+                                         mono: bool| {
+                                            let font = if mono {
+                                                egui::FontId::monospace(size)
+                                            } else {
+                                                egui::FontId::proportional(size)
+                                            };
+                                            ui.painter().with_clip_rect(rect).text(
+                                                egui::pos2(rect.left() + 2.0, rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                text,
+                                                font,
+                                                color,
+                                            );
                                         };
-                                        ui.painter().with_clip_rect(rect).text(
-                                            egui::pos2(rect.left() + 2.0, rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            text,
-                                            font,
-                                            color,
-                                        );
-                                    };
 
                                     // #
                                     paint_left(
@@ -8670,11 +8681,9 @@ impl eframe::App for HiFiApp {
                                     let star_rect = cell(x, star_w);
                                     let mut star_clicked = false;
                                     ui.allocate_new_ui(
-                                        egui::UiBuilder::new()
-                                            .max_rect(star_rect)
-                                            .layout(egui::Layout::left_to_right(
-                                                egui::Align::Center,
-                                            )),
+                                        egui::UiBuilder::new().max_rect(star_rect).layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                        ),
                                         |ui| {
                                             ui.set_width(star_w);
                                             ui.spacing_mut().item_spacing.x = 1.0;
@@ -8760,7 +8769,7 @@ impl eframe::App for HiFiApp {
                                         Self::mark_click(
                                             &mut self.marked,
                                             &mut self.mark_anchor,
-                                            &indices,
+                                            indices,
                                             idx,
                                             mods.ctrl || mods.command,
                                             mods.shift,
@@ -8781,7 +8790,12 @@ impl eframe::App for HiFiApp {
                                             {
                                                 row_resp.show_tooltip_text(&title);
                                             } else if artist_rect.contains(pos)
-                                                && text_wider_than(ui, &artist, 12.0, artist_w - 4.0)
+                                                && text_wider_than(
+                                                    ui,
+                                                    &artist,
+                                                    12.0,
+                                                    artist_w - 4.0,
+                                                )
                                             {
                                                 row_resp.show_tooltip_text(&artist);
                                             }
@@ -8789,51 +8803,51 @@ impl eframe::App for HiFiApp {
                                     }
                                 }
                             });
-                        if let Some(idx) = play_clicked {
-                            self.play_index(idx);
-                        }
-                        if let Some((idx, stars)) = rating_set {
-                            if self.library.tracks.get(idx).is_some() {
-                                self.library.tracks[idx].set_rating(stars);
-                                self.library.note_tracks_changed();
-                                self.mark_persist();
+                            if let Some(idx) = play_clicked {
+                                self.play_index(idx);
                             }
-                        }
-                        if let Some((idx, stars)) = album_rating_set {
-                            let n = self.library.set_album_rating(idx, stars);
-                            if n > 0 {
-                                self.status_line = self.tr().tf2("album_rated", stars, n);
-                                self.mark_persist();
+                            if let Some((idx, stars)) = rating_set {
+                                if self.library.tracks.get(idx).is_some() {
+                                    self.library.tracks[idx].set_rating(stars);
+                                    self.library.note_tracks_changed();
+                                    self.mark_persist();
+                                }
                             }
-                        }
-                        if let Some((idx, front)) = queue_action {
-                            self.enqueue(idx, front);
-                        }
-                        if let Some(idx) = remove_track {
-                            self.remove_track_from_library(idx);
-                        }
-                        if let Some((title, artist)) = google_query {
-                            self.google_search(&title, &artist);
-                        }
-                        if convert_marked {
-                            let jobs = self.convert_sources_for_marks();
-                            self.open_convert_dialog(jobs);
-                        }
-                        if let Some(idx) = edit_track {
-                            self.open_playlist_edit(false, idx);
-                        }
-                        if let Some((idx, add)) = album_fav_toggle {
-                            let stars = if add { 5 } else { 0 };
-                            let n = self.library.set_album_rating(idx, stars);
-                            if n > 0 {
-                                self.status_line = if add {
-                                    self.tr().tf("album_fav_ok", n)
-                                } else {
-                                    self.tr().tf("album_fav_cleared", n)
-                                };
-                                self.mark_persist();
+                            if let Some((idx, stars)) = album_rating_set {
+                                let n = self.library.set_album_rating(idx, stars);
+                                if n > 0 {
+                                    self.status_line = self.tr().tf2("album_rated", stars, n);
+                                    self.mark_persist();
+                                }
                             }
-                        }
+                            if let Some((idx, front)) = queue_action {
+                                self.enqueue(idx, front);
+                            }
+                            if let Some(idx) = remove_track {
+                                self.remove_track_from_library(idx);
+                            }
+                            if let Some((title, artist)) = google_query {
+                                self.google_search(&title, &artist);
+                            }
+                            if convert_marked {
+                                let jobs = self.convert_sources_for_marks();
+                                self.open_convert_dialog(jobs);
+                            }
+                            if let Some(idx) = edit_track {
+                                self.open_playlist_edit(false, idx);
+                            }
+                            if let Some((idx, add)) = album_fav_toggle {
+                                let stars = if add { 5 } else { 0 };
+                                let n = self.library.set_album_rating(idx, stars);
+                                if n > 0 {
+                                    self.status_line = if add {
+                                        self.tr().tf("album_fav_ok", n)
+                                    } else {
+                                        self.tr().tf("album_fav_cleared", n)
+                                    };
+                                    self.mark_persist();
+                                }
+                            }
                         }
                     }
                     RightTab::Queue => {
@@ -8850,9 +8864,16 @@ impl eframe::App for HiFiApp {
                     }
                 }
             });
+    }
 
-        self.poll_lyrics(snap.duration_secs);
-
+    fn draw_center_panel(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &crate::engine::player::PlayerSnapshot,
+        cover_tex: Option<egui::TextureHandle>,
+        _third: f32,
+    ) {
+        let tr = self.tr();
         // —— Center: cover + meters / lyrics ——
         egui::CentralPanel::default()
             .frame(
@@ -9047,10 +9068,10 @@ impl eframe::App for HiFiApp {
                                 );
                             }
                             self.paint_viz_selection(
-                                ui, wave_rect, inset_l, inset_r, live, &snap, dur,
+                                ui, wave_rect, inset_l, inset_r, live, snap, dur,
                             );
                             if let Some(seek) = self.handle_viz_pointer(
-                                ui, &wave_resp, wave_rect, inset_l, inset_r, live, &snap, dur, true,
+                                ui, &wave_resp, wave_rect, inset_l, inset_r, live, snap, dur, true,
                             ) {
                                 self.engine.send(EngineCommand::Seek(seek.max(0.0)));
                             }
@@ -9204,7 +9225,7 @@ impl eframe::App for HiFiApp {
                                 plot_inset_l,
                                 inset_r,
                                 live,
-                                &snap,
+                                snap,
                                 dur,
                             );
                             if self.viz_mode == VizModePersist::Staff {
@@ -9218,7 +9239,7 @@ impl eframe::App for HiFiApp {
                                 plot_inset_l,
                                 inset_r,
                                 live,
-                                &snap,
+                                snap,
                                 dur,
                                 self.viz_mode != VizModePersist::Staff,
                             ) {
@@ -9267,10 +9288,12 @@ impl eframe::App for HiFiApp {
 
                 if (lyrics_on || hide_viz) && lyrics_h > 0.0 {
                     ui.add_space(4.0);
-                    self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs, &snap, !lyrics_on);
+                    self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs, snap, !lyrics_on);
                 }
             });
+    }
 
+    fn finish_frame(&mut self, ctx: &egui::Context, snap: &crate::engine::player::PlayerSnapshot) {
         self.poll_library_save();
         if persist::library_save_due(
             self.persist_dirty,
@@ -9285,7 +9308,9 @@ impl eframe::App for HiFiApp {
         self.poll_settings_save();
         if self.settings_dirty
             && self.settings_save_rx.is_none()
-            && self.settings_save_after.is_some_and(|t| Instant::now() >= t)
+            && self
+                .settings_save_after
+                .is_some_and(|t| Instant::now() >= t)
         {
             self.spawn_settings_save_if_idle();
         }
@@ -9312,6 +9337,21 @@ impl eframe::App for HiFiApp {
         };
         ctx.request_repaint_after(delay);
     }
+}
+
+impl eframe::App for HiFiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let (snap, indices, cover_tex) = self.prepare_frame(ctx);
+        self.draw_top_chrome(ctx);
+        self.draw_engine_status(ctx, &snap);
+        self.draw_bottom_bar(ctx, &snap, &indices);
+        let third = ctx.available_rect().width() / 3.0;
+        self.draw_library_panel(ctx, third);
+        self.draw_playlist_panel(ctx, third, &indices, &snap);
+        self.poll_lyrics(snap.duration_secs);
+        self.draw_center_panel(ctx, &snap, cover_tex, third);
+        self.finish_frame(ctx, &snap);
+    }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "windows")]
@@ -9334,12 +9374,7 @@ impl eframe::App for HiFiApp {
     }
 }
 
-
-fn prime_should_skip(
-    last: Option<&(PathBuf, Instant)>,
-    path: &Path,
-    now: Instant,
-) -> bool {
+fn prime_should_skip(last: Option<&(PathBuf, Instant)>, path: &Path, now: Instant) -> bool {
     last.is_some_and(|(asked, at)| {
         asked == path
             && now
@@ -9357,10 +9392,22 @@ mod prime_tests {
         let now = Instant::now();
         let path = PathBuf::from("Z:/music/a.flac");
         let asked = (path.clone(), now);
-        assert!(prime_should_skip(Some(&asked), &path, now + Duration::from_millis(1)));
-        assert!(prime_should_skip(Some(&asked), &path, now + Duration::from_millis(1499)));
+        assert!(prime_should_skip(
+            Some(&asked),
+            &path,
+            now + Duration::from_millis(1)
+        ));
+        assert!(prime_should_skip(
+            Some(&asked),
+            &path,
+            now + Duration::from_millis(1499)
+        ));
         // A later real change still goes through.
-        assert!(!prime_should_skip(Some(&asked), &path, now + Duration::from_millis(1500)));
+        assert!(!prime_should_skip(
+            Some(&asked),
+            &path,
+            now + Duration::from_millis(1500)
+        ));
         // A different track is never skipped.
         assert!(!prime_should_skip(
             Some(&asked),

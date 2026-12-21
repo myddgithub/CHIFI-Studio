@@ -1,7 +1,8 @@
-CHIFI Player · C 档立项
+CHIFI Studio · 设计说明
 =======================
 
-版本 0.2.21。窗口、托盘和安装目录叫 CHIFI Player。资料库仍在 %APPDATA%\HiFiPlayer。
+当前版本 0.6.7。窗口、托盘、程序名和发布包叫 CHIFI Studio。Cargo 包名是 chifi_studio。资料库仍在 %APPDATA%\HiFiPlayer。
+下面各节保留当时的立项和改名记录，其中的 0.2.x 版本号和 CHIFI Player 名称是历史写法。0.6.3 之后的审核修改见文末。
 0.2.21：Windows、macOS arm64、macOS Intel 三个安装包一起发布，标题为 CHIFI Player 加版本号。
 0.2.20：直推收起图之后，封面高度不变，歌词只接原来图的那一块。
 0.2.19：找不到歌词时，歌词区跟着当前输出。直推 DSD64 显示 176400 Hz · DSD64 DoP，不再停在 48000 Hz。
@@ -11,7 +12,7 @@ CHIFI Player · C 档立项
 0.2.12：波形、语图和音高按绝对时间每 4 秒画一页，页内只移动播放线。普通 PCM 解出约 1.5 秒就出声，当前曲优先保持超前，下一首只预解开头。音高图与语图、频谱共用时间刻度。
 0.2.8：蓝牙音箱（枚举器 BTHENUM / BTHHFENUM）不打开 WASAPI 独占，以免端点掉线后刷新不到、切歌回到电脑扬声器。新出现的蓝牙音箱会记成当前输出。
 已做：WASAPI 独占 PCM、立体声 DoP、ASIO 原生 1-bit（日常包不链接）、UPnP 渲染器 / Chromecast、CUE 分轨和收听配置。
-日常安装包不编 ASIO。原生 1-bit 要用本机 SDK 另编；驱动不接受时改走 DoP。
+日常安装包不编 ASIO，发布页也不提供 ASIO 包。仓库不含 Steinberg ASIO SDK。原生 1-bit 要自行取得 SDK、在本机另编，并遵守 Steinberg 的协议；驱动不接受时改走 DoP。本机编出的 ASIO 程序只留作自用。
 Chromecast 若要求设备认证，这一版改回本机播放。
 
 1. Exclusive PCM（本版）

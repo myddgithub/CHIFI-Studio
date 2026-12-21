@@ -52,10 +52,7 @@ impl HiFiApp {
             let shift = self.engine.snapshot().pitch_semitones;
             let can_save = shift != 0
                 && self.shift_save_rx.is_none()
-                && set
-                    .as_ref()
-                    .and_then(|s| s.instrumental.as_ref())
-                    .is_some();
+                && set.as_ref().and_then(|s| s.instrumental.as_ref()).is_some();
             let save = ui.add_enabled(
                 can_save,
                 egui::Button::new(bright(&tr.t("transpose_save"))).small(),
@@ -105,7 +102,8 @@ impl HiFiApp {
                     }
                 });
             if next != shift {
-                self.engine.send(EngineCommand::SetPitchShift(next.clamp(-12, 12)));
+                self.engine
+                    .send(EngineCommand::SetPitchShift(next.clamp(-12, 12)));
             }
             if shift != 0
                 && ui
@@ -119,10 +117,7 @@ impl HiFiApp {
 
         ui.add_space(2.0);
         if ui
-            .checkbox(
-                &mut self.separator.keep_hf,
-                bright(&tr.t("sep_keep_hf")),
-            )
+            .checkbox(&mut self.separator.keep_hf, bright(&tr.t("sep_keep_hf")))
             .on_hover_text(tr.t("sep_keep_hf_tip"))
             .changed()
         {
@@ -297,7 +292,10 @@ impl HiFiApp {
         ui.collapsing(bright(&tr.t("sep_advanced")), |ui| {
             ui.label(bright(&tr.t("sep_cmd")).small());
             if ui
-                .add(egui::TextEdit::singleline(&mut self.separator.cmd).desired_width(f32::INFINITY))
+                .add(
+                    egui::TextEdit::singleline(&mut self.separator.cmd)
+                        .desired_width(f32::INFINITY),
+                )
                 .changed()
             {
                 self.mark_settings();
@@ -332,7 +330,7 @@ impl HiFiApp {
                 .strong()
                 .size(theme::palette().heading_pt - 1.0),
         )
-            .on_hover_text(tr.t("viz_section_tip"));
+        .on_hover_text(tr.t("viz_section_tip"));
         if self.dsd_mode.wants_bitperfect() {
             ui.label(bright(&tr.t("viz_hidden_direct")).small());
         }
@@ -524,10 +522,7 @@ impl HiFiApp {
                     self.mark_settings();
                 }
                 if ui
-                    .checkbox(
-                        &mut self.staff_pinyin_tone,
-                        bright(&tr.t("staff_pinyin")),
-                    )
+                    .checkbox(&mut self.staff_pinyin_tone, bright(&tr.t("staff_pinyin")))
                     .on_hover_text(tr.t("staff_pinyin_tip"))
                     .changed()
                 {
@@ -601,17 +596,17 @@ impl HiFiApp {
             ui.horizontal_wrapped(|ui| {
                 let busy = self.score_job.is_some();
                 if ui
-                    .add_enabled(!busy && self.score_track.is_some(), egui::Button::new(bright(&tr.t("score_save"))))
+                    .add_enabled(
+                        !busy && self.score_track.is_some(),
+                        egui::Button::new(bright(&tr.t("score_save"))),
+                    )
                     .on_hover_text(tr.t("score_save_vocals_tip"))
                     .clicked()
                 {
                     self.start_score_save();
                 }
-                let can_export = !busy
-                    && self
-                        .score
-                        .as_ref()
-                        .is_some_and(|score| score.has_notes());
+                let can_export =
+                    !busy && self.score.as_ref().is_some_and(|score| score.has_notes());
                 if ui
                     .add_enabled(can_export, egui::Button::new(bright(&tr.t("score_export"))))
                     .on_hover_text(tr.t("score_export_tip"))
@@ -620,7 +615,10 @@ impl HiFiApp {
                     self.export_saved_staff();
                 }
                 if ui
-                    .add_enabled(self.score_track.is_some(), egui::Button::new(bright(&tr.t("align_import"))))
+                    .add_enabled(
+                        self.score_track.is_some(),
+                        egui::Button::new(bright(&tr.t("align_import"))),
+                    )
                     .on_hover_text(tr.t("align_import_tip"))
                     .clicked()
                 {
@@ -638,16 +636,16 @@ impl HiFiApp {
                 {
                     self.start_sofa_align();
                 }
-                if aligning
-                    && ui
-                        .button(bright(&tr.t("sofa_cancel")))
-                        .clicked()
-                {
+                if aligning && ui.button(bright(&tr.t("sofa_cancel"))).clicked() {
                     if let Some(job) = self.align_job.as_ref() {
                         job.cancel();
                     }
                 }
-                let can_study = can_export && self.align.as_ref().is_some_and(|align| align.has_syllables());
+                let can_study = can_export
+                    && self
+                        .align
+                        .as_ref()
+                        .is_some_and(|align| align.has_syllables());
                 if ui
                     .add_enabled(can_study, egui::Button::new(bright(&tr.t("study_export"))))
                     .on_hover_text(tr.t("study_export_tip"))
@@ -682,11 +680,7 @@ impl HiFiApp {
                 {
                     self.choose_sofa_model();
                 }
-                if installing_sofa
-                    && ui
-                        .button(bright(&tr.t("sofa_install_cancel")))
-                        .clicked()
-                {
+                if installing_sofa && ui.button(bright(&tr.t("sofa_install_cancel"))).clicked() {
                     if let Some(installer) = self.sofa_installer.as_ref() {
                         installer.cancel();
                     }
@@ -761,9 +755,9 @@ impl HiFiApp {
                 }
                 ui.label(bright(&tr.t("score_export_time_font")).small())
                     .on_hover_text(tr.t("score_export_time_font_tip"));
-                let time_shown = self.score_export_time_font.unwrap_or_else(|| {
-                    score_export::default_time_font(self.score_export_secs)
-                });
+                let time_shown = self
+                    .score_export_time_font
+                    .unwrap_or_else(|| score_export::default_time_font(self.score_export_secs));
                 let time_before = self.score_export_time_font;
                 egui::ComboBox::from_id_salt("score_export_time_font")
                     .selected_text(bright(&format!("{time_shown:.0}")))
@@ -909,12 +903,18 @@ impl HiFiApp {
                         let mut tip = if self.lang == Lang::En {
                             format!(
                                 "F0 {:.0}–{:.0} Hz · staff {:.0}–{:.0} Hz",
-                                preset.f_min, preset.f_max, preset.staff_min_hz, preset.staff_max_hz
+                                preset.f_min,
+                                preset.f_max,
+                                preset.staff_min_hz,
+                                preset.staff_max_hz
                             )
                         } else {
                             format!(
                                 "基频 {:.0}–{:.0} Hz · 五线谱 {:.0}–{:.0} Hz",
-                                preset.f_min, preset.f_max, preset.staff_min_hz, preset.staff_max_hz
+                                preset.f_min,
+                                preset.f_max,
+                                preset.staff_min_hz,
+                                preset.staff_max_hz
                             )
                         };
                         if preset.key == "pitch_preset_wide" {
@@ -979,10 +979,7 @@ impl HiFiApp {
             });
             ui.horizontal(|ui| {
                 if ui
-                    .checkbox(
-                        &mut self.pitch_params.smooth,
-                        bright(&tr.t("pitch_smooth")),
-                    )
+                    .checkbox(&mut self.pitch_params.smooth, bright(&tr.t("pitch_smooth")))
                     .on_hover_text(tr.t("pitch_smooth_tip"))
                     .changed()
                 {

@@ -1,6 +1,6 @@
 # 本地 CLI / Build 交接（含 B / C 规划摘要）
 
-> 本文件是 0.2.x 时期的本地 CLI / 构建交接，已过时。当前版本、功能与构建方式见 README.md、CHANGELOG.txt 和 构建说明.txt；macOS 发布步骤仍见 HANDOFF-MACOS.md。
+> 当前版本是 0.6.7。功能与构建方式见 README.md、CHANGELOG.txt 和 构建说明.txt；macOS 发布步骤见 HANDOFF-MACOS.md。下面保留 0.1 和 0.2 时期的交接记录，其中的版本号和 hifi-player 标签是当时的写法。
 
 云端已收工。完整版（优先级与验收）：项目 Agent Store  
 `docs/hifi-player-local-cli-handoff.md`
@@ -54,7 +54,7 @@ git pull
 
 ## C 档
 
-当前是 0.2.21：播放器名 CHIFI Studio。再次打开只停在上次曲目，不自动解码。找不到歌词时显示正在播放的采样率。SDK 程序对立体声 ISO 走 ASIO 1-bit。日常包改为 DoP 独占。在 0.2.9 改名之上，接上音高图、4 秒分页和普通音频边解边播。此前为 Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接）、UPnP 渲染器推送 / Chromecast、CUE 分轨、收听配置，以及蓝牙音箱保持共享。立项说明在 `设计说明.txt`。
-C 档五项都已落地。资料库目录没有改。
+0.2.21 当时的状态：播放器名 CHIFI Studio。再次打开只停在上次曲目，不自动解码。找不到歌词时显示正在播放的采样率。SDK 程序对立体声 ISO 走 ASIO 1-bit。日常包改为 DoP 独占。在 0.2.9 改名之上，接上音高图、4 秒分页和普通音频边解边播。此前为 Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接）、UPnP 渲染器推送 / Chromecast、CUE 分轨、收听配置，以及蓝牙音箱保持共享。立项说明在 `设计说明.txt`。
+C 档五项都已落地。资料库目录没有改。当前版本以 README.md 和 CHANGELOG.txt 为准。
 
 分支：`cursor/hifi-player-macos-cfd3` · PR #3

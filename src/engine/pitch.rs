@@ -113,7 +113,11 @@ pub fn estimate_key(hist: &[f32; 12]) -> Option<KeyEstimate> {
             for i in 0..12 {
                 p[i] = profile[i] as f64;
                 let v = hist[(tonic + i) % 12];
-                h[i] = if v.is_finite() { v.max(0.0) as f64 } else { 0.0 };
+                h[i] = if v.is_finite() {
+                    v.max(0.0) as f64
+                } else {
+                    0.0
+                };
             }
             let pm = p.iter().sum::<f64>() / 12.0;
             let hm = h.iter().sum::<f64>() / 12.0;
@@ -132,7 +136,7 @@ pub fn estimate_key(hist: &[f32; 12]) -> Option<KeyEstimate> {
                 continue;
             }
             let score = (num / denom) as f32;
-            if best.map_or(true, |(s, _, _)| score > s) {
+            if best.is_none_or(|(s, _, _)| score > s) {
                 best = Some((score, tonic as u8, minor));
             }
         }
@@ -180,7 +184,17 @@ pub fn contour_from_mono(
         conf[c] = c0;
     }
 
-    cleanup_contour(&mut hz, &mut conf, p.min_conf, p.smooth, p.jump_semitones, p.fold_octaves, p.f_min, p.f_max, p.jump_frames);
+    cleanup_contour(
+        &mut hz,
+        &mut conf,
+        p.min_conf,
+        p.smooth,
+        p.jump_semitones,
+        p.fold_octaves,
+        p.f_min,
+        p.f_max,
+        p.jump_frames,
+    );
     PitchContour { cols, hz, conf }
 }
 
@@ -209,7 +223,9 @@ pub fn contour_from_stereo_overview(
 
     for c in 0..cols {
         let center = ((c as f64 + 0.5) / cols as f64 * frames as f64) as usize;
-        let start = center.saturating_sub(win / 2).min(frames.saturating_sub(win));
+        let start = center
+            .saturating_sub(win / 2)
+            .min(frames.saturating_sub(win));
         for i in 0..win {
             let f = start + i;
             mono[i] = (samples[f * 2] + samples[f * 2 + 1]) * 0.5;
@@ -252,14 +268,7 @@ fn cleanup_contour(
     if smooth {
         median3(hz);
     }
-    limit_jumps(
-        hz,
-        jump_semitones,
-        fold_octaves,
-        f_min,
-        f_max,
-        jump_frames,
-    );
+    limit_jumps(hz, jump_semitones, fold_octaves, f_min, f_max, jump_frames);
 }
 
 /// 3-point median over voiced frames: removes single-frame noise without
@@ -676,7 +685,10 @@ pub fn spelled_note_name(midi: i32, key: Option<KeyEstimate>) -> String {
         -1 => "b",
         _ => "",
     };
-    format!("{}{}{}", LETTERS[spelled.letter as usize], acc, spelled.octave)
+    format!(
+        "{}{}{}",
+        LETTERS[spelled.letter as usize], acc, spelled.octave
+    )
 }
 
 /// Staff steps of the key-signature accidentals, treble or bass, in writing order.
@@ -733,7 +745,10 @@ mod tests {
     fn jump_limiter_catches_octave_errors() {
         let mut hz = vec![220.0, 220.0, 440.0, 220.0, 220.0];
         super::limit_jumps(&mut hz, 6.0, true, 50.0, 1600.0, 5);
-        assert_eq!(hz[2], 220.0, "12 st spike should be corrected at a 6 st limit");
+        assert_eq!(
+            hz[2], 220.0,
+            "12 st spike should be corrected at a 6 st limit"
+        );
 
         let mut hz2 = vec![220.0, 220.0, 440.0, 220.0, 220.0];
         super::limit_jumps(&mut hz2, 12.0, true, 50.0, 1600.0, 5);
@@ -741,7 +756,10 @@ mod tests {
 
         let mut hz3 = vec![220.0, 220.0, 440.0, 220.0, 220.0];
         super::limit_jumps(&mut hz3, 6.0, false, 50.0, 1600.0, 5);
-        assert_eq!(hz3[2], 220.0, "without folding the outlier falls back to the median");
+        assert_eq!(
+            hz3[2], 220.0,
+            "without folding the outlier falls back to the median"
+        );
     }
 
     #[test]
@@ -784,8 +802,12 @@ mod tests {
     #[test]
     fn note_marks_name_c3_and_g5() {
         let marks = super::note_scale_marks(50.0, 1600.0);
-        assert!(marks.iter().any(|(hz, name)| name == "C3" && (*hz - 130.81).abs() < 0.2));
-        assert!(marks.iter().any(|(hz, name)| name == "G5" && (*hz - 783.99).abs() < 0.2));
+        assert!(marks
+            .iter()
+            .any(|(hz, name)| name == "C3" && (*hz - 130.81).abs() < 0.2));
+        assert!(marks
+            .iter()
+            .any(|(hz, name)| name == "G5" && (*hz - 783.99).abs() < 0.2));
         assert!(super::hz_scale_marks(80.0, 800.0) == vec![100.0, 200.0, 400.0, 800.0]);
     }
 
@@ -816,7 +838,10 @@ mod tests {
             minor: false,
         });
         assert_eq!(key_signature(7, false).count, 1);
-        assert_eq!(key_signature_steps(key_signature(7, false), false), vec![(38, 1)]);
+        assert_eq!(
+            key_signature_steps(key_signature(7, false), false),
+            vec![(38, 1)]
+        );
         assert_eq!(note_accidental(66, g_major), None); // F# in G major
         assert_eq!(note_accidental(65, g_major), Some(0)); // F natural needs a natural
         assert_eq!(spell_midi(70, f_major).step, 34); // Bb4 sits on B4

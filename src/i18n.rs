@@ -1141,9 +1141,7 @@ mod tests {
                     continue;
                 };
                 let key = &body[..end];
-                if !key.is_empty()
-                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
+                if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     keys.push(key.to_string());
                 }
             }
@@ -1179,7 +1177,10 @@ mod tests {
             .filter(|key| zh(key) == key.as_str() || en(key) == key.as_str())
             .cloned()
             .collect();
-        assert!(missing.is_empty(), "keys without a translation: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "keys without a translation: {missing:?}"
+        );
     }
 
     #[test]

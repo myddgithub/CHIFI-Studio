@@ -678,10 +678,7 @@ impl HiFiApp {
                         egui::Stroke::new(1.0_f32, theme::BORDER()),
                     );
                     ui.painter().text(
-                        egui::pos2(
-                            cell(x, dur_w).right() - 2.0,
-                            row_rect.center().y,
-                        ),
+                        egui::pos2(cell(x, dur_w).right() - 2.0, row_rect.center().y),
                         egui::Align2::RIGHT_CENTER,
                         dur_txt,
                         egui::FontId::monospace(11.0),
@@ -749,7 +746,11 @@ impl HiFiApp {
         }
         if let Some(add) = sheet_fav_toggle {
             let stars = if add { 5 } else { 0 };
-            let count = self.cue.as_ref().map(|sheet| sheet.tracks.len()).unwrap_or(0);
+            let count = self
+                .cue
+                .as_ref()
+                .map(|sheet| sheet.tracks.len())
+                .unwrap_or(0);
             self.set_cue_sheet_rating(stars);
             if count > 0 {
                 self.status_line = if add {
@@ -859,7 +860,10 @@ impl HiFiApp {
                 .checkbox(&mut self.dsp.eq_on, compact(&tr.t("eq")))
                 .changed();
             for (key, apply) in [
-                ("flat", DspSettings::eq_preset_flat as fn() -> [f32; EQ_BANDS]),
+                (
+                    "flat",
+                    DspSettings::eq_preset_flat as fn() -> [f32; EQ_BANDS],
+                ),
                 ("bass", DspSettings::eq_preset_bass),
                 ("rock", DspSettings::eq_preset_rock),
                 ("vocal", DspSettings::eq_preset_vocal),
@@ -1072,9 +1076,7 @@ impl HiFiApp {
                                 self.cache_confirm = Some(*kind);
                             }
                         }
-                        if confirming
-                            && ui.button(bright(&tr.t("sep_cancel")).small()).clicked()
-                        {
+                        if confirming && ui.button(bright(&tr.t("sep_cancel")).small()).clicked() {
                             self.cache_confirm = None;
                         }
                     });
@@ -1147,22 +1149,16 @@ impl HiFiApp {
         source_items.extend(
             lyrics::LyricsProvider::ALL
                 .iter()
-                .map(|&provider| {
-                    (
-                        LyricsPick::Online(provider),
-                        tr.t(provider.label_key()),
-                    )
-                }),
+                .map(|&provider| (LyricsPick::Online(provider), tr.t(provider.label_key()))),
         );
         let mut picked = None;
         let mut manual_open = false;
         panel_response
             .on_hover_text(source_hint)
             .context_menu(|ui| {
-                ui.style_mut().text_styles.insert(
-                    egui::TextStyle::Body,
-                    egui::FontId::proportional(menu_font),
-                );
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Body, egui::FontId::proportional(menu_font));
                 ui.style_mut().text_styles.insert(
                     egui::TextStyle::Button,
                     egui::FontId::proportional(menu_font),
@@ -1180,9 +1176,7 @@ impl HiFiApp {
                 );
                 ui.separator();
                 for (pick, label) in &source_items {
-                    let text = egui::RichText::new(label)
-                        .size(menu_font)
-                        .color(menu_text);
+                    let text = egui::RichText::new(label).size(menu_font).color(menu_text);
                     if ui.selectable_label(current_pick == *pick, text).clicked() {
                         picked = Some(*pick);
                         ui.close_menu();
@@ -1210,85 +1204,81 @@ impl HiFiApp {
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
             if !info_only {
                 ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(tr.t("lyrics"))
-                        .color(theme::TEXT_BRIGHT())
-                        .small()
-                        .strong(),
-                );
-                if !self.lyrics_status.is_empty() {
                     ui.label(
-                        egui::RichText::new(&self.lyrics_status)
-                            .color(theme::TEXT_DIM())
-                            .small(),
+                        egui::RichText::new(tr.t("lyrics"))
+                            .color(theme::TEXT_BRIGHT())
+                            .small()
+                            .strong(),
                     );
-                }
-                if ui
-                    .small_button(tr.t("lyrics_manual"))
-                    .on_hover_text(tr.t("lyrics_manual_hint"))
-                    .clicked()
-                {
-                    manual_open = true;
-                }
-                // Timeline nudge: 向前 = earlier (+), 向后 = later (−). Right-click ±0.1s.
-                if self.lyrics.synced && !self.lyrics.lines.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let off = self.lyrics_offset_secs;
-                        let off_label = if off.abs() < 0.05 {
-                            "0.0s".to_string()
-                        } else {
-                            format!("{off:+.1}s")
-                        };
-                        let tip = tr.tf("lyrics_offset_tip", &off_label);
-                        if ui
-                            .small_button("↺")
-                            .on_hover_text(format!("{} · {}", tip, tr.t("lyrics_offset_reset")))
-                            .clicked()
-                        {
-                            self.reset_lyrics_offset();
-                        }
-                        let fine = tr.t("lyrics_offset_fine");
-                        let earlier = ui
-                            .small_button("+0.5")
-                            .on_hover_text(format!(
+                    if !self.lyrics_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.lyrics_status)
+                                .color(theme::TEXT_DIM())
+                                .small(),
+                        );
+                    }
+                    if ui
+                        .small_button(tr.t("lyrics_manual"))
+                        .on_hover_text(tr.t("lyrics_manual_hint"))
+                        .clicked()
+                    {
+                        manual_open = true;
+                    }
+                    // Timeline nudge: 向前 = earlier (+), 向后 = later (−). Right-click ±0.1s.
+                    if self.lyrics.synced && !self.lyrics.lines.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let off = self.lyrics_offset_secs;
+                            let off_label = if off.abs() < 0.05 {
+                                "0.0s".to_string()
+                            } else {
+                                format!("{off:+.1}s")
+                            };
+                            let tip = tr.tf("lyrics_offset_tip", &off_label);
+                            if ui
+                                .small_button("↺")
+                                .on_hover_text(format!("{} · {}", tip, tr.t("lyrics_offset_reset")))
+                                .clicked()
+                            {
+                                self.reset_lyrics_offset();
+                            }
+                            let fine = tr.t("lyrics_offset_fine");
+                            let earlier = ui.small_button("+0.5").on_hover_text(format!(
                                 "{} · {} · {}",
                                 tip,
                                 tr.t("lyrics_offset_earlier"),
                                 fine
                             ));
-                        if earlier.clicked() {
-                            self.nudge_lyrics_offset(0.5);
-                        }
-                        if earlier.secondary_clicked() {
-                            self.nudge_lyrics_offset(0.1);
-                        }
-                        ui.label(
-                            egui::RichText::new(&off_label)
-                                .color(if off.abs() < 0.05 {
-                                    theme::TEXT_DIM()
-                                } else {
-                                    theme::ACCENT()
-                                })
-                                .small()
-                                .monospace(),
-                        );
-                        let later = ui
-                            .small_button("−0.5")
-                            .on_hover_text(format!(
+                            if earlier.clicked() {
+                                self.nudge_lyrics_offset(0.5);
+                            }
+                            if earlier.secondary_clicked() {
+                                self.nudge_lyrics_offset(0.1);
+                            }
+                            ui.label(
+                                egui::RichText::new(&off_label)
+                                    .color(if off.abs() < 0.05 {
+                                        theme::TEXT_DIM()
+                                    } else {
+                                        theme::ACCENT()
+                                    })
+                                    .small()
+                                    .monospace(),
+                            );
+                            let later = ui.small_button("−0.5").on_hover_text(format!(
                                 "{} · {} · {}",
                                 tip,
                                 tr.t("lyrics_offset_later"),
                                 fine
                             ));
-                        if later.clicked() {
-                            self.nudge_lyrics_offset(-0.5);
-                        }
-                        if later.secondary_clicked() {
-                            self.nudge_lyrics_offset(-0.1);
-                        }
-                    });
-                }
-            });
+                            if later.clicked() {
+                                self.nudge_lyrics_offset(-0.5);
+                            }
+                            if later.secondary_clicked() {
+                                self.nudge_lyrics_offset(-0.1);
+                            }
+                        });
+                    }
+                });
             }
             if info_only || self.lyrics.lines.is_empty() {
                 // No lyrics selected (or none available): metadata only.
@@ -1322,10 +1312,7 @@ impl HiFiApp {
                             } else {
                                 snap.duration_secs
                             };
-                            let mut parts: Vec<String> = vec![
-                                t.format_label(),
-                                format_time(dur),
-                            ];
+                            let mut parts: Vec<String> = vec![t.format_label(), format_time(dur)];
                             // The library copy is often the 48 kHz probe taken before DoP
                             // opened. While this track is loaded, show the same rate as
                             // the status line and the transport.
@@ -1378,17 +1365,13 @@ impl HiFiApp {
                     } else {
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                egui::RichText::new(tr.t("lyrics_none"))
-                                    .color(theme::TEXT_DIM()),
+                                egui::RichText::new(tr.t("lyrics_none")).color(theme::TEXT_DIM()),
                             );
                         });
                     }
                 } else {
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr.t("pick_track"))
-                                .color(theme::TEXT_DIM()),
-                        );
+                        ui.label(egui::RichText::new(tr.t("pick_track")).color(theme::TEXT_DIM()));
                     });
                 }
                 return;
@@ -1455,9 +1438,8 @@ impl HiFiApp {
                                 } else {
                                     line.text.as_str()
                                 };
-                                let mut rt = egui::RichText::new(text)
-                                    .color(color)
-                                    .size(if is_active {
+                                let mut rt =
+                                    egui::RichText::new(text).color(color).size(if is_active {
                                         active_size
                                     } else {
                                         inactive_size
@@ -1514,7 +1496,11 @@ impl HiFiApp {
             self.staff_popout = false;
         }
     }
-    pub(super) fn paint_staff_surface(&mut self, ui: &mut egui::Ui, snap: &crate::engine::player::PlayerSnapshot) {
+    pub(super) fn paint_staff_surface(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &crate::engine::player::PlayerSnapshot,
+    ) {
         let dur = snap.duration_secs.max(0.001);
         let live = snap.live_window_secs > 0.0 && !snap.live_wave.is_empty();
         let left_t = if live {
@@ -1581,9 +1567,8 @@ impl HiFiApp {
             (0.0, span, (rel / span).clamp(0.0, 1.0) as f32)
         };
         let saved = self.score.as_ref().filter(|score| score.has_notes());
-        let saved_contour = saved.map(|score| {
-            score::contour_window(score, page_start, page_secs, score::PAGE_COLS)
-        });
+        let saved_contour = saved
+            .map(|score| score::contour_window(score, page_start, page_secs, score::PAGE_COLS));
         let saved_runs = saved
             .filter(|score| score.vibrato_strength() == self.vibrato_strength())
             .map(|score| score::runs_window(score, page_start, page_secs, score::PAGE_COLS));

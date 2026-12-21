@@ -4,6 +4,7 @@
 # Optional:
 #   pwsh ./packaging/pack-windows.ps1 -SkipBuild
 #   pwsh ./packaging/pack-windows.ps1 -Features asio
+#     Local ASIO zip only. Do not upload it; releases do not include ASIO.
 
 param(
     [switch]$SkipBuild,
@@ -30,7 +31,11 @@ if (-not $SkipBuild) {
 }
 
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
-$exe = Join-Path $targetDir "release\hifi_player.exe"
+$exe = Join-Path $targetDir "release\chifi_studio.exe"
+if (-not (Test-Path $exe)) {
+    $legacy = Join-Path $targetDir "release\hifi_player.exe"
+    if (Test-Path $legacy) { $exe = $legacy }
+}
 if (-not (Test-Path $exe)) {
     Write-Error "Missing $exe — build first or drop -SkipBuild"
 }
@@ -56,7 +61,7 @@ UPnP 缓存：%APPDATA%\HiFiPlayer\upnp-cache\
 关闭窗口会收到托盘并继续播放。托盘菜单「退出」才结束程序。
 设置里可勾选「优先 WASAPI 独占」。文件采样率不被接受时，会再试混音采样率的 24-bit、float 和 16-bit。蓝牙音箱只用共享模式，避免切歌回到电脑扬声器。不勾选时仍是共享模式。
 DSD 方式为 DoP 时，立体声 DSF、未压缩立体声 DFF 和立体声 SACD ISO 走 DoP。
-$(if ($Suffix -eq "-asio") { "本包含 ASIO 主机与原生 1-bit；没有 ASIO 驱动时改走 DoP / PCM。" } else { "日常包不含 ASIO 主机；需要 ASIO 时请下载 ASIO 版。" })
+$(if ($Suffix -eq "-asio") { "本包是本机自用的 ASIO 构建，不要对外发布。使用前请自行取得 Steinberg ASIO SDK，并遵守其协议。" } else { "日常包不含 ASIO 主机。ASIO 版不随发布提供；需要时请自行取得 Steinberg ASIO SDK，在本机编译，并遵守 Steinberg 的协议。" })
 网络页可将普通音频推送到 UPnP 渲染器。未选时仍在本机播放。
 可打开 CUE 分轨。设置里可保存收听配置。
 右侧「音韵」页可做人声分离（需先安装 Demucs，可一键安装）与音高分析。

@@ -1,7 +1,6 @@
 //! OS media keys / Now Playing (SMTC on Windows, Control Center on macOS).
 //! On other platforms this is a no-op stub so Linux CI can compile without libdbus.
 
-
 #[derive(Clone, Debug)]
 pub enum MediaCmd {
     Toggle,
@@ -199,9 +198,7 @@ mod imp {
                 }
                 Some(MediaCmd::SeekBy(secs))
             }
-            MediaControlEvent::SetPosition(pos) => {
-                Some(MediaCmd::SetPosition(pos.0.as_secs_f64()))
-            }
+            MediaControlEvent::SetPosition(pos) => Some(MediaCmd::SetPosition(pos.0.as_secs_f64())),
             MediaControlEvent::SetVolume(_)
             | MediaControlEvent::OpenUri(_)
             | MediaControlEvent::Raise
@@ -216,11 +213,12 @@ mod imp {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
             let wide = crate::brand::title_wide();
-            let hwnd = unsafe { FindWindowW(None, PCWSTR(wide.as_ptr())) }.unwrap_or(HWND::default());
+            let hwnd =
+                unsafe { FindWindowW(None, PCWSTR(wide.as_ptr())) }.unwrap_or(HWND::default());
             if hwnd.is_invalid() {
                 None
             } else {
-                Some(hwnd.0 as *mut std::ffi::c_void)
+                Some(hwnd.0)
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -260,4 +258,3 @@ impl OsMedia {
     ) {
     }
 }
-

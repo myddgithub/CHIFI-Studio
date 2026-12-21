@@ -15,8 +15,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, LoadImageW, SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, WM_SETICON,
+    FindWindowW, LoadImageW, SendMessageW, SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM, ICON_BIG,
+    ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, WM_SETICON,
 };
 
 static AUMID_SET: AtomicBool = AtomicBool::new(false);
@@ -51,20 +51,11 @@ pub fn apply_exe_icons_to_window() {
 
     // Resource id 1 = first RT_GROUP_ICON embedded by winresource (MAKEINTRESOURCE(1)).
     // windows-rs 0.58: pass HMODULE directly (CanInto<HINSTANCE>), not Option<HINSTANCE>.
-    let res_id = windows::core::PCWSTR(1 as *const u16);
+    let res_id = windows::core::PCWSTR(std::ptr::dangling::<u16>());
 
-    let big = unsafe {
-        LoadImageW(
-            module,
-            res_id,
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE | LR_SHARED,
-        )
-    }
-    .ok()
-    .filter(|h| !h.is_invalid());
+    let big = unsafe { LoadImageW(module, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED) }
+        .ok()
+        .filter(|h| !h.is_invalid());
 
     let small = unsafe { LoadImageW(module, res_id, IMAGE_ICON, 16, 16, LR_SHARED) }
         .ok()
@@ -76,7 +67,12 @@ pub fn apply_exe_icons_to_window() {
 
     if let Some(h) = big {
         unsafe {
-            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(h.0 as isize));
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(h.0 as isize),
+            );
             SetClassLongPtrW(hwnd, GCLP_HICON, h.0 as isize);
         }
     }

@@ -110,11 +110,12 @@ pub fn apply_sidecar_to_library(library: &mut crate::library::Library) -> bool {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let matched = sidecar.tracks.iter().find(|item| item.file == file_name);
-        if track.album.trim().is_empty() || track.album == folder_name(&folder) {
-            if !sidecar.album.is_empty() && track.album != sidecar.album {
-                track.album = sidecar.album.clone();
-                changed = true;
-            }
+        if (track.album.trim().is_empty() || track.album == folder_name(&folder))
+            && !sidecar.album.is_empty()
+            && track.album != sidecar.album
+        {
+            track.album = sidecar.album.clone();
+            changed = true;
         }
         if track.artist.trim().is_empty() {
             let artist = matched
@@ -586,7 +587,9 @@ pub fn write_file_tags(path: &Path, title: &str, artist: &str, album: &str) -> R
         let _ = fs::remove_file(&tmp);
         return Err("ffmpeg tag write failed".into());
     }
-    replace_checked(path, &tmp, |original, copy| same_audio(&ffmpeg, original, copy))
+    replace_checked(path, &tmp, |original, copy| {
+        same_audio(&ffmpeg, original, copy)
+    })
 }
 
 #[cfg(test)]
@@ -649,7 +652,11 @@ mod tests {
         let err = replace_checked(&path, &copy, |_, _| Err("different audio".into())).unwrap_err();
         assert_eq!(err, "different audio");
         assert_eq!(fs::read(&path).unwrap(), b"original audio");
-        assert_eq!(names(&dir), ["song.flac"], "no temporary or backup file is left");
+        assert_eq!(
+            names(&dir),
+            ["song.flac"],
+            "no temporary or backup file is left"
+        );
 
         // An empty copy is refused before the check even runs.
         fs::write(&copy, b"").unwrap();
@@ -724,12 +731,16 @@ mod tests {
             .unwrap();
         assert!(made.success());
         let before = audio_fingerprint(&ffmpeg, &flac).unwrap();
-        let pcm_before = crate::engine::decoder::decode_file(&flac, 44_100).unwrap().samples;
+        let pcm_before = crate::engine::decoder::decode_file(&flac, 44_100)
+            .unwrap()
+            .samples;
 
         write_file_tags(&flac, "小城故事", "邓丽君", "岛国之情歌").unwrap();
 
         assert_eq!(audio_fingerprint(&ffmpeg, &flac).unwrap(), before);
-        let pcm_after = crate::engine::decoder::decode_file(&flac, 44_100).unwrap().samples;
+        let pcm_after = crate::engine::decoder::decode_file(&flac, 44_100)
+            .unwrap()
+            .samples;
         assert_eq!(pcm_before, pcm_after, "decoded audio changed");
         let tags = crate::engine::decoder::probe_info(&flac).expect("probe");
         assert_eq!(tags.title, "小城故事");

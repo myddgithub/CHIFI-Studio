@@ -737,6 +737,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "chifi_studio"
+version = "0.6.7"
+dependencies = [
+ "anyhow",
+ "base64",
+ "cc",
+ "cpal",
+ "crossbeam-channel",
+ "dsd2pcm",
+ "eframe",
+ "egui",
+ "encoding_rs",
+ "getrandom 0.2.17",
+ "image",
+ "parking_lot",
+ "realfft",
+ "rfd",
+ "rubato",
+ "rustls",
+ "scarletbook",
+ "serde",
+ "serde_json",
+ "souvlaki",
+ "symphonia",
+ "symphonia-metadata",
+ "ureq",
+ "urlencoding",
+ "walkdir",
+ "windows 0.58.0",
+ "winresource",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1760,39 +1793,6 @@ name = "hexf-parse"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
-
-[[package]]
-name = "hifi_player"
-version = "0.6.6"
-dependencies = [
- "anyhow",
- "base64",
- "cc",
- "cpal",
- "crossbeam-channel",
- "dsd2pcm",
- "eframe",
- "egui",
- "encoding_rs",
- "getrandom 0.2.17",
- "image",
- "parking_lot",
- "realfft",
- "rfd",
- "rubato",
- "rustls",
- "scarletbook",
- "serde",
- "serde_json",
- "souvlaki",
- "symphonia",
- "symphonia-metadata",
- "ureq",
- "urlencoding",
- "walkdir",
- "windows 0.58.0",
- "winresource",
-]
 
 [[package]]
 name = "icu_collections"

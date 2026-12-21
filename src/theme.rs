@@ -315,12 +315,7 @@ fn stroke(color: Color32) -> Stroke {
     Stroke::new(1.0_f32, color)
 }
 
-fn widget(
-    bg: Color32,
-    weak: Color32,
-    border: Color32,
-    fg: Color32,
-) -> egui::style::WidgetVisuals {
+fn widget(bg: Color32, weak: Color32, border: Color32, fg: Color32) -> egui::style::WidgetVisuals {
     egui::style::WidgetVisuals {
         bg_fill: bg,
         weak_bg_fill: weak,
@@ -345,17 +340,40 @@ pub fn apply(ctx: &egui::Context, id: ThemeId) {
     // Buttons: raised fill + bright text so EQ presets stay readable.
     v.widgets.noninteractive = widget(p.bg_panel, p.bg_panel, p.border, p.text_bright);
     v.widgets.inactive = widget(p.accent_soft, p.accent_soft, p.border, p.text_bright);
-    v.widgets.hovered = widget(p.accent, p.accent, p.accent, Color32::from_rgb(255, 255, 255));
-    v.widgets.active = widget(p.bg_selected, p.bg_selected, p.accent, Color32::from_rgb(255, 255, 255));
+    v.widgets.hovered = widget(
+        p.accent,
+        p.accent,
+        p.accent,
+        Color32::from_rgb(255, 255, 255),
+    );
+    v.widgets.active = widget(
+        p.bg_selected,
+        p.bg_selected,
+        p.accent,
+        Color32::from_rgb(255, 255, 255),
+    );
     v.widgets.open = widget(p.bg_raised, p.bg_raised, p.border, p.text_bright);
     if p.is_light() {
-        v.widgets.inactive = widget(p.accent, p.accent, p.border, Color32::from_rgb(255, 252, 248));
-        v.widgets.hovered =
-            widget(p.accent_soft, p.accent_soft, p.accent, Color32::from_rgb(255, 255, 255));
+        v.widgets.inactive = widget(
+            p.accent,
+            p.accent,
+            p.border,
+            Color32::from_rgb(255, 252, 248),
+        );
+        v.widgets.hovered = widget(
+            p.accent_soft,
+            p.accent_soft,
+            p.accent,
+            Color32::from_rgb(255, 255, 255),
+        );
         v.override_text_color = Some(p.text_bright);
     } else {
-        v.widgets.inactive =
-            widget(p.accent_soft, p.accent_soft, p.border, Color32::from_rgb(255, 255, 255));
+        v.widgets.inactive = widget(
+            p.accent_soft,
+            p.accent_soft,
+            p.border,
+            Color32::from_rgb(255, 255, 255),
+        );
     }
     v.selection.bg_fill = p.bg_selected;
     v.selection.stroke = stroke(p.text_bright);
@@ -364,9 +382,9 @@ pub fn apply(ctx: &egui::Context, id: ThemeId) {
     let [br, bgc, bb, _] = p.bg.to_array();
     v.extreme_bg_color = if p.is_light() {
         Color32::from_rgb(
-            br.saturating_add(5).min(255),
-            bgc.saturating_add(5).min(255),
-            bb.saturating_add(5).min(255),
+            br.saturating_add(5),
+            bgc.saturating_add(5),
+            bb.saturating_add(5),
         )
     } else {
         Color32::from_rgb(
@@ -473,4 +491,3 @@ mod tests {
         }
     }
 }
-

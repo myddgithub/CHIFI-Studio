@@ -105,10 +105,7 @@ pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
     for area in areas {
         let (area_slot, label) = match area.slot {
             Slot::TwoChannel => (0u8, None),
-            Slot::Multichannel => (
-                1u8,
-                Some(format!("多声道 {} 声道", area.channel_count)),
-            ),
+            Slot::Multichannel => (1u8, Some(format!("多声道 {} 声道", area.channel_count))),
         };
         // Keep the plain album name for the stereo area so existing libraries
         // group it as before; the multichannel copy is labelled.
@@ -214,11 +211,7 @@ fn cache_dir_writable(dir: &Path) -> bool {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let probe = dir.join(format!(
-        ".write-check-{}-{}",
-        std::process::id(),
-        stamp
-    ));
+    let probe = dir.join(format!(".write-check-{}-{}", std::process::id(), stamp));
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -331,7 +324,7 @@ pub fn read_sacd_stereo_dsd(iso: &Path, area_slot: u8, track: u8) -> Result<(Vec
         if channels == 1 {
             left.extend_from_slice(&audio.data);
         } else {
-            for pair in audio.data.chunks_exact(2) {
+            for pair in audio.data.as_chunks::<2>().0 {
                 left.push(pair[0]);
                 right.push(pair[1]);
             }
@@ -354,12 +347,7 @@ fn slot_from_u8(v: u8) -> Slot {
     }
 }
 
-fn decode_sacd_track(
-    iso: &Path,
-    area_slot: u8,
-    track: u8,
-    target_sr: u32,
-) -> Result<DecodedTrack> {
+fn decode_sacd_track(iso: &Path, area_slot: u8, track: u8, target_sr: u32) -> Result<DecodedTrack> {
     let root = cache_root();
     fs::create_dir_all(&root)?;
     let key = {
@@ -391,7 +379,7 @@ fn decode_sacd_track(
         .toc()
         .area(slot)
         .ok_or_else(|| anyhow!("SACD area {area_slot} missing"))?;
-    let channels = area.channel_count.max(1).min(6);
+    let channels = area.channel_count.clamp(1, 6);
     let _ = area
         .tracks
         .iter()
@@ -434,8 +422,7 @@ fn decode_sacd_track(
         let mut chunk = vec![0u8; spf * ch_usize * 3];
         conv.convert(run, PcmOut::S24le(&mut chunk), None)
             .map_err(|e| anyhow!("frame PCM: {e}"))?;
-        let mut chans: Vec<Vec<f32>> =
-            (0..ch_usize).map(|_| Vec::with_capacity(spf)).collect();
+        let mut chans: Vec<Vec<f32>> = (0..ch_usize).map(|_| Vec::with_capacity(spf)).collect();
         for i in 0..spf {
             for (c, out) in chans.iter_mut().enumerate() {
                 let at = (i * ch_usize + c) * 3;
@@ -471,12 +458,44 @@ fn decode_sacd_track(
     match decoder::decode_pcm_file(&wav, target_sr) {
         Ok(track) => Ok(track),
         Err(e) => {
-            crate::engine::log_line(&format!(
-                "DSD PCM cache read failed: {e:#}; using memory"
-            ));
+            crate::engine::log_line(&format!("DSD PCM cache read failed: {e:#}; using memory"));
             decoder::decode_stereo_planes(&left, &right, pcm_sr, target_sr)
         }
     }
+}
+
+fn s24_sample(b: &[u8]) -> f32 {
+    let v = i32::from(b[0]) | (i32::from(b[1]) << 8) | (i32::from(b[2]) << 16);
+    let v = if v & 0x80_0000 != 0 {
+        v | !0xFF_FFFF
+    } else {
+        v
+    };
+    (v as f32) / 8_388_608.0
+}
+
+fn write_wav_f32_stereo(path: &Path, sr: u32, left: &[f32], right: &[f32]) -> Result<()> {
+    let n = left.len().min(right.len());
+    let data_bytes = n * 2 * 4;
+    let mut out = Vec::with_capacity(44 + data_bytes);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * 2 * 4).to_le_bytes());
+    out.extend_from_slice(&(2u16 * 4).to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    for i in 0..n {
+        out.extend_from_slice(&left[i].to_le_bytes());
+        out.extend_from_slice(&right[i].to_le_bytes());
+    }
+    fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -510,34 +529,4 @@ mod tests {
         );
         assert_eq!(sacd_artist(None, None, None), "");
     }
-}
-
-fn s24_sample(b: &[u8]) -> f32 {
-    let v = i32::from(b[0]) | (i32::from(b[1]) << 8) | (i32::from(b[2]) << 16);
-    let v = if v & 0x80_0000 != 0 { v | !0xFF_FFFF } else { v };
-    (v as f32) / 8_388_608.0
-}
-
-fn write_wav_f32_stereo(path: &Path, sr: u32, left: &[f32], right: &[f32]) -> Result<()> {
-    let n = left.len().min(right.len());
-    let data_bytes = n * 2 * 4;
-    let mut out = Vec::with_capacity(44 + data_bytes);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&sr.to_le_bytes());
-    out.extend_from_slice(&(sr * 2 * 4).to_le_bytes());
-    out.extend_from_slice(&(2u16 * 4).to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
-    for i in 0..n {
-        out.extend_from_slice(&left[i].to_le_bytes());
-        out.extend_from_slice(&right[i].to_le_bytes());
-    }
-    fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
 }

@@ -1,5 +1,6 @@
-# Local Windows build with the Steinberg ASIO SDK.
-# Optional: GitHub CI also builds the ASIO zip (it downloads the SDK itself).
+# Local Windows build with the Steinberg ASIO SDK. Personal use only; do not publish.
+# Obtain the SDK from Steinberg yourself and follow Steinberg's ASIO SDK agreement.
+# GitHub CI does not build or publish an ASIO zip.
 #
 # Requires:
 #   - VS Build Tools with "Desktop development with C++" (cl.exe + Windows SDK)
@@ -9,7 +10,7 @@
 #   - Steamberg ASIO SDK (folder containing common\asio.h);
 #     $env:CPAL_ASIO_DIR or D:\SDKs\ASIO-SDK_2.3.4
 #
-# Output: target-msvc\release\hifi_player.exe (ASIO-enabled)
+# Output: target-msvc\release\chifi_studio.exe (ASIO-enabled)
 
 $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
@@ -80,7 +81,7 @@ $cmd = "call `"$vcvars`" >nul && " +
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$exe = Join-Path $targetDir "release\hifi_player.exe"
+$exe = Join-Path $targetDir "release\chifi_studio.exe"
 if (-not (Test-Path $exe)) {
     Fail "build finished but $exe is missing"
 }

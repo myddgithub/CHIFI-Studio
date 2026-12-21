@@ -159,7 +159,11 @@ impl AlignedSyllable {
 pub fn lyric_label_width(text: &str, font: f32) -> f32 {
     let mut width = 0.0;
     for ch in text.chars() {
-        width += if ch.is_ascii() { font * 0.62 } else { font * 1.05 };
+        width += if ch.is_ascii() {
+            font * 0.62
+        } else {
+            font * 1.05
+        };
     }
     width.max(font * 0.7)
 }
@@ -197,7 +201,8 @@ pub fn load(path: &Path) -> Result<Option<AlignFile>, String> {
     if !path.is_file() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut align: AlignFile =
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
     if align.version != ALIGN_VERSION {
@@ -244,11 +249,13 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
 }
 
 fn utf16_to_string(bytes: &[u8], little: bool) -> Option<String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             if little {
                 u16::from_le_bytes([pair[0], pair[1]])
@@ -364,7 +371,11 @@ pub fn parse_textgrid(text: &str) -> Result<AlignFile, String> {
             if let Some(py) = overlapping_label(pinyin_tier, interval) {
                 let (py_text, py_plain, py_tone) = split_label(&py);
                 if syllable.pinyin.is_empty() {
-                    syllable.pinyin = if py_plain.is_empty() { py_text } else { py_plain };
+                    syllable.pinyin = if py_plain.is_empty() {
+                        py_text
+                    } else {
+                        py_plain
+                    };
                 }
                 if syllable.tone.is_none() {
                     syllable.tone = py_tone;
@@ -402,7 +413,9 @@ enum TierKind {
 }
 
 fn pick_tier(tiers: &[Tier], kind: TierKind) -> Option<&Tier> {
-    tiers.iter().find(|tier| tier_kind(&tier.name) == Some(kind))
+    tiers
+        .iter()
+        .find(|tier| tier_kind(&tier.name) == Some(kind))
 }
 
 fn tier_kind(name: &str) -> Option<TierKind> {
@@ -439,7 +452,10 @@ fn split_label(label: &str) -> (String, String, Option<u8>) {
 
 fn split_pinyin_tone(label: &str) -> Option<(String, Option<u8>)> {
     let label = label.trim();
-    if label.is_empty() || !label.chars().all(|ch| ch.is_ascii_alphabetic() || ch.is_ascii_digit())
+    if label.is_empty()
+        || !label
+            .chars()
+            .all(|ch| ch.is_ascii_alphabetic() || ch.is_ascii_digit())
     {
         return None;
     }
@@ -535,7 +551,11 @@ fn assign_lines(syllables: &mut [AlignedSyllable], line_tier: Option<&Tier>) {
 }
 
 fn parse_tiers(text: &str) -> Result<Vec<Tier>, String> {
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
     if lines.iter().any(|line| line.starts_with("item [")) {
         parse_long_tiers(&lines)
     } else {
@@ -658,7 +678,11 @@ fn unquote(text: &str) -> String {
 }
 
 /// Praat long-text TextGrid with one IntervalTier per supplied layer.
-pub fn write_textgrid(path: &Path, xmax: f64, tiers: &[(&str, &[(f64, f64, String)])]) -> Result<(), String> {
+pub fn write_textgrid(
+    path: &Path,
+    xmax: f64,
+    tiers: &[(&str, &[(f64, f64, String)])],
+) -> Result<(), String> {
     let mut out = String::from("File type = \"ooTextFile\"\nObject class = \"TextGrid\"\n\n");
     out.push_str("xmin = 0\n");
     out.push_str(&format!("xmax = {xmax}\n"));
@@ -676,7 +700,10 @@ pub fn write_textgrid(path: &Path, xmax: f64, tiers: &[(&str, &[(f64, f64, Strin
             out.push_str(&format!("        intervals [{}]:\n", i + 1));
             out.push_str(&format!("            xmin = {start}\n"));
             out.push_str(&format!("            xmax = {end}\n"));
-            out.push_str(&format!("            text = \"{}\"\n", text.replace('"', "\"\"")));
+            out.push_str(&format!(
+                "            text = \"{}\"\n",
+                text.replace('"', "\"\"")
+            ));
         }
     }
     std::fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))
@@ -721,7 +748,9 @@ pub struct AlignSettings {
 impl AlignSettings {
     pub fn dictionary(&self) -> PathBuf {
         if self.dictionary_path.as_os_str().is_empty() {
-            self.sofa_dir.join("dictionary").join("opencpop-extension.txt")
+            self.sofa_dir
+                .join("dictionary")
+                .join("opencpop-extension.txt")
         } else {
             self.dictionary_path.clone()
         }
@@ -754,7 +783,10 @@ impl AlignSettings {
             }
         }
         if self.dictionary_path.as_os_str().is_empty() || !self.dictionary_path.is_file() {
-            let dictionary = self.sofa_dir.join("dictionary").join("opencpop-extension.txt");
+            let dictionary = self
+                .sofa_dir
+                .join("dictionary")
+                .join("opencpop-extension.txt");
             if dictionary.is_file() {
                 self.dictionary_path = dictionary;
             }
@@ -762,7 +794,8 @@ impl AlignSettings {
     }
 
     pub fn ready(&self) -> Result<(), String> {
-        if !self.sofa_dir.join("infer.py").is_file() && !self.sofa_dir.join("onnx_infer.py").is_file()
+        if !self.sofa_dir.join("infer.py").is_file()
+            && !self.sofa_dir.join("onnx_infer.py").is_file()
         {
             return Err("SOFA folder is missing infer.py".into());
         }
@@ -783,7 +816,9 @@ fn is_sofa_model(path: &Path) -> bool {
 }
 
 fn is_english_model(path: &Path) -> bool {
-    path.to_string_lossy().to_ascii_lowercase().contains("tgm_en")
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("tgm_en")
 }
 
 pub fn english_model_path(sofa_dir: &Path) -> PathBuf {
@@ -834,7 +869,10 @@ const EN_CREDIT_HEADS: &[&str] = &[
 /// True when a lyric line is a credit rather than something that is sung.
 fn is_credit_line(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
-    let head: String = lower.chars().take_while(|ch| ch.is_ascii_alphabetic()).collect();
+    let head: String = lower
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphabetic())
+        .collect();
     if head.is_empty() || !EN_CREDIT_HEADS.contains(&head.as_str()) {
         return false;
     }
@@ -886,7 +924,9 @@ pub fn lyrics_need_english(path: &Path) -> bool {
             return false;
         }
         let has_latin = rest.chars().any(|ch| ch.is_ascii_alphabetic());
-        let has_cjk = rest.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch));
+        let has_cjk = rest
+            .chars()
+            .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch));
         has_latin && !has_cjk
     })
 }
@@ -993,7 +1033,8 @@ impl RunningAlign {
     pub fn start(request: AlignRequest) -> Result<Self, String> {
         request.settings.ready()?;
         let script = crate::persist::data_dir().join("sofa_align.py");
-        std::fs::write(&script, SOFA_SCRIPT).map_err(|e| format!("write {}: {e}", script.display()))?;
+        std::fs::write(&script, SOFA_SCRIPT)
+            .map_err(|e| format!("write {}: {e}", script.display()))?;
         if let Some(parent) = request.log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1042,9 +1083,7 @@ impl RunningAlign {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let child = command
-            .spawn()
-            .map_err(|e| format!("start SOFA: {e}"))?;
+        let child = command.spawn().map_err(|e| format!("start SOFA: {e}"))?;
         let child = Arc::new(Mutex::new(Some(child)));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
@@ -1149,11 +1188,10 @@ const SOFA_SOURCE_TREE_SHA256: &str =
     "4b7575aadd6d70329d3b7fae6e8d162fb1a7a9553d914510766e24d5ab498590";
 const SOFA_MODEL_URL: &str =
     "https://github.com/qiuqiao/SOFA/releases/download/v1.0.1/pretrained_mandarin_singing.zip";
-const SOFA_MODEL_SHA256: &str = 
-    "63a8c6191fe6bdf29ac40af2955ef96816b8391596d94a4340e0f58dcf47f26e";
+const SOFA_MODEL_SHA256: &str = "63a8c6191fe6bdf29ac40af2955ef96816b8391596d94a4340e0f58dcf47f26e";
 const SOFA_ENGLISH_URL: &str =
     "https://github.com/spicytigermeat/LabelMakr/releases/download/tgm_en_v100/tgm_en_v100.zip";
-const SOFA_ENGLISH_SHA256: &str = 
+const SOFA_ENGLISH_SHA256: &str =
     "78a928ba737a72a0ad1dca10c7738a7073681df680edde122bea83f9daa8de48";
 
 /// Python packages SOFA inference needs. Every package that holds code has an
@@ -1310,7 +1348,8 @@ fn install_sofa_steps(
     if !py.is_file() {
         let python = crate::separate::system_python()?;
         let mut cmd = crate::separate::hidden(Command::new(&python));
-        cmd.args(["-m", "venv", "--system-site-packages"]).arg(&venv);
+        cmd.args(["-m", "venv", "--system-site-packages"])
+            .arg(&venv);
         crate::separate::run_child(cmd, slot, cancel, tx, SofaInstallEvent::Line)?;
         py = crate::separate::venv_python_at(&venv);
     }
@@ -1339,7 +1378,9 @@ fn install_sofa_steps(
             .args(SOFA_REQUIREMENTS);
         crate::separate::run_child(cmd, slot, cancel, tx, SofaInstallEvent::Line)?;
     } else {
-        let _ = tx.send(SofaInstallEvent::Line("SOFA packages already installed".into()));
+        let _ = tx.send(SofaInstallEvent::Line(
+            "SOFA packages already installed".into(),
+        ));
     }
 
     let script = data.join("fetch_sofa.py");
@@ -1443,7 +1484,11 @@ item []:
 
     #[test]
     fn every_sofa_download_is_tied_to_one_content() {
-        for digest in [SOFA_SOURCE_TREE_SHA256, SOFA_MODEL_SHA256, SOFA_ENGLISH_SHA256] {
+        for digest in [
+            SOFA_SOURCE_TREE_SHA256,
+            SOFA_MODEL_SHA256,
+            SOFA_ENGLISH_SHA256,
+        ] {
             assert!(is_sha256(digest), "not a SHA-256: {digest}");
         }
         // A branch name would follow whatever is pushed next; a commit cannot move.
@@ -1491,22 +1536,26 @@ item []:
         assert_eq!(tail.poll(&path), None, "empty file");
 
         // A half-written line is not reported until it ends.
-        write!(file, "zh line000 0.000-1.000 xiao").unwrap();
+        file.write_all(b"zh line000 0.000-1.000 xiao").unwrap();
         file.flush().unwrap();
         assert_eq!(tail.poll(&path), None);
-        write!(file, " cheng\n").unwrap();
+        writeln!(file, " cheng").unwrap();
         file.flush().unwrap();
-        assert_eq!(tail.poll(&path).as_deref(), Some("zh line000 0.000-1.000 xiao cheng"));
+        assert_eq!(
+            tail.poll(&path).as_deref(),
+            Some("zh line000 0.000-1.000 xiao cheng")
+        );
 
         // Several lines at once: the last one wins.
-        write!(file, "Predicting 1/8\r\nPredicting 8/8\r\n").unwrap();
+        file.write_all(b"Predicting 1/8\r\nPredicting 8/8\r\n")
+            .unwrap();
         file.flush().unwrap();
         assert_eq!(tail.poll(&path).as_deref(), Some("Predicting 8/8"));
         assert_eq!(tail.poll(&path), None, "nothing new");
 
         // A log that is rewritten from the start is read again.
         let mut file = std::fs::File::create(&path).unwrap();
-        write!(file, "wrote 44 syllables\n").unwrap();
+        writeln!(file, "wrote 44 syllables").unwrap();
         file.flush().unwrap();
         assert_eq!(tail.poll(&path).as_deref(), Some("wrote 44 syllables"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1528,7 +1577,11 @@ item []:
         std::fs::create_dir_all(tree.join("dictionary")).unwrap();
         std::fs::write(&script, SOFA_FETCH).unwrap();
         std::fs::write(tree.join("infer.py"), "print('infer')\n").unwrap();
-        std::fs::write(tree.join("dictionary").join("opencpop-extension.txt"), "a\ta\n").unwrap();
+        std::fs::write(
+            tree.join("dictionary").join("opencpop-extension.txt"),
+            "a\ta\n",
+        )
+        .unwrap();
         let model_tree = dir.join("pack").join("pretrained");
         std::fs::create_dir_all(&model_tree).unwrap();
         std::fs::write(model_tree.join("m.ckpt"), b"not really a model").unwrap();
@@ -1554,7 +1607,8 @@ item []:
             assert!(ok, "zip: {err}");
             path
         };
-        let url = |path: &Path| format!("file:///{}", path.display().to_string().replace('\\', "/"));
+        let url =
+            |path: &Path| format!("file:///{}", path.display().to_string().replace('\\', "/"));
         let source_zip = zip("source.zip", &tree);
         let model_zip = zip("model.zip", &model_tree);
 
@@ -1565,13 +1619,19 @@ item []:
             &os("--sofa-dir"),
             tree.as_os_str(),
         ]);
-        assert!(ok && is_sha256(&tree_digest), "tree digest: {tree_digest} {err}");
+        assert!(
+            ok && is_sha256(&tree_digest),
+            "tree digest: {tree_digest} {err}"
+        );
         let (ok, model_digest, err) = run(&[
             &os("-c"),
             &os("import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())"),
             model_zip.as_os_str(),
         ]);
-        assert!(ok && is_sha256(&model_digest), "zip digest: {model_digest} {err}");
+        assert!(
+            ok && is_sha256(&model_digest),
+            "zip digest: {model_digest} {err}"
+        );
 
         let sofa = dir.join("SOFA");
         let work = dir.join("work");
@@ -1612,7 +1672,11 @@ item []:
         assert!(sofa.join("infer.py").is_file());
         let (ok, _, err) = install("model", &model_zip, &model_digest);
         assert!(ok, "{err}");
-        assert!(sofa.join("ckpt").join("pretrained").join("m.ckpt").is_file());
+        assert!(sofa
+            .join("ckpt")
+            .join("pretrained")
+            .join("m.ckpt")
+            .is_file());
         assert!(leftovers().is_empty(), "left behind: {:?}", leftovers());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1671,11 +1735,17 @@ item []:
     #[test]
     fn english_credit_does_not_ask_for_the_english_model() {
         let path = std::env::temp_dir().join("chifi-credit-english-test.lrc");
-        std::fs::write(&path, "[00:01.00]好花不常开\n[00:04.00]Written by John Lennon\n")
-            .unwrap();
+        std::fs::write(
+            &path,
+            "[00:01.00]好花不常开\n[00:04.00]Written by John Lennon\n",
+        )
+        .unwrap();
         assert!(!lyrics_need_english(&path));
-        std::fs::write(&path, "[00:01.00]好花不常开\n[00:04.00]Written in the stars\n")
-            .unwrap();
+        std::fs::write(
+            &path,
+            "[00:01.00]好花不常开\n[00:04.00]Written in the stars\n",
+        )
+        .unwrap();
         assert!(lyrics_need_english(&path));
         let _ = std::fs::remove_file(&path);
     }
@@ -1705,7 +1775,8 @@ item []:
 
     #[test]
     fn phones_only_textgrid_is_rejected() {
-        let text = SAMPLE.replace("name = \"WD\"", "name = \"phones\"")
+        let text = SAMPLE
+            .replace("name = \"WD\"", "name = \"phones\"")
             .replace("text = \"小\"", "text = \"x\"")
             .replace("text = \"城\"", "text = \"ch\"")
             .replace("name = \"PY\"", "name = \"tone\"");
