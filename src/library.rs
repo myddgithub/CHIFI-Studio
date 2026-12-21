@@ -190,26 +190,47 @@ pub fn artist_hint_from_path(path: &Path) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Folder names carry the same leading index as titles: `01.邓丽君`,
+    // `02-周杰伦`. Strip it before the name is judged or stored as the artist.
+    let folder_name = clean_artist_name(&folder_name);
     if let Some(artist) = artist_from_album_folder(&folder_name) {
         return artist;
     }
     if let Some(parent) = folder.parent().and_then(|p| p.file_name()) {
-        let parent = parent.to_string_lossy();
+        let parent = clean_artist_name(&parent.to_string_lossy());
         if usable_artist_name(&parent) {
-            return parent.trim().to_string();
+            return parent;
         }
     }
     if usable_artist_name(&folder_name) && !albumish_folder(&folder_name) {
-        return folder_name.trim().to_string();
+        return folder_name;
     }
     String::new()
 }
 
-/// Fill an empty playlist artist from the surrounding folders. Leaves a
-/// filename or tag artist untouched. Returns true when anything changed.
+/// Fill an empty playlist artist from the title, then from the surrounding
+/// folders. A folder name already stored as the artist is replaced when the
+/// title names the performer. A different tag or filename artist stays.
+/// Returns true when anything changed.
 pub fn fill_missing_artists(library: &mut Library) -> bool {
     let mut changed = false;
     for track in &mut library.tracks {
+        if let Some(unwrapped) = artist_wrapped_in_brackets(&track.artist) {
+            if track.artist != unwrapped {
+                track.artist = unwrapped;
+                changed = true;
+            }
+            continue;
+        }
+        if let Some(from_title) = artist_from_title(&track.title) {
+            if track.artist.trim().is_empty() || artist_matches_folder(track) {
+                if track.artist != from_title {
+                    track.artist = from_title;
+                    changed = true;
+                }
+                continue;
+            }
+        }
         if !track.artist.trim().is_empty() {
             continue;
         }
@@ -232,16 +253,16 @@ pub fn folder_search_query(folder: &Path) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| folder.to_string_lossy().into_owned());
-    let name = name.trim();
+    let name = clean_artist_name(&name);
     let parent = folder
         .parent()
         .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
+        .map(|s| clean_artist_name(&s.to_string_lossy()))
         .unwrap_or_default();
-    if usable_artist_name(&parent) && !name.contains(parent.trim()) {
-        format!("{} {}", parent.trim(), name)
+    if usable_artist_name(&parent) && !name.contains(parent.as_str()) {
+        format!("{parent} {name}")
     } else {
-        name.to_string()
+        name
     }
 }
 
@@ -263,12 +284,13 @@ pub fn folder_album_guess(folder: &Path) -> (String, String) {
     let parent = folder
         .parent()
         .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
+        .map(|s| clean_artist_name(&s.to_string_lossy()))
         .unwrap_or_default();
+    let folder_artist = clean_artist_name(&name);
     let artist = if usable_artist_name(&parent) {
-        parent.trim().to_string()
-    } else if usable_artist_name(&name) && !albumish_folder(&name) {
-        name.trim().to_string()
+        parent
+    } else if usable_artist_name(&folder_artist) && !albumish_folder(&folder_artist) {
+        folder_artist
     } else {
         String::new()
     };
@@ -276,17 +298,22 @@ pub fn folder_album_guess(folder: &Path) -> (String, String) {
 }
 
 fn artist_from_album_folder(folder_name: &str) -> Option<String> {
-    let cleaned = folder_name.trim();
+    let cleaned = clean_artist_name(folder_name);
     for sep in [" - ", " – ", " — "] {
         if let Some((artist, album)) = cleaned.split_once(sep) {
-            let artist = artist.trim();
+            let artist = clean_artist_name(artist);
             let album = album.trim();
-            if usable_artist_name(artist) && !album.is_empty() {
-                return Some(artist.to_string());
+            if usable_artist_name(&artist) && !album.is_empty() {
+                return Some(artist);
             }
         }
     }
     None
+}
+
+/// Artist text with the same leading index removed that titles already drop.
+fn clean_artist_name(name: &str) -> String {
+    strip_track_prefix(name.trim()).trim().to_string()
 }
 
 fn usable_artist_name(name: &str) -> bool {
@@ -367,16 +394,231 @@ fn split_artist_title(file_name: &str) -> (String, String) {
     // artist "01". Embedded tags are preferred when present; this is the
     // filename fallback for untagged files.
     let cleaned = strip_track_prefix(file_name.trim());
-    for sep in [" - ", " – ", " — ", "-", "－"] {
-        if let Some((a, t)) = cleaned.split_once(sep) {
-            let a = a.trim();
-            let t = t.trim();
-            if !a.is_empty() && !t.is_empty() {
-                return (a.to_string(), t.to_string());
-            }
-        }
+    if let Some(artist) = artist_in_leading_brackets(cleaned) {
+        return (artist, cleaned.to_string());
+    }
+    if let Some((artist, title)) = artist_beside_dash(cleaned) {
+        return (artist, title);
+    }
+    if let Some(artist) = artist_in_trailing_parens(cleaned) {
+        return (artist, cleaned.to_string());
     }
     (String::new(), cleaned.trim().to_string())
+}
+
+/// Performer written in the title: `[Bela Fleck & The Flecktones] Turtle Rock`,
+/// `HERO（林忆莲）`, or beside a dash such as `HERO-林忆莲` / `林忆莲 - HERO`.
+fn artist_from_title(title: &str) -> Option<String> {
+    if let Some(artist) = artist_in_leading_brackets(title) {
+        return Some(artist);
+    }
+    if let Some(artist) = artist_in_trailing_parens(title) {
+        return Some(artist);
+    }
+    artist_beside_dash(title).map(|(artist, _)| artist)
+}
+
+/// `[Bela Fleck & The Flecktones] Turtle Rock` or `【林忆莲】HERO`.
+/// A bracketed track number is already removed before this runs.
+fn artist_in_leading_brackets(title: &str) -> Option<String> {
+    let title = title.trim();
+    let (open, close) = match title.chars().next()? {
+        '[' => ('[', ']'),
+        '【' => ('【', '】'),
+        _ => return None,
+    };
+    let close_at = title.find(close)?;
+    let inner = title[open.len_utf8()..close_at].trim();
+    let rest = title[close_at + close.len_utf8()..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    plausible_artist_list(inner).then(|| inner.to_string())
+}
+
+/// The artist field itself is sometimes the bracketed name, optionally after
+/// a track index: `(01) [Bela Fleck & The Flecktones]`.
+fn artist_wrapped_in_brackets(name: &str) -> Option<String> {
+    let cleaned = strip_track_prefix(name.trim()).trim();
+    let (open, close) = match (cleaned.chars().next()?, cleaned.chars().last()?) {
+        ('[', ']') => ('[', ']'),
+        ('【', '】') => ('【', '】'),
+        _ => return None,
+    };
+    if cleaned.len() < open.len_utf8() + close.len_utf8() {
+        return None;
+    }
+    let inner = cleaned[open.len_utf8()..cleaned.len() - close.len_utf8()].trim();
+    if inner.contains(close) {
+        return None;
+    }
+    plausible_artist_list(inner).then(|| inner.to_string())
+}
+
+/// When the title names the performer and the stored artist is only the folder
+/// or album, use the title. A different tag artist stays. Returns true when
+/// the artist changed.
+pub fn prefer_title_artist(track: &mut Track) -> bool {
+    if let Some(unwrapped) = artist_wrapped_in_brackets(&track.artist) {
+        if track.artist != unwrapped {
+            track.artist = unwrapped;
+            return true;
+        }
+        return false;
+    }
+    let Some(from_title) = artist_from_title(&track.title) else {
+        return false;
+    };
+    if (track.artist.trim().is_empty() || artist_matches_folder(track)) && track.artist != from_title
+    {
+        track.artist = from_title;
+        return true;
+    }
+    false
+}
+
+/// Artist text with a leading index and a wrapping pair of square brackets removed.
+pub fn clean_artist_label(name: &str) -> String {
+    if let Some(inner) = artist_wrapped_in_brackets(name) {
+        return inner;
+    }
+    clean_artist_name(name)
+}
+
+fn artist_in_trailing_parens(title: &str) -> Option<String> {
+    let title = title.trim();
+    let pairs = [('（', '）'), ('(', ')'), ('【', '】'), ('[', ']')];
+    let close = title.chars().last()?;
+    let open = pairs.iter().find(|(_, end)| *end == close)?.0;
+    let open_at = title.rfind(open)?;
+    let inner = title[open_at + open.len_utf8()..title.len() - close.len_utf8()].trim();
+    plausible_artist_list(inner).then(|| inner.to_string())
+}
+
+fn artist_beside_dash(title: &str) -> Option<(String, String)> {
+    for sep in [" - ", " – ", " — ", "-", "－"] {
+        let Some((left, right)) = title.split_once(sep) else {
+            continue;
+        };
+        let left = left.trim();
+        let right = right.trim();
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        if let Some(artist) = cjk_artist_side(left, right) {
+            let song = if artist == left { right } else { left };
+            return Some((artist.to_string(), song.to_string()));
+        }
+        let spaced = sep.starts_with(' ') || sep.ends_with(' ');
+        if spaced && plausible_artist_list(left) {
+            return Some((clean_artist_name(left), right.to_string()));
+        }
+    }
+    None
+}
+
+fn cjk_artist_side<'a>(left: &'a str, right: &'a str) -> Option<&'a str> {
+    let left_cjk = name_script(left) == NameScript::Cjk;
+    let right_cjk = name_script(right) == NameScript::Cjk;
+    let left_latin = name_script(left) == NameScript::Latin;
+    let right_latin = name_script(right) == NameScript::Latin;
+    if left_cjk && right_latin {
+        return Some(left);
+    }
+    if right_cjk && left_latin {
+        return Some(right);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameScript {
+    Cjk,
+    Latin,
+    Mixed,
+}
+
+fn name_script(name: &str) -> NameScript {
+    let mut cjk = false;
+    let mut latin = false;
+    for ch in name.chars() {
+        if ch.is_whitespace() || matches!(ch, '、' | '/' | '&' | '＆' | '·' | '・' | ',' | '，') {
+            continue;
+        }
+        if is_cjk(ch) {
+            cjk = true;
+        } else if ch.is_ascii_alphabetic() {
+            latin = true;
+        }
+    }
+    match (cjk, latin) {
+        (true, false) => NameScript::Cjk,
+        (false, true) => NameScript::Latin,
+        _ => NameScript::Mixed,
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+fn plausible_artist_list(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 48 {
+        return false;
+    }
+    if name.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || c == '.' || c == '-') {
+        return false;
+    }
+    let lower = name.to_lowercase();
+    const MARKS: &[&str] = &[
+        "live",
+        "remix",
+        "remaster",
+        "instrumental",
+        "acoustic",
+        "karaoke",
+        "version",
+        "radio edit",
+        "explicit",
+        "bonus",
+        "demo",
+        "伴奏",
+        "现场",
+        "演唱会",
+        "纯音乐",
+        "翻唱",
+        "重制",
+        "修复版",
+    ];
+    if MARKS.iter().any(|mark| lower.contains(mark)) {
+        return false;
+    }
+    matches!(name_script(name), NameScript::Cjk | NameScript::Latin)
+}
+
+fn artist_matches_folder(track: &Track) -> bool {
+    let artist = track.artist.trim();
+    if artist.is_empty() {
+        return true;
+    }
+    let cleaned = clean_artist_name(artist);
+    let mut names = Vec::new();
+    if let Some(parent) = track.path.parent() {
+        if let Some(name) = parent.file_name() {
+            names.push(name.to_string_lossy().into_owned());
+        }
+        if let Some(name) = parent.parent().and_then(|p| p.file_name()) {
+            names.push(name.to_string_lossy().into_owned());
+        }
+    }
+    if !track.album.trim().is_empty() {
+        names.push(track.album.clone());
+    }
+    names.iter().any(|name| {
+        let name = name.trim();
+        !name.is_empty() && (name == artist || clean_artist_name(name) == cleaned)
+    })
 }
 
 /// Drop a leading track index such as `01 - `, `1. `, `01、`, `01.` or `01 `.
@@ -492,14 +734,20 @@ fn is_track_punct(ch: char) -> bool {
     )
 }
 
-/// Remove a leading track number from playlist titles that still carry one.
-/// Titles such as `7 Years` stay unchanged. Returns true when anything changed.
+/// Remove a leading track number from playlist titles and artists that still
+/// carry one. Titles such as `7 Years` stay unchanged. Returns true when
+/// anything changed.
 pub fn strip_saved_track_prefixes(library: &mut Library) -> bool {
     let mut changed = false;
     for track in &mut library.tracks {
         let cleaned = strip_track_prefix(&track.title).to_string();
         if cleaned != track.title && !cleaned.is_empty() {
             track.title = cleaned;
+            changed = true;
+        }
+        let artist = clean_artist_name(&track.artist);
+        if artist != track.artist && !artist.is_empty() {
+            track.artist = artist;
             changed = true;
         }
     }
@@ -1411,6 +1659,120 @@ mod tests {
             folder_album_guess(Path::new("D:/Music/邓丽君/Abbey")),
             ("邓丽君".into(), "Abbey".into())
         );
+    }
+
+    #[test]
+    fn folder_index_is_not_kept_in_the_artist() {
+        let dotted = Track::from_path(PathBuf::from("D:/Music/01.邓丽君/小城故事.flac"));
+        assert_eq!(dotted.artist, "邓丽君");
+        let dashed = Track::from_path(PathBuf::from("D:/Music/02-周杰伦/晴天.flac"));
+        assert_eq!(dashed.artist, "周杰伦");
+        let album = Track::from_path(PathBuf::from(
+            "D:/Music/01. 邓丽君 - 淡淡幽情/01 - 小城故事.flac",
+        ));
+        assert_eq!(album.artist, "邓丽君");
+        let parent = Track::from_path(PathBuf::from(
+            "D:/Music/02-周杰伦/叶惠美 (SACD)/01 - 晴天.flac",
+        ));
+        assert_eq!(parent.artist, "周杰伦");
+        // A name that only starts with a number is not an index.
+        assert_eq!(strip_track_prefix("2 Unlimited"), "2 Unlimited");
+        let kept = Track::from_path(PathBuf::from("D:/Music/50 Cent/In Da Club.flac"));
+        assert_eq!(kept.artist, "50 Cent");
+    }
+
+    #[test]
+    fn saved_artist_drops_the_same_index_as_the_title() {
+        let mut lib = Library::default();
+        lib.tracks.push(named("D:/a", "01.小城故事", "01.邓丽君", "Album"));
+        lib.tracks.push(named("D:/a", "晴天", "02-周杰伦", "Album"));
+        lib.tracks.push(named("D:/a", "Get Ready", "2 Unlimited", "Album"));
+        assert!(strip_saved_track_prefixes(&mut lib));
+        assert_eq!(lib.tracks[0].title, "小城故事");
+        assert_eq!(lib.tracks[0].artist, "邓丽君");
+        assert_eq!(lib.tracks[1].artist, "周杰伦");
+        assert_eq!(lib.tracks[2].artist, "2 Unlimited");
+    }
+
+    #[test]
+    fn title_parentheses_and_dash_name_the_artist() {
+        let paren = Track::from_path(PathBuf::from(
+            "D:/Music/06. 滚石30周年/HERO（林忆莲）.flac",
+        ));
+        assert_eq!(paren.artist, "林忆莲");
+        assert_eq!(paren.title, "HERO（林忆莲）");
+        let several = Track::from_path(PathBuf::from(
+            "D:/Music/06. 滚石30周年/I SWEAR（林忆莲 齐豫 刘美君）.flac",
+        ));
+        assert_eq!(several.artist, "林忆莲 齐豫 刘美君");
+        let dashed = Track::from_path(PathBuf::from("D:/Music/Album/HERO-林忆莲.flac"));
+        assert_eq!(dashed.artist, "林忆莲");
+        assert_eq!(dashed.title, "HERO");
+        let leading = Track::from_path(PathBuf::from("D:/Music/Album/林忆莲-HERO.flac"));
+        assert_eq!(leading.artist, "林忆莲");
+        assert_eq!(leading.title, "HERO");
+        assert_eq!(
+            artist_from_title("LEMON TREE（Live）"),
+            None
+        );
+
+        let mut lib = Library::default();
+        let mut saved = named(
+            "D:/Music/06. 滚石30周年",
+            "Tears（齐豫）",
+            "06. 滚石30周年",
+            "06. 滚石30周年",
+        );
+        saved.path = PathBuf::from("D:/Music/06. 滚石30周年/Tears（齐豫）.flac");
+        lib.tracks.push(saved);
+        lib.tracks.push(named("D:/a", "Wildfire", "John Mayer", "Album"));
+        assert!(fill_missing_artists(&mut lib));
+        assert_eq!(lib.tracks[0].artist, "齐豫");
+        assert_eq!(lib.tracks[1].artist, "John Mayer");
+    }
+
+    #[test]
+    fn square_brackets_in_the_title_name_the_artist() {
+        let track = Track::from_path(PathBuf::from(
+            "D:/Music/10. 刘汉盛榜单100/[Bela Fleck & The Flecktones] Turtle Rock.flac",
+        ));
+        assert_eq!(track.artist, "Bela Fleck & The Flecktones");
+        assert_eq!(track.title, "[Bela Fleck & The Flecktones] Turtle Rock");
+        let wide = Track::from_path(PathBuf::from("D:/Music/Album/【林忆莲】HERO.flac"));
+        assert_eq!(wide.artist, "林忆莲");
+
+        let mut lib = Library::default();
+        let mut saved = named(
+            "D:/Music/10. 刘汉盛榜单100",
+            "[Bela Fleck & The Flecktones] Michelle",
+            "10. 刘汉盛榜单100",
+            "10. 刘汉盛榜单100",
+        );
+        saved.path = PathBuf::from(
+            "D:/Music/10. 刘汉盛榜单100/[Bela Fleck & The Flecktones] Michelle.flac",
+        );
+        lib.tracks.push(saved);
+        let mut wrapped = named("D:/Music/Album", "bop", "(01) [Bela Fleck & The Flecktones]", "Album");
+        wrapped.path = PathBuf::from("D:/Music/Album/bop.flac");
+        lib.tracks.push(wrapped);
+        assert!(fill_missing_artists(&mut lib));
+        assert_eq!(lib.tracks[0].artist, "Bela Fleck & The Flecktones");
+        assert_eq!(lib.tracks[1].artist, "Bela Fleck & The Flecktones");
+
+        let mut tagged = named(
+            "D:/Music/10. 刘汉盛榜单100",
+            "[Bela Fleck & The Flecktones] Turtle Rock",
+            "10. 刘汉盛榜单100",
+            "10. 刘汉盛榜单100",
+        );
+        tagged.path = PathBuf::from(
+            "D:/Music/10. 刘汉盛榜单100/[Bela Fleck & The Flecktones] Turtle Rock.flac",
+        );
+        assert!(prefer_title_artist(&mut tagged));
+        assert_eq!(tagged.artist, "Bela Fleck & The Flecktones");
+        tagged.artist = "Béla Fleck".into();
+        assert!(!prefer_title_artist(&mut tagged));
+        assert_eq!(tagged.artist, "Béla Fleck");
     }
 
     #[test]

@@ -2655,8 +2655,9 @@ impl HiFiApp {
                         t.title = tag_title;
                         list_dirty = true;
                     }
-                    if !info.artist.is_empty() && info.artist != t.artist {
-                        t.artist = info.artist.clone();
+                    let tag_artist = crate::library::clean_artist_label(&info.artist);
+                    if !tag_artist.is_empty() && tag_artist != t.artist {
+                        t.artist = tag_artist;
                         list_dirty = true;
                     }
                     if !info.album.is_empty() && info.album != t.album {
@@ -2665,6 +2666,11 @@ impl HiFiApp {
                     }
                     if !info.genre.is_empty() && info.genre != t.genre {
                         t.genre = info.genre.clone();
+                        list_dirty = true;
+                    }
+                    // A tag that only repeats the folder must not hide the
+                    // performer written in the title.
+                    if crate::library::prefer_title_artist(t) {
                         list_dirty = true;
                     }
                     t.tags_probed = true;
