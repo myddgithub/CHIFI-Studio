@@ -29,12 +29,18 @@ const HANDOFF_MUTE_SECS: f64 = START_LEAD_SECS;
 /// How far the SACD reader may run ahead of the DAC. Decoding a whole long
 /// track in one burst starves the ASIO callback and the PHA-3 hashes.
 const READ_AHEAD_SECS: f64 = 12.0;
+/// Network ISOs stall longer than a local disc, so the queue is deeper.
+const READ_AHEAD_REMOTE_SECS: f64 = 30.0;
+/// Waveform columns filled from the playing 1-bit stream.
+const WAVE_BINS: usize = 512;
+/// Queue this empty, with the reader still going, means the disc stalled.
+const BUFFER_STARVE_SECS: f64 = 0.20;
 
 #[link(name = "hifi_asio_dsd", kind = "static")]
 extern "C" {
     fn hifi_asio_dsd_available() -> i32;
     #[allow(dead_code)]
-fn hifi_asio_dsd_probe(clsid_utf8: *const i8) -> i32;
+    fn hifi_asio_dsd_probe(clsid_utf8: *const i8) -> i32;
     fn hifi_asio_dsd_open(
         clsid_utf8: *const i8,
         dsd_rate: u32,
@@ -42,11 +48,7 @@ fn hifi_asio_dsd_probe(clsid_utf8: *const i8) -> i32;
         reserve_per_channel: usize,
         out_handle: *mut *mut std::ffi::c_void,
     ) -> i32;
-    fn hifi_asio_dsd_submit(
-        handle: *mut std::ffi::c_void,
-        bytes: *const u8,
-        nbytes: usize,
-    ) -> i32;
+    fn hifi_asio_dsd_submit(handle: *mut std::ffi::c_void, bytes: *const u8, nbytes: usize) -> i32;
     fn hifi_asio_dsd_cut_and_append(
         handle: *mut std::ffi::c_void,
         bytes: *const u8,
@@ -191,7 +193,9 @@ pub fn load_dsf_native(path: &Path) -> Result<NativeDsdTrack> {
 
     let block = if block_size == 0 { 4096 } else { block_size };
     let bytes_per_ch = sample_count.div_ceil(8) as usize;
-    let mut ch_bytes: Vec<Vec<u8>> = (0..channels).map(|_| Vec::with_capacity(bytes_per_ch)).collect();
+    let mut ch_bytes: Vec<Vec<u8>> = (0..channels)
+        .map(|_| Vec::with_capacity(bytes_per_ch))
+        .collect();
     let mut offset = 0usize;
     while offset + block * channels <= raw.len() {
         for ch in 0..channels {
@@ -421,6 +425,7 @@ fn read_sacd_interleaved(
     start_frame: Option<u32>,
     tx: &std::sync::mpsc::SyncSender<ReadMsg>,
     stop: &AtomicBool,
+    wave: Option<&Mutex<WaveTap>>,
 ) -> Result<()> {
     let file = File::open(iso).with_context(|| format!("open {}", iso.display()))?;
     let mut disc = Disc::open(BufReader::with_capacity(1 << 20, file))
@@ -451,6 +456,7 @@ fn read_sacd_interleaved(
                     audio.data.len()
                 );
             }
+            let before = batch.len();
             if channels == 1 {
                 for b in &audio.data {
                     batch.push(*b);
@@ -458,6 +464,11 @@ fn read_sacd_interleaved(
                 }
             } else {
                 batch.extend_from_slice(&audio.data);
+            }
+            if let Some(tap) = wave {
+                if let Ok(mut guard) = tap.lock() {
+                    guard.push_interleaved(&batch[before..]);
+                }
             }
             if batch.len() >= 256 * 1024 {
                 if tx.send(ReadMsg::Data(std::mem::take(&mut batch))).is_err() {
@@ -476,11 +487,7 @@ fn read_sacd_interleaved(
     read_result
 }
 
-fn abandon_sacd_reader(
-    stop: &AtomicBool,
-    rx: Receiver<ReadMsg>,
-    join: thread::JoinHandle<()>,
-) {
+fn abandon_sacd_reader(stop: &AtomicBool, rx: Receiver<ReadMsg>, join: thread::JoinHandle<()>) {
     stop.store(true, Ordering::SeqCst);
     drop(rx);
     join_within(join, JOIN_WAIT_READER, "sacd-read");
@@ -509,9 +516,40 @@ fn take_preroll(rx: &Receiver<ReadMsg>, preroll_bytes: usize) -> Result<Vec<u8>>
 /// Per-channel reserve handed to the shim: the block submitted before
 /// ASIOStart plus the reader's read-ahead, so an append never reallocates
 /// inside the driver callback.
-fn asio_reserve_bytes(dsd_rate: u32, upfront_per_channel: usize) -> usize {
-    let head = (f64::from(dsd_rate) / 8.0 * (READ_AHEAD_SECS + 4.0)) as usize;
+fn asio_reserve_bytes(dsd_rate: u32, upfront_per_channel: usize, ahead_secs: f64) -> usize {
+    let head = (f64::from(dsd_rate) / 8.0 * (ahead_secs + 4.0)) as usize;
     (head + upfront_per_channel + (1 << 20)).max(8 << 20)
+}
+
+/// UNC paths and mapped network drives. Drive type only — no stat on the share.
+pub fn path_is_remote(path: &Path) -> bool {
+    let probe = super::dsd::parse_sacd_path(path)
+        .map(|(iso, _, _)| iso)
+        .unwrap_or_else(|| path.to_path_buf());
+    let s = probe.to_string_lossy();
+    if s.starts_with(r"\\") || s.starts_with("//") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let root = [b[0] as u16, b':' as u16, b'\\' as u16, 0];
+            // DRIVE_REMOTE = 4.
+            return unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 4;
+        }
+    }
+    false
+}
+
+fn read_ahead_secs_for(path: &Path) -> f64 {
+    if path_is_remote(path) {
+        READ_AHEAD_REMOTE_SECS
+    } else {
+        READ_AHEAD_SECS
+    }
 }
 
 fn open_asio(
@@ -711,10 +749,7 @@ fn spawn_feed_worker(
                             });
                             if rc != 0 {
                                 inflight.fetch_sub(1, Ordering::SeqCst);
-                                engine_log(&format!(
-                                    "ASIO native submit failed: {}",
-                                    last_error()
-                                ));
+                                engine_log(&format!("ASIO native submit failed: {}", last_error()));
                                 alive.store(false, Ordering::SeqCst);
                                 break;
                             }
@@ -739,6 +774,7 @@ fn spawn_sacd_reader(
     tx: SyncSender<ReadMsg>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    wave: Option<Arc<Mutex<WaveTap>>>,
 ) -> Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("asio-sacd-read".into())
@@ -760,6 +796,7 @@ fn spawn_sacd_reader(
                 start_frame,
                 &tx,
                 &stop,
+                wave.as_deref(),
             );
             done.store(true, Ordering::SeqCst);
             if let Err(e) = result {
@@ -858,8 +895,7 @@ fn read_dff_info(path: &Path) -> Result<DffInfo> {
                 let mut ip = 4usize;
                 while ip + 12 <= buf.len() {
                     let iid = &buf[ip..ip + 4];
-                    let isz =
-                        u64::from_be_bytes(buf[ip + 4..ip + 12].try_into().unwrap()) as usize;
+                    let isz = u64::from_be_bytes(buf[ip + 4..ip + 12].try_into().unwrap()) as usize;
                     let body_start = ip + 12;
                     let body_end = body_start.saturating_add(isz).min(buf.len());
                     if body_end <= body_start {
@@ -875,7 +911,10 @@ fn read_dff_info(path: &Path) -> Result<DffInfo> {
                 }
             }
         }
-        pos = pos.saturating_add(12).saturating_add(size).saturating_add(size & 1);
+        pos = pos
+            .saturating_add(12)
+            .saturating_add(size)
+            .saturating_add(size & 1);
     }
     let rate = rate.ok_or_else(|| anyhow!("DFF missing sample rate"))?;
     let channels = channels.unwrap_or(2);
@@ -902,6 +941,7 @@ fn read_dff_from(
     start_secs: f64,
     tx: &std::sync::mpsc::SyncSender<ReadMsg>,
     stop: &AtomicBool,
+    wave: Option<&Mutex<WaveTap>>,
 ) -> Result<()> {
     let info = read_dff_info(path)?;
     let channels = usize::from(info.channels);
@@ -924,6 +964,7 @@ fn read_dff_from(
         let n = (64 * 1024).min(frames_left);
         let mut buf = vec![0u8; n * channels];
         file.read_exact(&mut buf).context("DFF audio")?;
+        let before = batch.len();
         if channels == 1 {
             for &b in &buf {
                 batch.push(b);
@@ -931,6 +972,11 @@ fn read_dff_from(
             }
         } else {
             batch.extend_from_slice(&buf);
+        }
+        if let Some(tap) = wave {
+            if let Ok(mut guard) = tap.lock() {
+                guard.push_interleaved(&batch[before..]);
+            }
         }
         frames_left -= n;
         if batch.len() >= 256 * 1024 {
@@ -952,6 +998,7 @@ fn spawn_dff_reader(
     tx: SyncSender<ReadMsg>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    wave: Option<Arc<Mutex<WaveTap>>>,
 ) -> Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("asio-dff-read".into())
@@ -963,7 +1010,7 @@ fn spawn_dff_reader(
                 };
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            let result = read_dff_from(&path, start_secs, &tx, &stop);
+            let result = read_dff_from(&path, start_secs, &tx, &stop, wave.as_deref());
             done.store(true, Ordering::SeqCst);
             if let Err(e) = result {
                 let _ = tx.send(ReadMsg::Failed(format!("{e:#}")));
@@ -979,6 +1026,7 @@ fn read_dsf_from(
     start_secs: f64,
     tx: &std::sync::mpsc::SyncSender<ReadMsg>,
     stop: &AtomicBool,
+    wave: Option<&Mutex<WaveTap>>,
 ) -> Result<()> {
     let info = read_dsf_info(path)?;
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -1012,10 +1060,28 @@ fn read_dsf_from(
         let skip_n = skip.min(n);
         skip = 0;
         for i in skip_n..n {
-            let l = if info.lsb_first { reverse_bits(left[i]) } else { left[i] };
-            let r = if info.lsb_first { reverse_bits(right[i]) } else { right[i] };
+            let l = if info.lsb_first {
+                reverse_bits(left[i])
+            } else {
+                left[i]
+            };
+            let r = if info.lsb_first {
+                reverse_bits(right[i])
+            } else {
+                right[i]
+            };
             batch.push(l);
             batch.push(r);
+        }
+        if let Some(tap) = wave {
+            if let Ok(mut guard) = tap.lock() {
+                // The tap wants the bytes produced by this block, including a
+                // partial first block after a seek.
+                let produced = (n - skip_n) * 2;
+                if produced > 0 && batch.len() >= produced {
+                    guard.push_interleaved(&batch[batch.len() - produced..]);
+                }
+            }
         }
         remaining -= n;
         if batch.len() >= 256 * 1024 {
@@ -1037,6 +1103,7 @@ fn spawn_dsf_reader(
     tx: SyncSender<ReadMsg>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    wave: Option<Arc<Mutex<WaveTap>>>,
 ) -> Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("asio-dsf-read".into())
@@ -1048,7 +1115,7 @@ fn spawn_dsf_reader(
                 };
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            let result = read_dsf_from(&path, start_secs, &tx, &stop);
+            let result = read_dsf_from(&path, start_secs, &tx, &stop, wave.as_deref());
             done.store(true, Ordering::SeqCst);
             if let Err(e) = result {
                 let _ = tx.send(ReadMsg::Failed(format!("{e:#}")));
@@ -1086,6 +1153,69 @@ fn demod_peak(bytes: &[u8], y: &mut f32) -> f32 {
     (peak * 2.2).min(1.0)
 }
 
+/// Envelope of the track currently being read for ASIO. The playback reader
+/// is the only ISO/file scan; the UI copies these bins instead of opening a
+/// second decoder.
+pub struct WaveTap {
+    bins: usize,
+    total_bytes: usize,
+    seen: usize,
+    acc: Vec<WavePoint>,
+    y: [f32; 2],
+}
+
+impl WaveTap {
+    pub fn for_track(duration_secs: f64, dsd_rate: u32, start_secs: f64) -> Self {
+        let total_bytes =
+            ((duration_secs.max(0.01) * f64::from(dsd_rate) / 8.0 * 2.0) as usize).max(2);
+        let mut tap = Self {
+            bins: WAVE_BINS,
+            total_bytes,
+            seen: 0,
+            acc: vec![WavePoint::default(); WAVE_BINS],
+            y: [0.0; 2],
+        };
+        tap.seek_to(start_secs, dsd_rate);
+        tap
+    }
+
+    pub fn seek_to(&mut self, secs: f64, dsd_rate: u32) {
+        self.seen =
+            ((secs.max(0.0) * f64::from(dsd_rate) / 8.0 * 2.0) as usize).min(self.total_bytes);
+        self.y = [0.0; 2];
+    }
+
+    pub fn push_interleaved(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            let l = demod_byte(&mut self.y[0], bytes[i]);
+            let r = demod_byte(&mut self.y[1], bytes[i + 1]);
+            let bin = (self.seen.saturating_mul(self.bins) / self.total_bytes).min(self.bins - 1);
+            let p = &mut self.acc[bin];
+            p.l = p.l.max((l * 2.2).min(1.0));
+            p.r = p.r.max((r * 2.2).min(1.0));
+            self.seen = self.seen.saturating_add(2);
+            i += 2;
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<WavePoint> {
+        self.acc.clone()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.seen + 2 >= self.total_bytes
+    }
+}
+
+fn new_wave_tap(duration_secs: f64, dsd_rate: u32, start_secs: f64) -> Arc<Mutex<WaveTap>> {
+    Arc::new(Mutex::new(WaveTap::for_track(
+        duration_secs,
+        dsd_rate,
+        start_secs,
+    )))
+}
+
 fn spawn_forwarder(
     rx: Receiver<ReadMsg>,
     feed: SyncSender<Feed>,
@@ -1094,16 +1224,16 @@ fn spawn_forwarder(
     inflight: Arc<AtomicUsize>,
     out: Arc<AsioOut>,
     dsd_rate: u32,
+    ahead_secs: f64,
 ) -> Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("asio-sacd-fwd".into())
         .spawn(move || {
             let mut paced = false;
             loop {
-                while !stop.load(Ordering::SeqCst) && out.ahead_secs(dsd_rate) >= READ_AHEAD_SECS
-                {
+                while !stop.load(Ordering::SeqCst) && out.ahead_secs(dsd_rate) >= ahead_secs {
                     if !paced {
-                        engine_log(&format!("ASIO native pace {READ_AHEAD_SECS:.0}s"));
+                        engine_log(&format!("ASIO native pace {ahead_secs:.0}s"));
                         paced = true;
                     }
                     thread::sleep(Duration::from_millis(200));
@@ -1173,6 +1303,14 @@ pub struct NativeDsdSession {
     pending_prime: Option<PathBuf>,
     /// Set when the playing SACD reader has finished the track.
     reader_done: Arc<AtomicBool>,
+    /// Waveform filled by the playback reader. None when a cache already exists.
+    wave: Option<Arc<Mutex<WaveTap>>>,
+    /// Seconds the reader may stay ahead of the DAC.
+    read_ahead_secs: f64,
+    /// Freeze the displayed clock while the queue is empty and the reader is behind.
+    buffering_since: Option<Instant>,
+    last_gaps: i64,
+    underrun_until: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -1199,6 +1337,8 @@ struct PrimedSacd {
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     join: thread::JoinHandle<()>,
+    wave: Arc<Mutex<WaveTap>>,
+    duration: f64,
 }
 
 fn session_from_running(
@@ -1249,6 +1389,11 @@ fn session_from_running(
         primed: None,
         pending_prime: None,
         reader_done: Arc::new(AtomicBool::new(false)),
+        wave: None,
+        read_ahead_secs: READ_AHEAD_SECS,
+        buffering_since: None,
+        last_gaps: unsafe { hifi_asio_dsd_gaps() } as i64,
+        underrun_until: None,
     })
 }
 
@@ -1259,14 +1404,79 @@ impl NativeDsdSession {
     }
 
     /// Elapsed time since ASIOStart, or since the last same-rate splice.
+    /// Pause and a disc stall both freeze this clock so the UI does not run
+    /// ahead of audio that has not been read yet.
     pub fn position_secs(&self) -> f64 {
-        let now = self.paused_since.unwrap_or_else(Instant::now);
+        let now = self
+            .paused_since
+            .or(self.buffering_since)
+            .unwrap_or_else(Instant::now);
         (self.position_base + now.duration_since(self.started).as_secs_f64()).max(0.0)
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        self.buffering_since.is_some()
+    }
+
+    pub fn underrun_active(&self) -> bool {
+        self.underrun_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn wave_points(&self) -> Option<Vec<WavePoint>> {
+        let tap = self.wave.as_ref()?;
+        tap.lock().ok().map(|g| g.snapshot())
+    }
+
+    pub fn wave_complete(&self) -> bool {
+        self.wave
+            .as_ref()
+            .and_then(|tap| tap.lock().ok().map(|g| g.complete()))
+            .unwrap_or(false)
+    }
+
+    fn attach_wave(&mut self, duration_secs: f64, start_secs: f64) -> Arc<Mutex<WaveTap>> {
+        let tap = new_wave_tap(duration_secs, self.dsd_rate, start_secs);
+        self.wave = Some(tap.clone());
+        tap
+    }
+
+    fn wave_clone(&self) -> Option<Arc<Mutex<WaveTap>>> {
+        self.wave.clone()
+    }
+
+    /// Watch queue depth, underruns, and a stalled disc. Called from the engine tick.
+    pub fn poll_health(&mut self) {
+        let gaps = unsafe { hifi_asio_dsd_gaps() } as i64;
+        if gaps > self.last_gaps {
+            engine_log(&format!(
+                "ASIO native underrun gaps {} -> {gaps}",
+                self.last_gaps
+            ));
+            self.last_gaps = gaps;
+            self.underrun_until = Some(Instant::now() + Duration::from_secs(3));
+        }
+        if self.paused {
+            return;
+        }
+        let reader_done = self.reader_done.load(Ordering::SeqCst);
+        let ahead = self.out.ahead_secs(self.dsd_rate);
+        let starving = !reader_done && ahead < BUFFER_STARVE_SECS;
+        if starving {
+            if self.buffering_since.is_none() {
+                self.buffering_since = Some(Instant::now());
+                engine_log(&format!("ASIO native buffering ahead={ahead:.2}s"));
+            }
+        } else if let Some(since) = self.buffering_since.take() {
+            self.started += since.elapsed();
+            engine_log("ASIO native buffering done");
+        }
     }
 
     /// Reset the playback clock after a seek/handoff, keeping a pause anchor.
     fn restart_clock(&mut self) {
         self.started = Instant::now();
+        self.buffering_since = None;
         if self.paused_since.is_some() {
             self.paused_since = Some(self.started);
         }
@@ -1275,8 +1485,11 @@ impl NativeDsdSession {
     /// Freeze playback by outputting silence; the buffer and position stay put.
     pub fn pause(&mut self) {
         if self.paused_since.is_none() {
-            self.paused_since = Some(Instant::now());
+            // A disc stall already froze the clock. Keep that instant so pause
+            // does not jump the displayed position forward.
+            self.paused_since = Some(self.buffering_since.unwrap_or_else(Instant::now));
         }
+        self.buffering_since = None;
         self.paused = true;
         self.out.set_paused(true);
     }
@@ -1285,6 +1498,7 @@ impl NativeDsdSession {
         if let Some(since) = self.paused_since.take() {
             self.started += since.elapsed();
         }
+        self.buffering_since = None;
         self.paused = false;
         self.out.set_paused(false);
     }
@@ -1377,6 +1591,11 @@ impl NativeDsdSession {
         let (tx, rx) = sync_channel::<ReadMsg>(8);
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        if let Some(tap) = self.wave.as_ref() {
+            if let Ok(mut guard) = tap.lock() {
+                guard.seek_to(secs, rate);
+            }
+        }
         let join = spawn_sacd_reader(
             iso,
             area,
@@ -1386,6 +1605,7 @@ impl NativeDsdSession {
             tx,
             stop.clone(),
             done.clone(),
+            self.wave_clone(),
         )?;
         let pre = match take_preroll(&rx, preroll_byte_count_secs(rate, SEEK_PREROLL_SECS)) {
             Ok(pre) => pre,
@@ -1408,6 +1628,7 @@ impl NativeDsdSession {
             self.inflight.clone(),
             self.out.clone(),
             rate,
+            self.read_ahead_secs,
         )?;
         self.reader_stop = Some(stop);
         self.reader_join = Some(join);
@@ -1462,7 +1683,19 @@ impl NativeDsdSession {
         let (tx, rx) = sync_channel::<ReadMsg>(8);
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
-        let join = spawn_dff_reader(path.to_path_buf(), secs, tx, stop.clone(), done.clone())?;
+        if let Some(tap) = self.wave.as_ref() {
+            if let Ok(mut guard) = tap.lock() {
+                guard.seek_to(secs, rate);
+            }
+        }
+        let join = spawn_dff_reader(
+            path.to_path_buf(),
+            secs,
+            tx,
+            stop.clone(),
+            done.clone(),
+            self.wave_clone(),
+        )?;
         let pre = match take_preroll(&rx, preroll_byte_count_secs(rate, SEEK_PREROLL_SECS)) {
             Ok(pre) => pre,
             Err(e) => {
@@ -1484,6 +1717,7 @@ impl NativeDsdSession {
             self.inflight.clone(),
             self.out.clone(),
             rate,
+            self.read_ahead_secs,
         )?;
         self.reader_stop = Some(stop);
         self.reader_join = Some(join);
@@ -1510,12 +1744,18 @@ impl NativeDsdSession {
         let (tx, rx) = sync_channel::<ReadMsg>(8);
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        if let Some(tap) = self.wave.as_ref() {
+            if let Ok(mut guard) = tap.lock() {
+                guard.seek_to(secs, rate);
+            }
+        }
         let join = spawn_dsf_reader(
             path.to_path_buf(),
             secs,
             tx,
             stop.clone(),
             done.clone(),
+            self.wave_clone(),
         )?;
         let pre = match take_preroll(&rx, preroll_byte_count_secs(rate, SEEK_PREROLL_SECS)) {
             Ok(pre) => pre,
@@ -1538,6 +1778,7 @@ impl NativeDsdSession {
             self.inflight.clone(),
             self.out.clone(),
             rate,
+            self.read_ahead_secs,
         )?;
         self.reader_stop = Some(stop);
         self.reader_join = Some(join);
@@ -1573,10 +1814,26 @@ impl NativeDsdSession {
         let (tx, rx) = sync_channel::<ReadMsg>(8);
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        self.read_ahead_secs = read_ahead_secs_for(path);
+        let wave = self.attach_wave(total_secs, 0.0);
         let join = if dsf {
-            spawn_dsf_reader(path.to_path_buf(), 0.0, tx, stop.clone(), done.clone())?
+            spawn_dsf_reader(
+                path.to_path_buf(),
+                0.0,
+                tx,
+                stop.clone(),
+                done.clone(),
+                Some(wave),
+            )?
         } else {
-            spawn_dff_reader(path.to_path_buf(), 0.0, tx, stop.clone(), done.clone())?
+            spawn_dff_reader(
+                path.to_path_buf(),
+                0.0,
+                tx,
+                stop.clone(),
+                done.clone(),
+                Some(wave),
+            )?
         };
         let pre = match take_preroll(&rx, preroll_byte_count_secs(rate, SEEK_PREROLL_SECS)) {
             Ok(pre) => pre,
@@ -1600,6 +1857,7 @@ impl NativeDsdSession {
             self.inflight.clone(),
             self.out.clone(),
             rate,
+            self.read_ahead_secs,
         )?;
         self.reader_stop = Some(stop);
         self.reader_join = Some(join);
@@ -1611,7 +1869,9 @@ impl NativeDsdSession {
         // A handoff replaces the playing file: seeks must now target the new
         // one, otherwise dragging keeps reopening the previous track.
         self.source = Some(SeekSource::File(path.to_path_buf()));
-        engine_log(&format!("ASIO native handoff stream cut bytes={queued_len}"));
+        engine_log(&format!(
+            "ASIO native handoff stream cut bytes={queued_len}"
+        ));
         Ok(())
     }
 
@@ -1634,9 +1894,11 @@ impl NativeDsdSession {
         let mut primed_hit = false;
         match native_path_kind(path) {
             NativePathKind::Dsf => {
+                self.drop_prime();
                 self.handoff_file_streaming(path, true)?;
             }
             NativePathKind::Dff => {
+                self.drop_prime();
                 self.handoff_file_streaming(path, false)?;
             }
             NativePathKind::Sacd => {
@@ -1655,18 +1917,36 @@ impl NativeDsdSession {
         Ok(())
     }
 
-    /// Ignore background pre-reads. A second `Disc::track_audio` walks the
-    /// area from the start while this track is playing. On a local ISO that
-    /// walk is long, the ASIO callback misses, and the PHA-3 hashes for the
-    /// whole scan — a primed handoff then stays unlocked. The next track is
-    /// opened only at the handoff, on the one reader.
-    pub fn request_prime(&mut self, _path: &Path) {
+    /// Remember the next SACD track. The scan itself starts only after the
+    /// current reader has finished, so the ISO is never opened twice at once.
+    pub fn request_prime(&mut self, path: &Path) {
+        if native_path_kind(path) != NativePathKind::Sacd {
+            self.drop_prime();
+            return;
+        }
+        if self.primed.as_ref().is_some_and(|p| p.path == path) {
+            return;
+        }
+        if self.pending_prime.as_ref() == Some(&path.to_path_buf()) {
+            return;
+        }
         self.drop_prime();
+        self.pending_prime = Some(path.to_path_buf());
     }
 
     pub fn poll_prime(&mut self) {
-        if self.primed.is_some() || self.pending_prime.is_some() {
-            self.drop_prime();
+        if self.primed.is_some() {
+            return;
+        }
+        let Some(path) = self.pending_prime.clone() else {
+            return;
+        };
+        if !self.reader_done.load(Ordering::SeqCst) {
+            return;
+        }
+        self.pending_prime = None;
+        if let Err(e) = self.prime_next(&path) {
+            engine_log(&format!("ASIO native prime skipped: {e:#}"));
         }
     }
 
@@ -1687,10 +1967,8 @@ impl NativeDsdSession {
         }
     }
 
-    /// Unused. A second disc scan during playback is what makes the PHA-3 hash
-    /// for a minute or two. Kept so a later seek-index handoff has a place to
-    /// start, but nothing in the player calls it.
-    #[allow(dead_code)]
+    /// Start reading the next SACD track. Call only after the current reader
+    /// has finished so this is still a single ISO reader.
     pub fn prime_next(&mut self, path: &Path) -> Result<()> {
         if !self.alive() {
             bail!("ASIO session closed");
@@ -1703,11 +1981,12 @@ impl NativeDsdSession {
                 return Ok(());
             }
         }
-        let (iso, area_slot, track_no, _duration, channels) = sacd_native_info(path)?;
+        let (iso, area_slot, track_no, duration, channels) = sacd_native_info(path)?;
         self.drop_prime();
         let (tx, rx) = sync_channel::<ReadMsg>(8);
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let wave = new_wave_tap(duration, self.dsd_rate, 0.0);
         let join = spawn_sacd_reader(
             iso,
             area_slot,
@@ -1717,6 +1996,7 @@ impl NativeDsdSession {
             tx,
             stop.clone(),
             done.clone(),
+            Some(wave.clone()),
         )?;
         engine_log(&format!(
             "ASIO native prime begin {}",
@@ -1728,6 +2008,8 @@ impl NativeDsdSession {
             stop,
             done,
             join,
+            wave,
+            duration,
         });
         Ok(())
     }
@@ -1752,13 +2034,17 @@ impl NativeDsdSession {
     fn handoff_sacd(&mut self, path: &Path) -> Result<bool> {
         let (iso, area_slot, track_no, duration, channels) = sacd_native_info(path)?;
         let primed_hit = self.primed.as_ref().is_some_and(|p| p.path == path);
+        self.read_ahead_secs = read_ahead_secs_for(path);
         let (rx, reader_stop, reader_join) = if let Some(primed) = self.take_primed(path) {
             self.reader_done = primed.done;
+            self.wave = Some(primed.wave);
+            self.duration_secs = primed.duration;
             (primed.rx, primed.stop, primed.join)
         } else {
             let (tx, rx) = sync_channel::<ReadMsg>(8);
             let reader_stop = Arc::new(AtomicBool::new(false));
             let done = Arc::new(AtomicBool::new(false));
+            let wave = self.attach_wave(duration, 0.0);
             let reader_join = match spawn_sacd_reader(
                 iso.clone(),
                 area_slot,
@@ -1768,6 +2054,7 @@ impl NativeDsdSession {
                 tx,
                 reader_stop.clone(),
                 done.clone(),
+                Some(wave),
             ) {
                 Ok(join) => join,
                 Err(e) => return Err(e),
@@ -1799,8 +2086,8 @@ impl NativeDsdSession {
             self.inflight.clone(),
             self.out.clone(),
             self.dsd_rate,
-        )
-        {
+            self.read_ahead_secs,
+        ) {
             Ok(join) => join,
             Err(e) => {
                 reader_stop.store(true, Ordering::SeqCst);
@@ -1896,6 +2183,8 @@ fn try_start_sacd_stream(
     let (iso, area_slot, track_no, duration, channels) = sacd_native_info(path)?;
     let dsd_rate = 2_822_400u32;
     let preroll_bytes = preroll_byte_count(dsd_rate);
+    let ahead = read_ahead_secs_for(path);
+    let wave = new_wave_tap(duration, dsd_rate, 0.0);
     let (tx, rx) = sync_channel::<ReadMsg>(8);
     let reader_stop = Arc::new(AtomicBool::new(false));
     let reader_done = Arc::new(AtomicBool::new(false));
@@ -1908,6 +2197,7 @@ fn try_start_sacd_stream(
         tx,
         reader_stop.clone(),
         reader_done.clone(),
+        Some(wave.clone()),
     )?;
 
     let pre = match take_preroll(&rx, preroll_bytes) {
@@ -1936,6 +2226,7 @@ fn try_start_sacd_stream(
         asio_reserve_bytes(
             dsd_rate,
             preroll_bytes / 2 + (f64::from(dsd_rate) / 8.0 * START_LEAD_SECS) as usize,
+            ahead,
         ),
     ) {
         Ok(handle) => handle,
@@ -1971,6 +2262,7 @@ fn try_start_sacd_stream(
         session.inflight.clone(),
         session.out.clone(),
         dsd_rate,
+        ahead,
     ) {
         Ok(join) => join,
         Err(e) => {
@@ -1983,12 +2275,17 @@ fn try_start_sacd_stream(
     session.reader_join = Some(reader_join);
     session.forward_join = Some(forward_join);
     session.reader_done = reader_done;
+    session.wave = Some(wave);
+    session.read_ahead_secs = ahead;
     session.source = Some(SeekSource::Sacd {
         iso,
         area: area_slot,
         track: track_no,
     });
     session.position_base = -START_LEAD_SECS;
+    if path_is_remote(path) {
+        engine_log(&format!("ASIO native remote read-ahead {ahead:.0}s"));
+    }
     Ok(session)
 }
 
@@ -2021,6 +2318,7 @@ pub fn try_start_native_dsd(
             track.dsd_rate,
             track.bytes.len() / usize::from(track.channels.max(1))
                 + (f64::from(track.dsd_rate) / 8.0 * START_LEAD_SECS) as usize,
+            read_ahead_secs_for(path),
         ),
     ) {
         Ok(handle) => handle,
@@ -2033,14 +2331,15 @@ pub fn try_start_native_dsd(
         unsafe { hifi_asio_dsd_close(handle) };
         return Err(e);
     }
-    let mut session = session_from_running(
-        handle,
-        track.dsd_rate,
-        track.duration_secs,
-    )?;
+    let mut session = session_from_running(handle, track.dsd_rate, track.duration_secs)?;
     session.position_base = -START_LEAD_SECS;
     session.reader_done.store(true, Ordering::SeqCst);
+    session.read_ahead_secs = read_ahead_secs_for(path);
     session.source = Some(SeekSource::File(path.to_path_buf()));
+    let tap = session.attach_wave(track.duration_secs, 0.0);
+    if let Ok(mut guard) = tap.lock() {
+        guard.push_interleaved(&track.bytes);
+    }
     Ok(session)
 }
 
@@ -2135,8 +2434,59 @@ mod tests {
             NativePathKind::Dff
         );
     }
-}
 
+    #[test]
+    fn unc_paths_are_remote() {
+        assert!(path_is_remote(Path::new(r"\\nas\music\a.iso")));
+        assert!(path_is_remote(Path::new(r"\\nas\music\a.iso|SACD|0|1")));
+        assert!(!path_is_remote(Path::new("/tmp/a.iso")));
+    }
+
+    #[test]
+    fn remote_read_ahead_is_longer() {
+        assert_eq!(
+            read_ahead_secs_for(Path::new("/tmp/a.iso")),
+            READ_AHEAD_SECS
+        );
+        assert_eq!(
+            read_ahead_secs_for(Path::new(r"\\nas\music\a.iso|SACD|0|1")),
+            READ_AHEAD_REMOTE_SECS
+        );
+        let local = asio_reserve_bytes(2_822_400, 1024, READ_AHEAD_SECS);
+        let remote = asio_reserve_bytes(2_822_400, 1024, READ_AHEAD_REMOTE_SECS);
+        assert!(remote > local);
+    }
+
+    #[test]
+    fn wave_tap_fills_bins_and_keeps_earlier_seek() {
+        let mut tap = WaveTap::for_track(1.0, 2_822_400, 0.0);
+        let mut loud = Vec::new();
+        for _ in 0..20_000 {
+            loud.push(0xFF);
+            loud.push(0xFF);
+        }
+        tap.push_interleaved(&loud);
+        let first = tap.snapshot();
+        assert!(first.iter().any(|p| p.l > 0.4 && p.r > 0.4));
+        let early = first[0];
+        tap.seek_to(0.5, 2_822_400);
+        tap.push_interleaved(&loud);
+        let after = tap.snapshot();
+        assert_eq!(after[0].l, early.l);
+        assert_eq!(after[0].r, early.r);
+        assert!(after.iter().skip(WAVE_BINS / 2).any(|p| p.l > 0.4));
+    }
+
+    #[test]
+    fn stopped_waveform_scan_returns_without_cache() {
+        let stop = AtomicBool::new(true);
+        let mut published = false;
+        waveform_progressive(Path::new("/no/such.dsf"), 8, &stop, &mut |_| {
+            published = true;
+        });
+        assert!(!published);
+    }
+}
 
 /// One column of the DSD waveform: stereo amplitude derived from bit density.
 #[derive(Clone, Copy, Debug, Default)]
@@ -2145,6 +2495,71 @@ pub struct WavePoint {
     pub r: f32,
 }
 
+fn wave_meta_path(path: &Path) -> PathBuf {
+    super::dsd::parse_sacd_path(path)
+        .map(|(iso, _, _)| iso)
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn wave_cache_file(path: &Path, bins: usize) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let dir = crate::engine::dsd::pcm_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut h = DefaultHasher::new();
+    path.to_string_lossy().hash(&mut h);
+    if let Ok(meta) = std::fs::metadata(wave_meta_path(path)) {
+        meta.len().hash(&mut h);
+        if let Ok(t) = meta.modified() {
+            t.hash(&mut h);
+        }
+    }
+    bins.hash(&mut h);
+    "demod-v2".hash(&mut h);
+    dir.join(format!("wave_{:016x}.bin", h.finish()))
+}
+
+fn decode_wave_cache(bytes: &[u8], bins: usize) -> Option<Vec<WavePoint>> {
+    if bytes.len() != bins * 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bins);
+    for c in bytes.chunks_exact(8) {
+        out.push(WavePoint {
+            l: f32::from_le_bytes(c[0..4].try_into().unwrap()),
+            r: f32::from_le_bytes(c[4..8].try_into().unwrap()),
+        });
+    }
+    Some(out)
+}
+
+/// Cached stereo envelope, if this track was scanned or played through already.
+pub fn load_wave_cache(path: &Path, bins: usize) -> Option<Vec<WavePoint>> {
+    let bytes = std::fs::read(wave_cache_file(path, bins)).ok()?;
+    decode_wave_cache(&bytes, bins)
+}
+
+pub fn save_wave_cache(path: &Path, bins: usize, pts: &[WavePoint]) {
+    if pts.len() != bins {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(bins * 8);
+    for p in pts {
+        bytes.extend_from_slice(&p.l.to_le_bytes());
+        bytes.extend_from_slice(&p.r.to_le_bytes());
+    }
+    let _ = std::fs::write(wave_cache_file(path, bins), bytes);
+}
+
+fn lower_scan_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
+}
 
 /// Stereo envelope of a whole DSD track, sampled from the 1-bit stream itself.
 ///
@@ -2153,103 +2568,51 @@ pub struct WavePoint {
 /// are cached next to the PCM cache, keyed by path + size + mtime.
 #[allow(dead_code)]
 pub fn waveform_cached(path: &Path, bins: usize) -> Vec<WavePoint> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let dir = crate::engine::dsd::pcm_cache_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let mut h = DefaultHasher::new();
-    path.to_string_lossy().hash(&mut h);
-    if let Ok(meta) = std::fs::metadata(path) {
-        meta.len().hash(&mut h);
-        if let Ok(t) = meta.modified() {
-            t.hash(&mut h);
-        }
+    if let Some(pts) = load_wave_cache(path, bins) {
+        return pts;
     }
-    bins.hash(&mut h);
-    "demod-v2".hash(&mut h);
-    let file = dir.join(format!("wave_{:016x}.bin", h.finish()));
-    if let Ok(bytes) = std::fs::read(&file) {
-        if bytes.len() == bins * 8 {
-            let mut out = Vec::with_capacity(bins);
-            for c in bytes.chunks_exact(8) {
-                out.push(WavePoint {
-                    l: f32::from_le_bytes(c[0..4].try_into().unwrap()),
-                    r: f32::from_le_bytes(c[4..8].try_into().unwrap()),
-                });
-            }
-            return out;
-        }
-    }
-    let pts = waveform_points(path, bins).unwrap_or_default();
-    if pts.len() == bins {
-        let mut bytes = Vec::with_capacity(bins * 8);
-        for p in &pts {
-            bytes.extend_from_slice(&p.l.to_le_bytes());
-            bytes.extend_from_slice(&p.r.to_le_bytes());
-        }
-        let _ = std::fs::write(&file, bytes);
-    }
+    let stop = AtomicBool::new(false);
+    let pts = waveform_points(path, bins, &stop).unwrap_or_default();
+    save_wave_cache(path, bins, &pts);
     pts
 }
 
 /// Progressive version: publishes the partial envelope while scanning, so a
 /// slow SACD (DST expansion) shows the waveform filling in instead of nothing
 /// for ten seconds. Falls back to the whole-file scan for DSF/DFF.
+/// `stop` cancels a leftover scan when the user changes track.
 pub fn waveform_progressive(
     path: &Path,
     bins: usize,
+    stop: &AtomicBool,
     publish: &mut dyn FnMut(&[WavePoint]),
 ) {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let dir = crate::engine::dsd::pcm_cache_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let mut h = DefaultHasher::new();
-    path.to_string_lossy().hash(&mut h);
-    if let Ok(meta) = std::fs::metadata(path) {
-        meta.len().hash(&mut h);
-        if let Ok(t) = meta.modified() {
-            t.hash(&mut h);
-        }
+    lower_scan_priority();
+    if let Some(pts) = load_wave_cache(path, bins) {
+        publish(&pts);
+        return;
     }
-    bins.hash(&mut h);
-    "demod-v2".hash(&mut h);
-    let file = dir.join(format!("wave_{:016x}.bin", h.finish()));
-    if let Ok(bytes) = std::fs::read(&file) {
-        if bytes.len() == bins * 8 {
-            let mut pts = Vec::with_capacity(bins);
-            for c in bytes.chunks_exact(8) {
-                pts.push(WavePoint {
-                    l: f32::from_le_bytes(c[0..4].try_into().unwrap()),
-                    r: f32::from_le_bytes(c[4..8].try_into().unwrap()),
-                });
-            }
-            publish(&pts);
-            return;
-        }
+    if stop.load(Ordering::SeqCst) {
+        return;
     }
     let pts = if native_path_kind(path) == NativePathKind::Sacd {
-        sacd_waveform_progressive(path, bins, publish).unwrap_or_default()
+        sacd_waveform_progressive(path, bins, stop, publish).unwrap_or_default()
     } else {
-        let pts = waveform_points(path, bins).unwrap_or_default();
-        if !pts.is_empty() {
+        let pts = waveform_points(path, bins, stop).unwrap_or_default();
+        if !pts.is_empty() && !stop.load(Ordering::SeqCst) {
             publish(&pts);
         }
         pts
     };
-    if pts.len() == bins {
-        let mut bytes = Vec::with_capacity(bins * 8);
-        for p in &pts {
-            bytes.extend_from_slice(&p.l.to_le_bytes());
-            bytes.extend_from_slice(&p.r.to_le_bytes());
-        }
-        let _ = std::fs::write(&file, bytes);
+    if !stop.load(Ordering::SeqCst) {
+        save_wave_cache(path, bins, &pts);
     }
 }
 
 fn sacd_waveform_progressive(
     path: &Path,
     bins: usize,
+    stop: &AtomicBool,
     publish: &mut dyn FnMut(&[WavePoint]),
 ) -> Result<Vec<WavePoint>> {
     let Some((iso, area, track)) = super::dsd::parse_sacd_path(path) else {
@@ -2258,6 +2621,7 @@ fn sacd_waveform_progressive(
     let file = File::open(&iso)?;
     let mut disc = Disc::open(BufReader::with_capacity(1 << 20, file))
         .map_err(|e| anyhow!("SACD open: {e}"))?;
+    install_seek_index(&iso, area, &mut disc);
     let slot = slot_from_u8(area);
     let (ch, total_frames) = {
         let a = disc
@@ -2274,17 +2638,23 @@ fn sacd_waveform_progressive(
             (t.duration_frames as usize).max(1),
         )
     };
+    let (track_first, track_end) = disc
+        .track_range_with_pause(slot, u32::from(track))
+        .map_err(|e| anyhow!("SACD track range: {e}"))?;
     let mut acc = vec![WavePoint::default(); bins];
     let mut y = [0.0f32; 2];
     let mut idx = 0usize;
-    for fr in disc
-        .track_audio(slot, u32::from(track))
-        .map_err(|e| anyhow!("SACD track_audio: {e}"))?
-    {
+    let mut frames = disc
+        .range_audio(slot, track_first, track_end)
+        .map_err(|e| anyhow!("SACD range_audio: {e}"))?;
+    while let Some(fr) = frames.next() {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         let audio = fr.map_err(|e| anyhow!("SACD frame: {e}"))?;
-        let frames = audio.data.len() / ch;
+        let frames_n = audio.data.len() / ch.max(1);
         let mut peak = [0.0f32; 2];
-        for i in 0..frames {
+        for i in 0..frames_n {
             for c in 0..2.min(ch) {
                 let a = demod_byte(&mut y[c], audio.data[i * ch + c]);
                 if a > peak[c] {
@@ -2301,11 +2671,16 @@ fn sacd_waveform_progressive(
             publish(&acc);
         }
     }
+    drop(frames);
+    publish_seek_index(&iso, area, &disc);
+    if stop.load(Ordering::SeqCst) {
+        return Ok(Vec::new());
+    }
     publish(&acc);
     Ok(acc)
 }
 
-fn waveform_points(path: &Path, bins: usize) -> Result<Vec<WavePoint>> {
+fn waveform_points(path: &Path, bins: usize, stop: &AtomicBool) -> Result<Vec<WavePoint>> {
     let mut raw: Vec<WavePoint> = Vec::new();
     match native_path_kind(path) {
         NativePathKind::Dsf => {
@@ -2318,8 +2693,12 @@ fn waveform_points(path: &Path, bins: usize) -> Result<Vec<WavePoint>> {
             let mut remaining = info.total_per_channel;
             let mut y = [0.0f32; 2];
             while remaining > 0 {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(Vec::new());
+                }
                 let n = block.min(remaining);
-                file.read_exact(&mut buf[..n * nch]).context("DSF waveform")?;
+                file.read_exact(&mut buf[..n * nch])
+                    .context("DSF waveform")?;
                 let l = demod_peak(&buf[..n], &mut y[0]);
                 let r = if nch > 1 {
                     demod_peak(&buf[n..2 * n], &mut y[1])
@@ -2339,6 +2718,9 @@ fn waveform_points(path: &Path, bins: usize) -> Result<Vec<WavePoint>> {
             let mut buf = vec![0u8; 1 << 20];
             let mut done = 0usize;
             while done < total {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(Vec::new());
+                }
                 let want = buf.len().min(total - done);
                 let n = want - want % nch;
                 if n == 0 {
@@ -2363,39 +2745,7 @@ fn waveform_points(path: &Path, bins: usize) -> Result<Vec<WavePoint>> {
             }
         }
         NativePathKind::Sacd => {
-            let Some((iso, area, track)) = super::dsd::parse_sacd_path(path) else {
-                bail!("not a SACD path");
-            };
-            let file = File::open(&iso)?;
-            let mut disc = Disc::open(BufReader::with_capacity(1 << 20, file))
-                .map_err(|e| anyhow!("SACD open: {e}"))?;
-            let slot = slot_from_u8(area);
-            let ch = disc
-                .toc()
-                .area(slot)
-                .map(|a| usize::from(a.channel_count).clamp(1, 6))
-                .unwrap_or(2);
-            for fr in disc
-                .track_audio(slot, u32::from(track))
-                .map_err(|e| anyhow!("SACD track_audio: {e}"))?
-            {
-                let audio = fr.map_err(|e| anyhow!("SACD frame: {e}"))?;
-                let frames = audio.data.len() / ch;
-                let mut y = [0.0f32; 2];
-                let mut peak = [0.0f32; 2];
-                for i in 0..frames {
-                    for c in 0..2.min(ch) {
-                        let a = demod_byte(&mut y[c], audio.data[i * ch + c]);
-                        if a > peak[c] {
-                            peak[c] = a;
-                        }
-                    }
-                }
-                raw.push(WavePoint {
-                    l: (peak[0] * 2.2).min(1.0),
-                    r: (peak[1] * 2.2).min(1.0),
-                });
-            }
+            return sacd_waveform_progressive(path, bins, stop, &mut |_| {});
         }
         NativePathKind::Unsupported => bail!("not a native DSD file"),
     }
@@ -2459,7 +2809,12 @@ mod dff_stream_tests {
     #[test]
     fn dff_info_and_stream_from_offset() {
         let path = std::env::temp_dir().join("chifi-dff-seek-test.dff");
-        make_dff(&path, &[1, 2, 3, 4, 5, 6], &[11, 12, 13, 14, 15, 16], 2_822_400);
+        make_dff(
+            &path,
+            &[1, 2, 3, 4, 5, 6],
+            &[11, 12, 13, 14, 15, 16],
+            2_822_400,
+        );
 
         let info = read_dff_info(&path).unwrap();
         assert_eq!(info.channels, 2);
@@ -2469,7 +2824,7 @@ mod dff_stream_tests {
         let secs = 2.0 / (2_822_400.0 / 8.0);
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let stop = AtomicBool::new(false);
-        read_dff_from(&path, secs, &tx, &stop).unwrap();
+        read_dff_from(&path, secs, &tx, &stop, None).unwrap();
         drop(tx);
         let mut got = Vec::new();
         while let Ok(msg) = rx.recv() {
@@ -2499,13 +2854,3 @@ mod dff_stream_tests {
         assert!(peak > 0.5, "signal did not move the demodulator: {peak}");
     }
 }
-
-
-
-
-
-
-
-
-
-

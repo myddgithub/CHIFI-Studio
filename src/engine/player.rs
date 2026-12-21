@@ -51,7 +51,10 @@ pub enum EngineCommand {
     /// Seconds shown in the live waveform / spectrogram / pitch / staff page.
     SetViewSecs(f64),
     /// Visible time window. `start` is `None` while the window follows the playhead page.
-    SetView { start: Option<f64>, secs: f64 },
+    SetView {
+        start: Option<f64>,
+        secs: f64,
+    },
     SetMode(PlaybackMode),
     SetDsdMode(DsdOutputMode),
     /// PCM prefers WASAPI exclusive on the selected device. Ignored while DoP / ASIO is playing.
@@ -70,6 +73,17 @@ pub struct WaveBin {
     pub l_max: f32,
     pub r_min: f32,
     pub r_max: f32,
+}
+
+fn wave_bins_from_points(pts: &[super::asio_dsd::WavePoint]) -> Vec<WaveBin> {
+    pts.iter()
+        .map(|p| WaveBin {
+            l_min: -p.l,
+            l_max: p.l,
+            r_min: -p.r,
+            r_max: p.r,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -255,8 +269,11 @@ fn reopen_shared(
     *output_open = false;
     buffer.lock().stream_ok.store(false, Ordering::SeqCst);
     snap.lock().status = "正在打开音频设备…".into();
-    match worker.open_timeout(buffer.clone(), preferred.map(str::to_string), Duration::from_secs(8))
-    {
+    match worker.open_timeout(
+        buffer.clone(),
+        preferred.map(str::to_string),
+        Duration::from_secs(8),
+    ) {
         Ok(info) => {
             publish_open(&info, buffer, snap, pcm_sr, output_open, preferred);
             // Shared output is never bit-perfect.
@@ -463,10 +480,7 @@ fn retarget_output(
         (pos, (b.playing && !b.finished) || force_playing)
     };
     buffer.lock().playing = false;
-    let native = current_path
-        .as_ref()
-        .map(|p| file_pcm_rate(p))
-        .unwrap_or(0);
+    let native = current_path.as_ref().map(|p| file_pcm_rate(p)).unwrap_or(0);
     let fallback = match open_for_pcm(
         worker,
         buffer,
@@ -613,8 +627,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let dop_running = Arc::new(AtomicBool::new(false));
     let mut dop_join: Option<thread::JoinHandle<()>> = None;
     let mut native_dsd: Option<super::asio_dsd::NativeDsdSession> = None;
+    let mut asio_closed_logged = false;
     // Last track whose DSD waveform was requested, so it is built once.
     let mut wave_path: Option<PathBuf> = None;
+    let mut wave_stop = Arc::new(AtomicBool::new(false));
+    let mut wave_saved = false;
     let mut cast_target: Option<crate::cast::CastTarget> = None;
     let mut casting: Option<crate::cast::CastSession> = None;
     let mut asio_driver_cache: Option<Vec<dsd_out::AsioDriverInfo>> = None;
@@ -651,41 +668,51 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
         // inside LoadAndPlay) also covers gapless / primed swaps, which change
         // `current_path` without another LoadAndPlay.
         if let Some(p) = current_path.clone() {
-            let dsd =
-                super::dsd::is_dsd_file(&p) || super::dsd::parse_sacd_path(&p).is_some();
+            let dsd = super::dsd::is_dsd_file(&p) || super::dsd::parse_sacd_path(&p).is_some();
             if dsd && wave_path.as_ref() != Some(&p) {
+                wave_stop.store(true, Ordering::SeqCst);
+                wave_stop = Arc::new(AtomicBool::new(false));
                 wave_path = Some(p.clone());
+                wave_saved = false;
                 snap.lock().waveform.clear();
-                let wave_file = p;
-                let wave_snap = snap.clone();
-                std::thread::spawn(move || {
-                    let started = Instant::now();
-                    super::asio_dsd::waveform_progressive(
-                        &wave_file,
-                        512,
-                        &mut |pts: &[super::asio_dsd::WavePoint]| {
-                            let bins: Vec<WaveBin> = pts
-                                .iter()
-                                .map(|p| WaveBin {
-                                    l_min: -p.l,
-                                    l_max: p.l,
-                                    r_min: -p.r,
-                                    r_max: p.r,
-                                })
-                                .collect();
-                            let mut s = wave_snap.lock();
-                            s.waveform = bins;
-                        },
-                    );
-                    elog(&format!(
-                        "waveform scan {} in {:.1}s",
-                        wave_file
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        started.elapsed().as_secs_f64()
-                    ));
-                });
+                if let Some(pts) = super::asio_dsd::load_wave_cache(&p, 512) {
+                    snap.lock().waveform = wave_bins_from_points(&pts);
+                    wave_saved = true;
+                    elog("waveform cache hit");
+                } else if native_dsd.as_ref().is_some_and(|s| s.alive()) {
+                    // ASIO already has the only reader. The waveform is copied
+                    // from those decoded frames on each tick.
+                    elog("waveform from ASIO playback frames");
+                } else {
+                    let wave_file = p;
+                    let wave_snap = snap.clone();
+                    let stop = wave_stop.clone();
+                    std::thread::spawn(move || {
+                        let started = Instant::now();
+                        super::asio_dsd::waveform_progressive(
+                            &wave_file,
+                            512,
+                            &stop,
+                            &mut |pts: &[super::asio_dsd::WavePoint]| {
+                                if stop.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                let mut s = wave_snap.lock();
+                                s.waveform = wave_bins_from_points(pts);
+                            },
+                        );
+                        if !stop.load(Ordering::SeqCst) {
+                            elog(&format!(
+                                "waveform scan {} in {:.1}s",
+                                wave_file
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                started.elapsed().as_secs_f64()
+                            ));
+                        }
+                    });
+                }
             }
         }
 
@@ -722,14 +749,16 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::SetMode(_) => "SetMode".into(),
                 EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
                 EngineCommand::SetPreferExclusive(on) => format!("SetPreferExclusive {on}"),
-    EngineCommand::SetDirect(on) => format!("SetDirect {on}"),
+                EngineCommand::SetDirect(on) => format!("SetDirect {on}"),
                 EngineCommand::SetCast(target) => format!(
                     "SetCast {}",
                     target.as_ref().map(|t| t.label()).unwrap_or("local")
                 ),
                 EngineCommand::SetOutputDevice(name) => format!(
                     "SetOutputDevice {}",
-                    name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(default)")
+                    name.as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("(default)")
                 ),
                 EngineCommand::OutputEndpoints { baseline, .. } => {
                     if *baseline {
@@ -781,7 +810,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::SetOutputDevice(name) => {
                     let name = name.and_then(|s| {
                         let t = s.trim().to_string();
-                        if t.is_empty() { None } else { Some(t) }
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t)
+                        }
                     });
                     preferred_output = name;
                     elog(&format!(
@@ -905,8 +938,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             s.adopt_gen = s.adopt_gen.wrapping_add(1);
                         }
                         if dsd_direct || dop_running.load(Ordering::SeqCst) {
-                            snap.lock().status =
-                                format!("蓝牙音箱已连接：{bt}，这一首结束后使用");
+                            snap.lock().status = format!("蓝牙音箱已连接：{bt}，这一首结束后使用");
                             continue;
                         }
                         if !output_open && current_path.is_none() {
@@ -954,7 +986,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         &names,
                     );
                     if let super::output::HotplugAction::Reopen { resume_lost } = action {
-                        if super::exclusive_plan::exclusive_blocks_hotplug(dsd_direct, pcm_exclusive) {
+                        if super::exclusive_plan::exclusive_blocks_hotplug(
+                            dsd_direct,
+                            pcm_exclusive,
+                        ) {
                             snap.lock().status = if dsd_direct {
                                 "输出设备有变化，下一首 PCM 生效".into()
                             } else {
@@ -1108,10 +1143,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         ((b.base_frames + b.cursor / 2) as f64) / old_sr as f64
                                     }
                                 };
-                                let native = current_path
-                                    .as_ref()
-                                    .map(|p| file_pcm_rate(p))
-                                    .unwrap_or(0);
+                                let native =
+                                    current_path.as_ref().map(|p| file_pcm_rate(p)).unwrap_or(0);
                                 if open_for_pcm(
                                     &output_worker,
                                     &buffer,
@@ -1165,8 +1198,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             let b = buffer.lock();
                             !b.samples.is_empty()
                                 && b.base_frames > 0
-                                && (b.finished
-                                    || (b.input_done && b.cursor + 1 >= b.samples.len()))
+                                && (b.finished || (b.input_done && b.cursor + 1 >= b.samples.len()))
                         };
                         if need_restart {
                             // Trimmed window at EOF: restart the stream from 0.
@@ -1204,6 +1236,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     seek_need = None;
                     primed_next = None;
                     native_dsd = None;
+                    asio_closed_logged = false;
                     casting = None;
                     stop_dop_thread(&dop_running, &mut dop_join);
                     dsd_direct = false;
@@ -1316,9 +1349,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                                 current_decode = Some(st);
                                                 sought = true;
                                             }
-                                            Err(e) => {
-                                                elog(&format!("seek reopen failed: {e:#}"))
-                                            }
+                                            Err(e) => elog(&format!("seek reopen failed: {e:#}")),
                                         },
                                         Err(e) => elog(&format!("seek reopen: {e:#}")),
                                     }
@@ -1489,7 +1520,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
                     let is_dsd = super::dsd::is_dsd_file(&path)
-                        || super::dsd::parse_sacd_path(&path).is_some();                    if let Some(target) = cast_target.clone() {
+                        || super::dsd::parse_sacd_path(&path).is_some();
+                    if let Some(target) = cast_target.clone() {
                         if let Some(reason) = crate::cast::local_only_reason(&path) {
                             snap.lock().status = reason.into();
                         } else {
@@ -1744,20 +1776,19 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 s.exclusive = true;
                                 s.finished = false;
                                 s.playing = true;
-                                s.status = format!(
-                                    "ASIO native DSD{} · 1-bit",
-                                    session.dsd_rate / 44100
-                                );
+                                s.status =
+                                    format!("ASIO native DSD{} · 1-bit", session.dsd_rate / 44100);
                                 elog(&format!(
                                     "playing ok ASIO native sr={} dur={duration:.2}s",
                                     session.dsd_rate
                                 ));
                                 s.waveform.clear();
                                 s.spectrogram = SpecGram::empty();
-                            s.pitch = PitchContour::empty();
+                                s.pitch = PitchContour::empty();
                                 s.live_spectrogram = SpecGram::empty();
-                            s.live_pitch = PitchContour::empty();
+                                s.live_pitch = PitchContour::empty();
                                 native_dsd = Some(session);
+                                asio_closed_logged = false;
                                 continue;
                             }
                             None => {
@@ -1824,10 +1855,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         s.finished = false;
                                         s.playing = true;
                                         s.device_name = dev;
-                                        s.status = format!(
-                                            "{msg} · DSD{} DoP",
-                                            dop.dsd_rate / 44100
-                                        );
+                                        s.status =
+                                            format!("{msg} · DSD{} DoP", dop.dsd_rate / 44100);
                                         elog(&format!(
                                             "playing ok DoP sr={} dur={:.2}s",
                                             dop.sample_rate, dop.duration_secs
@@ -1835,9 +1864,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         s.mode = mode;
                                         s.waveform.clear();
                                         s.spectrogram = SpecGram::empty();
-                            s.pitch = PitchContour::empty();
+                                        s.pitch = PitchContour::empty();
                                         s.live_spectrogram = SpecGram::empty();
-                            s.live_pitch = PitchContour::empty();
+                                        s.live_pitch = PitchContour::empty();
                                         true
                                     }
                                     Err(e) => {
@@ -2140,6 +2169,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             } else if let Some(ref mut sess) = native_dsd {
                 sess.poll_prime();
                 sess.poll_reset();
+                sess.poll_health();
                 let device_closed = !sess.alive();
                 let pos_raw = sess.position_secs();
                 // End when the DAC has read every submitted byte. The wall
@@ -2151,9 +2181,22 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 let pos = pos_raw.min(duration.max(0.0));
                 let (ml, mr) = sess.meter_levels();
+                let wave_pts = if wave_saved { None } else { sess.wave_points() };
+                let wave_done = sess.wave_complete();
+                let buffering = sess.is_buffering();
+                let underrun = sess.underrun_active();
+                let paused = sess.is_paused();
+                let rate = sess.dsd_rate;
                 let mut s = snap.lock();
-                s.playing = !device_closed && !track_ended && !sess.is_paused();
-                s.finished = device_closed || track_ended;
+                if let Some(pts) = wave_pts.as_ref() {
+                    if !pts.is_empty() {
+                        s.waveform = wave_bins_from_points(pts);
+                    }
+                }
+                s.playing = !device_closed && !track_ended && !paused;
+                // A closed driver is not the end of the track: finishing would
+                // skip to the next song before the user can reconnect.
+                s.finished = track_ended && !device_closed;
                 s.position_secs = pos;
                 s.duration_secs = duration;
                 s.path = current_path.clone();
@@ -2166,15 +2209,35 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.gapless_armed = false;
                 s.live_wave.clear();
                 s.live_spectrogram = SpecGram::empty();
-                            s.live_pitch = PitchContour::empty();
+                s.live_pitch = PitchContour::empty();
                 s.live_spectrum.clear();
                 if device_closed {
-                    s.status = "finished".into();
-                    drop(s);
-                    native_dsd = None;
-                    dsd_direct = false;
+                    s.status = "音频设备已断开".into();
+                    s.error = Some("ASIO 设备已断开 — 点播放即可重连".into());
                 } else if track_ended {
                     s.status = "finished".into();
+                } else if buffering {
+                    s.status = "正在缓冲…".into();
+                } else if underrun {
+                    s.status = "ASIO 欠载，已补静音".into();
+                } else if !paused && (s.status == "正在缓冲…" || s.status == "ASIO 欠载，已补静音")
+                {
+                    s.status = format!("ASIO native DSD{} · 1-bit", rate / 44100);
+                }
+                drop(s);
+                if device_closed && !asio_closed_logged {
+                    // Keep the dead session so the next tick does not fall
+                    // through to the PCM path and overwrite the disconnect.
+                    elog("ASIO native device closed");
+                    asio_closed_logged = true;
+                } else if !device_closed {
+                    asio_closed_logged = false;
+                }
+                if !wave_saved && wave_done {
+                    if let (Some(path), Some(pts)) = (current_path.as_ref(), wave_pts.as_ref()) {
+                        super::asio_dsd::save_wave_cache(path, 512, pts);
+                        wave_saved = true;
+                    }
                 }
             } else if dsd_direct {
                 let (pos, playing, finished, failed, levels) = {
@@ -2203,7 +2266,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.dsd_direct = true;
                 s.live_wave.clear();
                 s.live_spectrogram = SpecGram::empty();
-                            s.live_pitch = PitchContour::empty();
+                s.live_pitch = PitchContour::empty();
                 s.live_spectrum.clear();
                 if let Some(err) = failed {
                     s.error = Some(err);
@@ -2349,22 +2412,20 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let b = buffer.lock();
                     let pos = ((b.base_frames + b.cursor / 2) as f64) / target_sr.max(1) as f64;
                     live_spec_tick = live_spec_tick.wrapping_add(1);
-                    let mono_short = if b.playing
-                        && !b.samples.is_empty()
-                        && live_spec_tick % 2 == 0
-                    {
-                        Some(
-                            extract_live_mono(
-                                &b.samples,
-                                b.cursor,
-                                target_sr,
-                                spectrogram::LIVE_SPECTRUM_SECS,
+                    let mono_short =
+                        if b.playing && !b.samples.is_empty() && live_spec_tick % 2 == 0 {
+                            Some(
+                                extract_live_mono(
+                                    &b.samples,
+                                    b.cursor,
+                                    target_sr,
+                                    spectrogram::LIVE_SPECTRUM_SECS,
+                                )
+                                .0,
                             )
-                            .0,
-                        )
-                    } else {
-                        None
-                    };
+                        } else {
+                            None
+                        };
                     (
                         b.playing,
                         b.finished,
@@ -2667,12 +2728,8 @@ fn maybe_start_prime(
     let native = decoder::probe_info(&path)
         .map(|info| info.sample_rate)
         .unwrap_or(0);
-    let sr = super::exclusive_plan::prime_target_rate(
-        prefer_exclusive,
-        pcm_exclusive,
-        pcm_sr,
-        native,
-    );
+    let sr =
+        super::exclusive_plan::prime_target_rate(prefer_exclusive, pcm_exclusive, pcm_sr, native);
     let (tx, rx) = unbounded();
     let path_bg = path.clone();
     thread::Builder::new()
@@ -2685,8 +2742,7 @@ fn maybe_start_prime(
 }
 
 fn prime_track(path: PathBuf, sr: u32) -> Result<ReadyTrack, String> {
-    let heavy =
-        super::dsd::is_dsd_file(&path) || super::dsd::parse_sacd_path(&path).is_some();
+    let heavy = super::dsd::is_dsd_file(&path) || super::dsd::parse_sacd_path(&path).is_some();
     if heavy {
         let decoded = decoder::decode_file(&path, sr).map_err(|e| format!("{e:#}"))?;
         return Ok(ReadyTrack {
@@ -2830,7 +2886,9 @@ fn extract_live_mono(
 ) -> (Vec<f32>, f64, f64) {
     let frames = samples.len() / 2;
     let sr = sample_rate.max(1) as f64;
-    let win_frames = ((window_secs * sr).round() as usize).max(64).min(frames.max(1));
+    let win_frames = ((window_secs * sr).round() as usize)
+        .max(64)
+        .min(frames.max(1));
     let win_secs = win_frames as f64 / sr;
     if frames == 0 {
         return (Vec::new(), 0.0, win_secs);
@@ -2847,7 +2905,6 @@ fn extract_live_mono(
     }
     (mono, win_start, win_secs)
 }
-
 
 /// Downsample interleaved stereo f32 into `bins` L/R min/max columns.
 fn build_waveform(samples: &[f32], bins: usize) -> Vec<WaveBin> {
@@ -2905,10 +2962,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
 
-        let path = std::env::temp_dir().join(format!(
-            "chifi-test-tone-{}.wav",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("chifi-test-tone-{}.wav", std::process::id()));
         let sample_rate = 44_100u32;
         let frames = sample_rate as usize;
         let mut samples = Vec::with_capacity(frames * 2);
@@ -2918,8 +2972,7 @@ mod tests {
             samples.push(v);
             samples.push(v);
         }
-        crate::separate::write_wav_pcm16(&path, &samples, sample_rate)
-            .expect("write test tone");
+        crate::separate::write_wav_pcm16(&path, &samples, sample_rate).expect("write test tone");
         assert!(path.is_file(), "need {}", path.display());
         let tick0 = engine.snapshot().engine_tick;
         engine.send(EngineCommand::LoadAndPlay(path.clone()));
@@ -2986,13 +3039,7 @@ mod tests {
                 }
                 eprintln!(
                     "done: status={} device={} tick={} last={} err={:?} playing={} dur={}",
-                    s.status,
-                    s.device_name,
-                    tick,
-                    s.last_cmd,
-                    s.error,
-                    playing,
-                    s.duration_secs
+                    s.status, s.device_name, tick, s.last_cmd, s.error, playing, s.duration_secs
                 );
                 assert!(
                     tick > tick0 || errored || playing,
@@ -3028,9 +3075,3 @@ mod tests {
         }
     }
 }
-
-
-
-
-
-
