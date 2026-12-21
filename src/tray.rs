@@ -392,7 +392,7 @@ fn setup_and_pump() -> bool {
 
 fn load_tray_icon(module: HMODULE) -> HICON {
     unsafe {
-        let res_id = PCWSTR(std::ptr::dangling::<u16>());
+        let res_id = crate::win_icon::exe_icon_resource_id();
         if let Ok(handle) = LoadImageW(module, res_id, IMAGE_ICON, 16, 16, LR_SHARED) {
             if !handle.0.is_null() {
                 return HICON(handle.0);

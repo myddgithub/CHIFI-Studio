@@ -31,6 +31,13 @@ pub fn set_app_user_model_id() {
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(w!("CHIFI.Studio")) };
 }
 
+/// Win32 `MAKEINTRESOURCEW(1)`: the pointer value is the resource id.
+/// The first icon group embedded by winresource is id 1. A dangling `u16`
+/// pointer is address 2, and `LoadImage` then misses the logo.
+pub fn exe_icon_resource_id() -> windows::core::PCWSTR {
+    windows::core::PCWSTR(std::ptr::without_provenance(1))
+}
+
 /// After the egui window exists, load icons from this .exe and push them onto the HWND.
 /// Safe to call every frame — runs once when the window is found.
 pub fn apply_exe_icons_to_window() {
@@ -49,9 +56,8 @@ pub fn apply_exe_icons_to_window() {
         _ => return,
     };
 
-    // Resource id 1 = first RT_GROUP_ICON embedded by winresource (MAKEINTRESOURCE(1)).
     // windows-rs 0.58: pass HMODULE directly (CanInto<HINSTANCE>), not Option<HINSTANCE>.
-    let res_id = windows::core::PCWSTR(std::ptr::dangling::<u16>());
+    let res_id = exe_icon_resource_id();
 
     let big = unsafe { LoadImageW(module, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED) }
         .ok()
@@ -89,4 +95,12 @@ pub fn apply_exe_icons_to_window() {
     }
 
     HWND_ICON_APPLIED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn exe_icon_resource_id_is_makeintresource_1() {
+        assert_eq!(super::exe_icon_resource_id().0 as usize, 1);
+    }
 }
