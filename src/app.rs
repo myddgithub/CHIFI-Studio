@@ -5877,7 +5877,7 @@ impl HiFiApp {
         const TOGGLE_W: f32 = 16.0;
         for node in nodes {
             let raw = format!("{} ({})", node.name, node.track_count);
-            let label = egui::RichText::new(raw).color(theme::TEXT_BRIGHT());
+            let label = egui::RichText::new(raw.as_str()).color(theme::TEXT_BRIGHT());
             let is_sel = match filter {
                 LibFilter::Folder(p) => paths_eq(p, &node.path),
                 LibFilter::Cue { .. } => tree_sel.is_some_and(|p| paths_eq(p, &node.path)),
@@ -5924,7 +5924,14 @@ impl HiFiApp {
                     }
                 }
                 // Leaf nodes keep the same toggle-column width (spacer above) so text aligns.
-                let resp = ui.selectable_label(is_sel, label);
+                // A long folder name is cut off by the panel; hovering shows it whole.
+                let room = ui.available_width();
+                let font_pt = egui::TextStyle::Button.resolve(ui.style()).size;
+                let clipped = text_wider_than(ui, &raw, font_pt, room - 8.0);
+                let mut resp = ui.selectable_label(is_sel, label);
+                if clipped {
+                    resp = resp.on_hover_text(&raw);
+                }
                 if resp.clicked() {
                     *filter = LibFilter::Folder(node.path.clone());
                 }

@@ -329,6 +329,36 @@ pub(super) fn draw_spectrogram(
     );
 }
 
+const KEY_BADGE_PAD_X: f32 = 5.0;
+const KEY_BADGE_PAD_Y: f32 = 2.0;
+
+/// Where the jianpu key label (`1=C`) goes: flush with the staff's right
+/// edge, and above the top staff line when there is room, so the line is
+/// never cut by the label and no stub of it shows past the label.
+pub(super) fn key_badge_rect(
+    staff: egui::Rect,
+    text: egui::Vec2,
+    top_line_y: f32,
+    line_stroke: f32,
+    line_right: f32,
+) -> egui::Rect {
+    let size = egui::vec2(
+        text.x + KEY_BADGE_PAD_X * 2.0,
+        text.y + KEY_BADGE_PAD_Y * 2.0,
+    );
+    // Flush with the panel, and never short of the staff line's own end.
+    let right = (staff.right() - 3.0).max(line_right);
+    let left = (right - size.x).max(staff.left());
+    // Leave a gap above the line, counting half its stroke.
+    let above = top_line_y - line_stroke * 0.5 - 2.0 - size.y;
+    let top = if top_line_y.is_finite() && above >= staff.top() + 1.0 {
+        above
+    } else {
+        staff.top() + 1.0
+    };
+    egui::Rect::from_min_size(egui::pos2(left, top), size)
+}
+
 /// The engine is asked for the same next track by several callers in one
 /// frame (a queue edit, a mode change, the end of a page); the second request
 /// only makes it log and inspect the same file again.
@@ -921,43 +951,6 @@ pub(super) fn draw_staff_band(
         }
     }
 
-    if show_jianpu {
-        let key_text = match key {
-            Some(k) => {
-                let name = crate::engine::pitch::tonic_name(k.tonic_pc, k.minor);
-                if k.minor {
-                    format!("6={name}")
-                } else {
-                    format!("1={name}")
-                }
-            }
-            None => "1=?".to_string(),
-        };
-        let anchor = egui::pos2(plot.right() - 4.0, plot.top() + 4.0);
-        let width = key_text.chars().count() as f32 * 8.0 + 10.0;
-        let bg = egui::Color32::from_rgba_unmultiplied(
-            theme::BG_PANEL().r(),
-            theme::BG_PANEL().g(),
-            theme::BG_PANEL().b(),
-            220,
-        );
-        painter.rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(anchor.x - width, anchor.y - 1.0),
-                egui::vec2(width, 18.0),
-            ),
-            2.0,
-            bg,
-        );
-        painter.text(
-            anchor,
-            egui::Align2::RIGHT_TOP,
-            key_text,
-            egui::FontId::monospace(13.0),
-            theme::TEXT_BRIGHT(),
-        );
-    }
-
     if contour.cols == 0 || contour.hz.is_empty() {
         painter.text(
             plot.center(),
@@ -1140,6 +1133,47 @@ pub(super) fn draw_staff_band(
         plot.y_range(),
         egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT()),
     );
+
+    if show_jianpu {
+        let key_text = match key {
+            Some(k) => {
+                let name = crate::engine::pitch::tonic_name(k.tonic_pc, k.minor);
+                if k.minor {
+                    format!("6={name}")
+                } else {
+                    format!("1={name}")
+                }
+            }
+            None => "1=?".to_string(),
+        };
+        // Drawn last: top-right corner of the staff, above the highest line. The label
+        // used to sit on the top line, a few pixels short of the right edge,
+        // and the uncovered end of that line showed as a short dash.
+        let font = egui::FontId::monospace(13.0);
+        let galley = ui.fonts(|fonts| {
+            fonts.layout_no_wrap(key_text.clone(), font.clone(), egui::Color32::WHITE)
+        });
+        let top_line = (first_line..=last_line)
+            .filter(|step| step.rem_euclid(2) == 0)
+            .map(|step| y_for_step(step as f32))
+            .filter(|y| *y >= plot.top() - 0.5 && *y <= plot.bottom() + 0.5)
+            .fold(f32::INFINITY, f32::min);
+        let badge = key_badge_rect(
+            staff_rect,
+            galley.rect.size(),
+            top_line,
+            1.8,
+            plot.right(),
+        );
+        painter.rect_filled(badge, 2.0, theme::BG_PANEL());
+        painter.text(
+            egui::pos2(badge.right() - KEY_BADGE_PAD_X, badge.center().y),
+            egui::Align2::RIGHT_CENTER,
+            key_text,
+            font,
+            theme::TEXT_BRIGHT(),
+        );
+    }
 
     if lyric_on {
         if let Some(align) = align {
@@ -1444,4 +1478,33 @@ pub(super) fn write_shifted_instrumental(src: &Path, dest: &Path, semitones: i32
     let decoded = crate::engine::decoder::decode_file(src, sr).map_err(|e| format!("{e:#}"))?;
     let shifted = crate::engine::pitchshift::render_offline(&decoded.samples, semitones);
     separate::write_wav_pcm24(dest, &shifted, decoded.sample_rate)
+}
+
+#[cfg(test)]
+mod key_badge_tests {
+    use super::key_badge_rect;
+
+    fn staff() -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 160.0))
+    }
+
+    #[test]
+    fn key_sits_in_the_corner_and_covers_the_line_end() {
+        let text = egui::vec2(32.0, 13.0);
+        // No room above the line: the badge stays at the top and must reach
+        // the line's right end, so no stub shows past it.
+        let badge = key_badge_rect(staff(), text, 8.0, 1.8, 380.0);
+        assert!((badge.right() - 397.0).abs() < 0.01);
+        assert!(badge.right() >= 380.0);
+        assert!(badge.left() < 380.0);
+        assert!(badge.top() <= 8.0 && badge.bottom() >= 8.0);
+    }
+
+    #[test]
+    fn key_lifts_above_the_top_line_when_there_is_room() {
+        let text = egui::vec2(32.0, 13.0);
+        let badge = key_badge_rect(staff(), text, 40.0, 1.8, 380.0);
+        assert!(badge.bottom() < 40.0 - 0.9);
+        assert!((badge.right() - 397.0).abs() < 0.01);
+    }
 }
