@@ -482,9 +482,9 @@ pub struct HiFiApp {
     /// thread: missing files, covers that appeared, album sidecars.
     library_prune_rx: Option<mpsc::Receiver<crate::library::ScanChanges>>,
     /// Background metadata probe: track index → duration/sample-rate/channels.
-    duration_probe_rx: mpsc::Receiver<(usize, crate::engine::decoder::ProbeInfo)>,
-    duration_probe_tx: mpsc::Sender<(usize, crate::engine::decoder::ProbeInfo)>,
-    duration_probe_inflight: HashSet<usize>,
+    duration_probe_rx: mpsc::Receiver<(PathBuf, crate::engine::decoder::ProbeInfo)>,
+    duration_probe_tx: mpsc::Sender<(PathBuf, crate::engine::decoder::ProbeInfo)>,
+    duration_probe_inflight: HashSet<PathBuf>,
     /// Library sidebar filter: all / favorites / folder / session playlist.
     lib_filter: LibFilter,
     /// Library indices parallel to `LibFilter::Playlist.paths`. Rebuilt when stale.
@@ -1382,6 +1382,36 @@ impl HiFiApp {
         self.invalidate_list_view();
         self.mark_persist();
         self.status_line = self.tr().tf("lib_removed_folder", removed);
+    }
+
+    /// Rescan one folder and rebuild the playlist fields of the tracks inside it.
+    fn refresh_folder_in_library(&mut self, folder: &Path) {
+        let selected = self
+            .selected
+            .and_then(|idx| self.library.tracks.get(idx).map(|track| track.path.clone()));
+        self.status_line = self.tr().t("lib_refresh_folder_busy");
+        match self.library.refresh_folder(folder) {
+            Some(result) => {
+                self.selected = selected.and_then(|path| {
+                    self.library
+                        .tracks
+                        .iter()
+                        .position(|track| track.path == path)
+                });
+                self.invalidate_list_view();
+                self.mark_persist();
+                self.flush_persist_if_dirty();
+                self.status_line = self
+                    .tr()
+                    .t("lib_refresh_folder_ok")
+                    .replace("{0}", &result.added.to_string())
+                    .replace("{1}", &result.removed.to_string())
+                    .replace("{2}", &result.updated.to_string());
+            }
+            None => {
+                self.status_line = self.tr().t("lib_refresh_folder_missing");
+            }
+        }
     }
 
     fn capture_state(&self) -> AppState {
@@ -2667,15 +2697,37 @@ impl HiFiApp {
     fn poll_duration_probes(&mut self) {
         let mut reapply_rg_idx: Option<usize> = None;
         let mut list_dirty = false;
-        while let Ok((idx, info)) = self.duration_probe_rx.try_recv() {
-            self.duration_probe_inflight.remove(&idx);
+        while let Ok((path, info)) = self.duration_probe_rx.try_recv() {
+            self.duration_probe_inflight.remove(&path);
+            let Some(idx) = self
+                .library
+                .tracks
+                .iter()
+                .position(|track| track.path == path)
+            else {
+                continue;
+            };
             if let Some(t) = self.library.tracks.get_mut(idx) {
                 let mut changed = false;
                 // Embedded tags beat the filename heuristic. Empty fields leave
                 // the existing filename-derived fallback untouched. Apply once;
                 // old library entries have tags_probed=false (serde default).
                 if info.tags_probed && !t.tags_probed {
-                    let tag_title = crate::library::strip_track_prefix(&info.title).to_string();
+                    let stem = t
+                        .path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let mut tag_title = crate::library::strip_track_prefix(&info.title).to_string();
+                    // A tag that only repeats `13 Cabaret.dff` still carries the filename index.
+                    if !stem.is_empty()
+                        && (info.title.trim() == stem.trim() || tag_title == stem.trim())
+                    {
+                        let from_file = crate::library::song_title_from_filename(stem.trim());
+                        if !from_file.is_empty() {
+                            tag_title = from_file;
+                        }
+                    }
                     if !tag_title.is_empty() && tag_title != t.title {
                         t.title = tag_title;
                         list_dirty = true;
@@ -2758,12 +2810,12 @@ impl HiFiApp {
                 return;
             }
             let idx = indices[(start + step) % indices.len()];
-            if self.duration_probe_inflight.contains(&idx) {
-                continue;
-            }
             let Some(t) = self.library.tracks.get(idx) else {
                 continue;
             };
+            if self.duration_probe_inflight.contains(&t.path) {
+                continue;
+            }
             // Probe when duration, bit-depth, ReplayGain, or embedded tags are
             // still unknown. SACD rows already carry their metadata from the ISO.
             let sacd = t.path.to_string_lossy().contains("|SACD|");
@@ -2771,11 +2823,11 @@ impl HiFiApp {
                 continue;
             }
             let path = t.path.clone();
-            self.duration_probe_inflight.insert(idx);
+            self.duration_probe_inflight.insert(path.clone());
             let tx = self.duration_probe_tx.clone();
             std::thread::spawn(move || {
                 let info = crate::engine::decoder::probe_info(&path).unwrap_or_default();
-                let _ = tx.send((idx, info));
+                let _ = tx.send((path, info));
             });
             kicked += 1;
         }
@@ -5879,6 +5931,7 @@ impl HiFiApp {
         depth: u32,
         open_folder_label: &str,
         remove_folder_label: &str,
+        refresh_folder_label: &str,
         queue_folder_label: &str,
         convert_folder_label: &str,
         google_folder_label: &str,
@@ -5887,6 +5940,7 @@ impl HiFiApp {
         tree_sel: Option<&Path>,
         scroll_to_sel: &mut bool,
         remove: &mut Option<PathBuf>,
+        refresh: &mut Option<PathBuf>,
         queue: &mut Option<PathBuf>,
         convert: &mut Option<PathBuf>,
         google: &mut Option<PathBuf>,
@@ -5979,6 +6033,10 @@ impl HiFiApp {
                         *album_meta = Some(node.path.clone());
                         ui.close_menu();
                     }
+                    if ui.button(refresh_folder_label).clicked() {
+                        *refresh = Some(node.path.clone());
+                        ui.close_menu();
+                    }
                     if ui.button(remove_folder_label).clicked() {
                         *remove = Some(node.path.clone());
                         ui.close_menu();
@@ -5996,6 +6054,7 @@ impl HiFiApp {
                     depth + 1,
                     open_folder_label,
                     remove_folder_label,
+                    refresh_folder_label,
                     queue_folder_label,
                     convert_folder_label,
                     google_folder_label,
@@ -6004,6 +6063,7 @@ impl HiFiApp {
                     tree_sel,
                     scroll_to_sel,
                     remove,
+                    refresh,
                     queue,
                     convert,
                     google,
@@ -6213,11 +6273,13 @@ impl HiFiApp {
         self.apply_library_nav(ui, reveal_for_nav.as_deref());
         let reveal = self.folder_reveal.clone();
         let remove_label = self.tr().t("lib_remove_folder");
+        let refresh_label = self.tr().t("lib_refresh_folder");
         let queue_label = self.tr().t("queue_folder_add");
         let convert_label = self.tr().t("convert_folder_menu");
         let google_folder_label = self.tr().t("google_folder");
         let album_meta_label = self.tr().t("album_meta_menu");
         let mut remove_folder: Option<PathBuf> = None;
+        let mut refresh_folder: Option<PathBuf> = None;
         let mut queue_folder: Option<PathBuf> = None;
         let mut convert_folder: Option<PathBuf> = None;
         let mut google_folder: Option<PathBuf> = None;
@@ -6231,6 +6293,7 @@ impl HiFiApp {
             0,
             open_label,
             &remove_label,
+            &refresh_label,
             &queue_label,
             &convert_label,
             &google_folder_label,
@@ -6239,6 +6302,7 @@ impl HiFiApp {
             tree_sel.as_deref(),
             &mut self.scroll_lib_to_folder,
             &mut remove_folder,
+            &mut refresh_folder,
             &mut queue_folder,
             &mut convert_folder,
             &mut google_folder,
@@ -6257,6 +6321,9 @@ impl HiFiApp {
         }
         if let Some(folder) = remove_folder {
             self.remove_folder_from_library(&folder);
+        }
+        if let Some(folder) = refresh_folder {
+            self.refresh_folder_in_library(&folder);
         }
         if let Some(folder) = queue_folder {
             self.queue_folder_paths(&folder);

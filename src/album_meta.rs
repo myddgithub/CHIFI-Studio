@@ -89,6 +89,21 @@ pub fn write_sidecar(folder: &Path, sidecar: &AlbumSidecar) -> Result<PathBuf, S
 /// Apply a saved sidecar to library rows whose artist, title, or album is still
 /// the filename fallback. Does not replace a value that already differs.
 pub fn apply_sidecar_to_library(library: &mut crate::library::Library) -> bool {
+    apply_sidecar_matching(library, |_| true)
+}
+
+/// Apply saved album files only to tracks inside `folder`.
+pub fn apply_sidecar_under(library: &mut crate::library::Library, folder: &Path) -> bool {
+    apply_sidecar_matching(library, |track| {
+        crate::library::folder_contains(Path::new(&track.folder), folder)
+            || crate::library::folder_contains(&track.path, folder)
+    })
+}
+
+fn apply_sidecar_matching(
+    library: &mut crate::library::Library,
+    keep: impl Fn(&crate::library::Track) -> bool,
+) -> bool {
     let mut changed = false;
     let folders: Vec<PathBuf> = library
         .tracks
@@ -98,6 +113,9 @@ pub fn apply_sidecar_to_library(library: &mut crate::library::Library) -> bool {
     let mut cache: std::collections::HashMap<PathBuf, Option<AlbumSidecar>> =
         std::collections::HashMap::new();
     for (track, folder) in library.tracks.iter_mut().zip(folders) {
+        if !keep(track) {
+            continue;
+        }
         let sidecar = cache
             .entry(folder.clone())
             .or_insert_with(|| read_sidecar(&folder));
