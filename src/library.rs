@@ -235,12 +235,9 @@ pub fn fill_missing_artists(library: &mut Library) -> bool {
                 row = true;
             }
         }
-        // Keep the words that were inside the brackets. Only the bracket
-        // symbols themselves come off the title.
-        if keep_artist_text_without_brackets(track) {
-            row = true;
-        }
-        if restore_title_text_removed_with_brackets(track) {
+        // The bracketed name moved to the artist column, so the title
+        // should not repeat it.
+        if drop_extracted_artist_from_title(track) {
             row = true;
         }
         if row {
@@ -412,14 +409,14 @@ fn split_artist_title(file_name: &str) -> (String, String) {
     // artist "01". Embedded tags are preferred when present; this is the
     // filename fallback for untagged files.
     let cleaned = strip_track_prefix(file_name.trim());
-    if let Some((artist, rest)) = leading_bracket_split(cleaned) {
-        return (artist.clone(), join_kept_text(&artist, &rest));
+    if let Some((artist, title)) = leading_bracket_split(cleaned) {
+        return (artist, title);
     }
     if let Some((artist, title)) = artist_beside_dash(cleaned) {
         return (artist, title);
     }
     if let Some(artist) = artist_in_trailing_parens(cleaned) {
-        let title = title_keeping_trailing_artist(cleaned, &artist)
+        let title = title_without_trailing_artist(cleaned, &artist)
             .unwrap_or_else(|| cleaned.trim().to_string());
         return (artist, title);
     }
@@ -496,10 +493,7 @@ pub fn prefer_title_artist(track: &mut Track) -> bool {
             changed = true;
         }
     }
-    if keep_artist_text_without_brackets(track) {
-        changed = true;
-    }
-    if restore_title_text_removed_with_brackets(track) {
+    if drop_extracted_artist_from_title(track) {
         changed = true;
     }
     changed
@@ -526,41 +520,9 @@ fn leading_bracket_split(title: &str) -> Option<(String, String)> {
     Some((artist, song.to_string()))
 }
 
-fn join_kept_text(left: &str, right: &str) -> String {
-    let left = left.trim();
-    let right = right.trim();
-    match (left.is_empty(), right.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => right.to_string(),
-        (false, true) => left.to_string(),
-        (false, false) => format!("{left} {right}"),
-    }
-}
-
-/// `HERO（林忆莲）` keeps both words and drops only the parentheses.
-fn title_keeping_trailing_artist(title: &str, artist: &str) -> Option<String> {
-    let song = title_without_trailing_artist(title, artist)?;
-    Some(join_kept_text(&song, artist))
-}
-
-/// Drop only the bracket symbols around an artist name. The artist words stay
-/// in the title. `[Sittin' On] The Dock` stays, because that text is not the artist.
-fn title_without_artist_bracket_symbols(title: &str, artist: &str) -> Option<String> {
-    let artist = artist.trim();
-    if artist.is_empty() {
-        return None;
-    }
-    let title = title.trim();
-    if let Some((inner, rest)) = leading_bracket_split(title) {
-        if same_artist_text(&inner, artist) {
-            return Some(join_kept_text(&inner, &rest));
-        }
-    }
-    title_keeping_trailing_artist(title, artist)
-}
-
-/// Song title left after the previous rule removed the bracketed artist words.
-fn title_after_removing_artist_brackets(title: &str, artist: &str) -> Option<String> {
+/// Remove a leading or trailing bracket group when it only repeats `artist`.
+/// `[Sittin' On] The Dock` stays: those brackets are not the artist.
+fn title_without_artist_brackets(title: &str, artist: &str) -> Option<String> {
     let artist = artist.trim();
     if artist.is_empty() {
         return None;
@@ -599,39 +561,33 @@ fn same_artist_text(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
 }
 
-fn keep_artist_text_without_brackets(track: &mut Track) -> bool {
-    let Some(kept) = title_without_artist_bracket_symbols(&track.title, &track.artist) else {
-        return false;
-    };
-    if kept.is_empty() || kept == track.title {
-        return false;
+fn drop_extracted_artist_from_title(track: &mut Track) -> bool {
+    if let Some(song) = title_without_artist_brackets(&track.title, &track.artist) {
+        if !song.is_empty() && song != track.title {
+            track.title = song;
+            return true;
+        }
     }
-    track.title = kept;
-    true
-}
-
-/// 0.6.7 removed the bracketed artist words from saved titles. Put those words
-/// back from the filename, and still drop only the bracket symbols.
-fn restore_title_text_removed_with_brackets(track: &mut Track) -> bool {
+    // The previous local build left the extracted artist words in the title.
     let stem = track
         .path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let cleaned = strip_track_prefix(stem.trim());
-    let Some(song_only) = title_after_removing_artist_brackets(cleaned, &track.artist) else {
+    let Some(song) = title_without_artist_brackets(cleaned, &track.artist) else {
         return false;
     };
-    if track.title.trim() != song_only {
+    let artist = track.artist.trim();
+    let duplicated_leading = format!("{artist} {song}");
+    let duplicated_trailing = format!("{song} {artist}");
+    if track.title.trim() != duplicated_leading && track.title.trim() != duplicated_trailing {
         return false;
     }
-    let Some(kept) = title_without_artist_bracket_symbols(cleaned, &track.artist) else {
-        return false;
-    };
-    if kept == track.title {
+    if song.is_empty() || song == track.title {
         return false;
     }
-    track.title = kept;
+    track.title = song;
     true
 }
 
@@ -657,8 +613,8 @@ fn repair_split_inside_brackets(track: &mut Track) -> bool {
     if track.artist.trim() != legacy_artist || track.title.trim() != legacy_title {
         return false;
     }
-    track.artist = artist.clone();
-    track.title = join_kept_text(&artist, &song);
+    track.artist = artist;
+    track.title = song;
     true
 }
 
@@ -1921,12 +1877,12 @@ mod tests {
     fn title_parentheses_and_dash_name_the_artist() {
         let paren = Track::from_path(PathBuf::from("D:/Music/06. 滚石30周年/HERO（林忆莲）.flac"));
         assert_eq!(paren.artist, "林忆莲");
-        assert_eq!(paren.title, "HERO 林忆莲");
+        assert_eq!(paren.title, "HERO");
         let several = Track::from_path(PathBuf::from(
             "D:/Music/06. 滚石30周年/I SWEAR（林忆莲 齐豫 刘美君）.flac",
         ));
         assert_eq!(several.artist, "林忆莲 齐豫 刘美君");
-        assert_eq!(several.title, "I SWEAR 林忆莲 齐豫 刘美君");
+        assert_eq!(several.title, "I SWEAR");
         let dashed = Track::from_path(PathBuf::from("D:/Music/Album/HERO-林忆莲.flac"));
         assert_eq!(dashed.artist, "林忆莲");
         assert_eq!(dashed.title, "HERO");
@@ -1934,17 +1890,48 @@ mod tests {
         assert_eq!(leading.artist, "林忆莲");
         assert_eq!(leading.title, "HERO");
         assert_eq!(artist_from_title("LEMON TREE（Live）"), None);
+        let trailing_square = Track::from_path(PathBuf::from(
+            "D:/Music/Album/Turtle Rock [Bela Fleck].flac",
+        ));
+        assert_eq!(trailing_square.artist, "Bela Fleck");
+        assert_eq!(trailing_square.title, "Turtle Rock");
+        assert_eq!(clean_artist_label("（林忆莲）"), "林忆莲");
+        assert_eq!(clean_artist_label("(Bela Fleck)"), "Bela Fleck");
+        assert_eq!(clean_artist_label("[Bela Fleck]"), "Bela Fleck");
+        assert_eq!(clean_artist_label("SACD-S(01-26)"), "SACD-S(01-26)");
 
         let mut lib = Library::default();
-        let mut saved = named("D:/Music/06. 滚石30周年", "Tears", "齐豫", "06. 滚石30周年");
+        let mut saved = named(
+            "D:/Music/06. 滚石30周年",
+            "Tears 齐豫",
+            "齐豫",
+            "06. 滚石30周年",
+        );
         saved.path = PathBuf::from("D:/Music/06. 滚石30周年/Tears（齐豫）.flac");
         lib.tracks.push(saved);
         lib.tracks
             .push(named("D:/a", "Wildfire", "John Mayer", "Album"));
         assert!(fill_missing_artists(&mut lib));
         assert_eq!(lib.tracks[0].artist, "齐豫");
-        assert_eq!(lib.tracks[0].title, "Tears 齐豫");
+        assert_eq!(lib.tracks[0].title, "Tears");
         assert_eq!(lib.tracks[1].artist, "John Mayer");
+
+        let mut wrapped = Library::default();
+        let mut still_bracketed = named(
+            "D:/Music/06. 滚石30周年",
+            "HERO（林忆莲）",
+            "（林忆莲）",
+            "06. 滚石30周年",
+        );
+        still_bracketed.path = PathBuf::from("D:/Music/06. 滚石30周年/HERO（林忆莲）.flac");
+        wrapped.tracks.push(still_bracketed);
+        let mut folder_like = named("D:/Music/Album", "Song", "SACD-S(01-26)", "Album");
+        folder_like.path = PathBuf::from("D:/Music/Album/Song.flac");
+        wrapped.tracks.push(folder_like);
+        assert!(fill_missing_artists(&mut wrapped));
+        assert_eq!(wrapped.tracks[0].artist, "林忆莲");
+        assert_eq!(wrapped.tracks[0].title, "HERO");
+        assert_eq!(wrapped.tracks[1].artist, "SACD-S(01-26)");
     }
 
     #[test]
@@ -1953,18 +1940,15 @@ mod tests {
             "D:/Music/10. 刘汉盛榜单100/[Bela Fleck & The Flecktones] Turtle Rock.flac",
         ));
         assert_eq!(track.artist, "Bela Fleck & The Flecktones");
-        assert_eq!(track.title, "Bela Fleck & The Flecktones Turtle Rock");
+        assert_eq!(track.title, "Turtle Rock");
         let wide = Track::from_path(PathBuf::from("D:/Music/Album/【林忆莲】HERO.flac"));
         assert_eq!(wide.artist, "林忆莲");
-        assert_eq!(wide.title, "林忆莲 HERO");
+        assert_eq!(wide.title, "HERO");
         let hyphen = Track::from_path(PathBuf::from(
             "D:/Music/Album/(01) [Bill Berry and His Ellington All-Stars] Take the 'A' Train.wav",
         ));
         assert_eq!(hyphen.artist, "Bill Berry and His Ellington All-Stars");
-        assert_eq!(
-            hyphen.title,
-            "Bill Berry and His Ellington All-Stars Take the 'A' Train"
-        );
+        assert_eq!(hyphen.title, "Take the 'A' Train");
         let mut lib = Library::default();
         let mut saved = named(
             "D:/Music/10. 刘汉盛榜单100",
@@ -1985,7 +1969,7 @@ mod tests {
         lib.tracks.push(wrapped);
         assert!(fill_missing_artists(&mut lib));
         assert_eq!(lib.tracks[0].artist, "Bela Fleck & The Flecktones");
-        assert_eq!(lib.tracks[0].title, "Bela Fleck & The Flecktones Michelle");
+        assert_eq!(lib.tracks[0].title, "Michelle");
         assert_eq!(lib.tracks[1].artist, "Bela Fleck & The Flecktones");
 
         let mut broken = named(
@@ -2012,10 +1996,7 @@ mod tests {
             lib.tracks[0].artist,
             "Bill Berry and His Ellington All-Stars"
         );
-        assert_eq!(
-            lib.tracks[0].title,
-            "Bill Berry and His Ellington All-Stars Take the 'A' Train"
-        );
+        assert_eq!(lib.tracks[0].title, "Take the 'A' Train");
         assert_eq!(lib.tracks[1].title, "[Sittin' On] The Dock Of The Bay");
         assert_eq!(lib.tracks[1].artist, "Otis Redding");
 
@@ -2030,7 +2011,7 @@ mod tests {
         );
         assert!(prefer_title_artist(&mut tagged));
         assert_eq!(tagged.artist, "Bela Fleck & The Flecktones");
-        assert_eq!(tagged.title, "Bela Fleck & The Flecktones Turtle Rock");
+        assert_eq!(tagged.title, "Turtle Rock");
         tagged.artist = "Béla Fleck".into();
         tagged.title = "[Bela Fleck & The Flecktones] Turtle Rock".into();
         assert!(!prefer_title_artist(&mut tagged));
