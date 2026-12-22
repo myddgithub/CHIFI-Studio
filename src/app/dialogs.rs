@@ -12,7 +12,10 @@ impl HiFiApp {
         let tr = self.tr();
         let mut open = true;
         let mut save = false;
+        let mut close = false;
         let count = self.playlist_edit_ids.len();
+        let focus_title = self.playlist_edit_focus;
+        self.playlist_edit_focus = false;
         egui::Window::new(tr.t("playlist_edit_title"))
             .collapsible(false)
             .resizable(false)
@@ -26,7 +29,14 @@ impl HiFiApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(tr.t("lyrics_manual_song"));
-                    ui.text_edit_singleline(&mut self.playlist_edit_title);
+                    let title = ui.add(
+                        egui::TextEdit::singleline(&mut self.playlist_edit_title)
+                            .id(playlist_edit_title_id())
+                            .desired_width(f32::INFINITY),
+                    );
+                    if focus_title {
+                        title.request_focus();
+                    }
                 });
                 if self.playlist_edit_title_mixed {
                     ui.label(
@@ -37,7 +47,11 @@ impl HiFiApp {
                 }
                 ui.horizontal(|ui| {
                     ui.label(tr.t("lyrics_manual_artist"));
-                    ui.text_edit_singleline(&mut self.playlist_edit_artist);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.playlist_edit_artist)
+                            .id(playlist_edit_artist_id())
+                            .desired_width(f32::INFINITY),
+                    );
                 });
                 if self.playlist_edit_artist_mixed {
                     ui.label(
@@ -47,11 +61,16 @@ impl HiFiApp {
                     );
                 }
                 ui.add_space(6.0);
-                if ui.button(tr.t("playlist_edit_save")).clicked() {
-                    save = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button(tr.t("playlist_edit_save")).clicked() {
+                        save = true;
+                    }
+                    if ui.button(tr.t("playlist_edit_close")).clicked() {
+                        close = true;
+                    }
+                });
             });
-        if !open {
+        if !open || close {
             self.playlist_edit_open = false;
         }
         if save {
