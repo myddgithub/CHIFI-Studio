@@ -32,6 +32,14 @@ mod settings_panel;
 mod viz;
 use viz::*;
 
+pub(super) fn playlist_edit_title_id() -> egui::Id {
+    egui::Id::new("playlist_edit_title")
+}
+
+pub(super) fn playlist_edit_artist_id() -> egui::Id {
+    egui::Id::new("playlist_edit_artist")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Playlist,
@@ -273,6 +281,8 @@ pub struct HiFiApp {
     playlist_edit_artist: String,
     playlist_edit_title_mixed: bool,
     playlist_edit_artist_mixed: bool,
+    /// Focus the title field on the frame the edit window opens.
+    playlist_edit_focus: bool,
     convert_open: bool,
     convert_jobs: Vec<crate::transcode::ConvertSource>,
     convert_format: crate::transcode::ConvertFormat,
@@ -569,6 +579,8 @@ pub struct HiFiApp {
     lib_tree_sel: Option<PathBuf>,
     /// Pointer was over the library folder tree on the previous frame.
     library_hover: bool,
+    /// Pointer was over the playlist on the previous frame.
+    playlist_hover: bool,
     library_nav: Option<LibraryNav>,
     /// Next index into the visible list for duration / ReplayGain probes.
     probe_cursor: usize,
@@ -1047,6 +1059,7 @@ impl HiFiApp {
             playlist_edit_artist: String::new(),
             playlist_edit_title_mixed: false,
             playlist_edit_artist_mixed: false,
+            playlist_edit_focus: false,
             convert_open: false,
             convert_jobs: Vec::new(),
             convert_format: crate::transcode::ConvertFormat::Flac,
@@ -1234,6 +1247,7 @@ impl HiFiApp {
             folder_tree_gen: u64::MAX,
             lib_tree_sel,
             library_hover: false,
+            playlist_hover: false,
             library_nav: None,
             probe_cursor: 0,
             lyrics: LyricsDoc::default(),
@@ -1717,6 +1731,90 @@ impl HiFiApp {
         self.playlist_edit_title_mixed = title_mixed;
         self.playlist_edit_artist_mixed = artist_mixed;
         self.playlist_edit_open = true;
+        self.playlist_edit_focus = true;
+    }
+
+    fn select_all_playlist(&mut self) {
+        if matches!(self.lib_filter, LibFilter::Cue { .. }) {
+            let count = self
+                .cue
+                .as_ref()
+                .map(|sheet| sheet.tracks.len())
+                .unwrap_or(0);
+            self.cue_marked = (0..count).collect();
+            self.cue_mark_anchor = (count > 0).then_some(0);
+            if count > 0 {
+                self.status_line = self.tr().tf("playlist_select_all", count);
+            }
+            return;
+        }
+        let rows = self.visible_indices();
+        self.marked = rows.iter().copied().collect();
+        self.mark_anchor = rows.first().copied();
+        if !rows.is_empty() {
+            self.status_line = self.tr().tf("playlist_select_all", rows.len());
+        }
+    }
+
+    fn locate_playlist_folder(&mut self, idx: usize) {
+        let Some(track) = self.library.tracks.get(idx) else {
+            return;
+        };
+        let folder = if track.folder.trim().is_empty() {
+            track.path.parent().map(Path::to_path_buf)
+        } else {
+            Some(PathBuf::from(track.folder.trim()))
+        };
+        let Some(folder) = folder.filter(|path| !path.as_os_str().is_empty()) else {
+            self.status_line = self.tr().t("playlist_locate_missing");
+            return;
+        };
+        self.selected = Some(idx);
+        self.marked.clear();
+        self.marked.insert(idx);
+        self.mark_anchor = Some(idx);
+        self.reveal_library_folder(folder);
+        self.scroll_track_frames = 12;
+        self.status_line = self.tr().t("playlist_locate_folder");
+    }
+
+    fn locate_cue_folder(&mut self, cue_index: usize) {
+        let folder = self.cue.as_ref().and_then(|sheet| {
+            sheet
+                .path
+                .as_ref()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+                .or_else(|| {
+                    sheet
+                        .tracks
+                        .get(cue_index)
+                        .and_then(|track| track.audio.parent().map(Path::to_path_buf))
+                })
+        });
+        let Some(folder) = folder.filter(|path| !path.as_os_str().is_empty()) else {
+            self.status_line = self.tr().t("playlist_locate_missing");
+            return;
+        };
+        let audio = self
+            .cue
+            .as_ref()
+            .and_then(|sheet| sheet.tracks.get(cue_index))
+            .map(|track| track.audio.clone());
+        self.reveal_library_folder(folder);
+        if let Some(audio) = audio {
+            self.selected = self
+                .library
+                .tracks
+                .iter()
+                .position(|track| m3u::same_path(&track.path, &audio));
+            if let Some(idx) = self.selected {
+                self.marked.clear();
+                self.marked.insert(idx);
+                self.mark_anchor = Some(idx);
+                self.scroll_track_frames = 12;
+            }
+        }
+        self.status_line = self.tr().t("playlist_locate_folder");
     }
 
     fn apply_playlist_edit(&mut self) {
@@ -4948,14 +5046,19 @@ impl HiFiApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
-        // Only skip when the search box is focused. Do NOT use wants_keyboard_input():
-        // in egui that is true for ANY focused widget (volume slider, buttons…), which
-        // silently ate ArrowLeft/Right/Up/Down while Space still seemed to work.
+        // Skip while a text field is focused, so arrows and Ctrl+A edit that text.
+        // Do NOT use wants_keyboard_input(): in egui that is true for ANY focused
+        // widget (volume slider, buttons…), which silently ate ArrowLeft/Right.
         let search_id = egui::Id::new("hifi_search");
         let profile_id = egui::Id::new("hifi_profile_name");
+        let edit_title_id = playlist_edit_title_id();
+        let edit_artist_id = playlist_edit_artist_id();
         if ctx.memory(|m| {
             let focused = m.focused();
-            focused == Some(search_id) || focused == Some(profile_id)
+            focused == Some(search_id)
+                || focused == Some(profile_id)
+                || focused == Some(edit_title_id)
+                || focused == Some(edit_artist_id)
         }) {
             return;
         }
@@ -4970,6 +5073,7 @@ impl HiFiApp {
         let mut next = false;
         let mut prev = false;
         let mut stop = false;
+        let mut select_all = false;
 
         // consume_key so a focused Slider does not also step volume/seek the same press.
         let library_keys = self.library_hover;
@@ -5025,6 +5129,12 @@ impl HiFiApp {
             prev = i.consume_key(Modifiers::NONE, Key::P)
                 || i.consume_key(Modifiers::NONE, Key::OpenBracket);
             stop = i.consume_key(Modifiers::NONE, Key::S);
+            if self.playlist_hover
+                && self.right_tab == RightTab::Playlist
+                && !self.playlist_edit_open
+            {
+                select_all = i.consume_key(Modifiers::COMMAND, Key::A);
+            }
         });
 
         if space {
@@ -5058,6 +5168,9 @@ impl HiFiApp {
             self.clear_page_play();
             self.advance_armed = false;
             self.engine.send(EngineCommand::Stop);
+        }
+        if select_all {
+            self.select_all_playlist();
         }
     }
 
@@ -8396,6 +8509,7 @@ impl HiFiApp {
                     .inner_margin(egui::Margin::same(8.0)),
             )
             .show(ctx, |ui| {
+                self.playlist_hover = false;
                 ui.horizontal(|ui| {
                     if ui
                         .selectable_label(
@@ -8565,9 +8679,12 @@ impl HiFiApp {
                             let google_album = tr.t("google_album");
                             let convert_menu = tr.t("convert_menu");
                             let playlist_edit = tr.t("playlist_edit");
+                            let playlist_locate = tr.t("playlist_locate");
                             let mut google_query: Option<(String, String)> = None;
                             let mut convert_marked = false;
                             let mut edit_track: Option<usize> = None;
+                            let mut locate_track: Option<usize> = None;
+                            self.playlist_hover = ui.rect_contains_pointer(ui.max_rect());
                             let mut list_scroll =
                                 egui::ScrollArea::vertical().auto_shrink([false, false]);
                             if self.scroll_track_frames > 0 {
@@ -8641,6 +8758,10 @@ impl HiFiApp {
                                         }
                                         if ui.button(&playlist_edit).clicked() {
                                             edit_track = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(&playlist_locate).clicked() {
+                                            locate_track = Some(idx);
                                             ui.close_menu();
                                         }
                                         ui.separator();
@@ -8902,6 +9023,9 @@ impl HiFiApp {
                             }
                             if let Some(idx) = edit_track {
                                 self.open_playlist_edit(false, idx);
+                            }
+                            if let Some(idx) = locate_track {
+                                self.locate_playlist_folder(idx);
                             }
                             if let Some((idx, add)) = album_fav_toggle {
                                 let stars = if add { 5 } else { 0 };

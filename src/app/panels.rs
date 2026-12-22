@@ -42,14 +42,14 @@ impl HiFiApp {
                         "Library and folders",
                         &[
                             "Import a folder, or drop files and folders on the window.",
-                            "Click selects a track. Double-click plays it. Ctrl or Shift selects more than one track.",
+                            "Click selects a track. Double-click plays it. Ctrl or Shift selects more than one track. Ctrl+A selects every track in the list.",
                             "While the pointer is over the library folders: Up and Down move the selection, Right expands a folder or enters the first child, Left collapses the folder or moves to the parent.",
                             "Search, Favorites, and right-click Remove from library are available. Removing a track does not delete the file. Refresh this folder rescans that folder and updates the playlist info of its tracks with the current rules. Ratings stay.",
                             "If the filename has no artist, import uses the track folder and its parent folder.",
                             "Import drops a leading track number such as 01、, 01., 01 -, or (01). Titles already saved in the library are cleaned the same way.",
                             "Right-click a track to search Google for title + artist, or to search the album.",
                             "Right-click a library folder to search Google from the folder name, or to look up album metadata and save it to the files and the playlist.",
-                            "Right-click one or more playlist tracks to edit or batch-edit the title and artist.",
+                            "Right-click one or more playlist tracks to edit or batch-edit the title and artist. Show in library folder opens that track's folder in the library tree.",
                             "Open or save M3U / M3U8 from the top bar, or drop a playlist on the window. Saved lists use UTF-8; old ANSI M3U files can still be read.",
                             "Open or drop a CUE to list its tracks. A single-image album can pick up a neighbouring CUE automatically.",
                             "CUE tracks can be queued or played next. The whole album can be added to or removed from Favorites.",
@@ -210,14 +210,14 @@ impl HiFiApp {
                         "资料库与文件夹",
                         &[
                             "导入文件夹，或把文件和文件夹拖进窗口。",
-                            "单击选中曲目，双击播放。Ctrl 或 Shift 可多选。",
+                            "单击选中曲目，双击播放。Ctrl 或 Shift 可多选。Ctrl+A 全选当前列表里的曲目。",
                             "指针在资料库文件夹上时：上下键移动选中，右键打开折叠或进入第一个子文件夹，左键收起；已经收起时回到上一级。",
                             "可以搜索、加入最爱。右键「从曲库移除」不会删除文件。右键「刷新此文件夹」会重扫这个文件夹，并按当前规则更新其中曲目的播放列表信息。星级保留。",
                             "导入时若文件名没有艺人，会参考所在文件夹和上一级文件夹。",
                             "导入时去掉文件名开头的曲序号，例如 01、、01.、01 - 和（01）。已保存在曲库里的标题也会去掉这类序号。",
                             "右键曲目可用「标题+艺人」做 Google 检索，也可检索专辑。",
                             "右键资料库文件夹可按文件夹信息做 Google 检索，也可检索专辑元数据并保存到本地和播放列表。",
-                            "播放列表可单选或多选后右键，修改或批量修改标题和艺人。",
+                            "播放列表可单选或多选后右键，修改或批量修改标题和艺人。右键「定位到曲库文件夹」会在资料库里打开这首曲目所在的文件夹。",
                             "顶栏可打开或保存 M3U / M3U8，也可把列表拖进窗口。保存使用 UTF-8，旧的 ANSI M3U 仍可读取。",
                             "打开或拖入 CUE 会列出分轨。没有自动分轨的单镜像专辑会读取同目录的 CUE。",
                             "CUE 分轨可加入队列或下一首播放。整张专辑可加入或取消最爱。",
@@ -486,8 +486,11 @@ impl HiFiApp {
         let google_album = tr.t("google_album");
         let convert_menu = tr.t("convert_menu");
         let playlist_edit = tr.t("playlist_edit");
+        let playlist_locate = tr.t("playlist_locate");
         let mut edit_cue: Option<usize> = None;
+        let mut locate_cue: Option<usize> = None;
         let cue_order: Vec<usize> = (0..sheet.tracks.len()).collect();
+        self.playlist_hover = ui.rect_contains_pointer(ui.max_rect());
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, row_h, sheet.tracks.len(), |ui, range| {
@@ -573,6 +576,10 @@ impl HiFiApp {
                         }
                         if ui.button(&playlist_edit).clicked() {
                             edit_cue = Some(i);
+                            ui.close_menu();
+                        }
+                        if ui.button(&playlist_locate).clicked() {
+                            locate_cue = Some(i);
                             ui.close_menu();
                         }
                     });
@@ -743,6 +750,9 @@ impl HiFiApp {
         }
         if let Some(i) = edit_cue {
             self.open_playlist_edit(true, i);
+        }
+        if let Some(i) = locate_cue {
+            self.locate_cue_folder(i);
         }
         if let Some(add) = sheet_fav_toggle {
             let stars = if add { 5 } else { 0 };
