@@ -9546,6 +9546,8 @@ impl eframe::App for HiFiApp {
             &mut raw_input.events,
             &mut self.macos_ctrl_click_as_secondary,
         );
+        #[cfg(not(target_os = "macos"))]
+        let _ = raw_input;
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
