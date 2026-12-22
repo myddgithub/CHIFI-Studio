@@ -581,6 +581,10 @@ pub struct HiFiApp {
     library_hover: bool,
     /// Pointer was over the playlist on the previous frame.
     playlist_hover: bool,
+    /// macOS delivers Control-click as a left click. Keep the matching release
+    /// on the secondary button so the context menu still opens if Control lifts first.
+    #[cfg(target_os = "macos")]
+    macos_ctrl_click_as_secondary: bool,
     library_nav: Option<LibraryNav>,
     /// Next index into the visible list for duration / ReplayGain probes.
     probe_cursor: usize,
@@ -1248,6 +1252,8 @@ impl HiFiApp {
             lib_tree_sel,
             library_hover: false,
             playlist_hover: false,
+            #[cfg(target_os = "macos")]
+            macos_ctrl_click_as_secondary: false,
             library_nav: None,
             probe_cursor: 0,
             lyrics: LyricsDoc::default(),
@@ -9531,6 +9537,17 @@ impl HiFiApp {
 }
 
 impl eframe::App for HiFiApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // winit reports macOS Control-click as the primary button. Native menus
+        // treat that combination as a right-click, so rewrite it before egui
+        // decides whether a context menu should open.
+        #[cfg(target_os = "macos")]
+        remap_macos_ctrl_click(
+            &mut raw_input.events,
+            &mut self.macos_ctrl_click_as_secondary,
+        );
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let (snap, indices, cover_tex) = self.prepare_frame(ctx);
         self.draw_top_chrome(ctx);
@@ -9561,6 +9578,34 @@ impl eframe::App for HiFiApp {
             self.save_state_now();
         } else if self.settings_dirty {
             self.save_settings_now();
+        }
+    }
+}
+
+/// Turn a macOS Control-click into the secondary button egui uses for menus.
+#[cfg(any(test, target_os = "macos"))]
+fn remap_macos_ctrl_click(events: &mut [egui::Event], remapped_down: &mut bool) {
+    for event in events {
+        let egui::Event::PointerButton {
+            button,
+            pressed,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if *button != egui::PointerButton::Primary {
+            continue;
+        }
+        if *pressed {
+            if modifiers.ctrl {
+                *button = egui::PointerButton::Secondary;
+                *remapped_down = true;
+            }
+        } else if *remapped_down {
+            *button = egui::PointerButton::Secondary;
+            *remapped_down = false;
         }
     }
 }
@@ -9607,5 +9652,72 @@ mod prime_tests {
         ));
         // Nothing asked before.
         assert!(!prime_should_skip(None, &path, now));
+    }
+}
+
+#[cfg(test)]
+mod macos_ctrl_click_tests {
+    use super::*;
+
+    fn click(button: egui::PointerButton, pressed: bool, ctrl: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button,
+            pressed,
+            modifiers: egui::Modifiers {
+                ctrl,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn button_of(event: &egui::Event) -> egui::PointerButton {
+        match event {
+            egui::Event::PointerButton { button, .. } => *button,
+            other => panic!("expected pointer button, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn control_click_becomes_a_secondary_click() {
+        let mut events = vec![
+            click(egui::PointerButton::Primary, true, true),
+            click(egui::PointerButton::Primary, false, true),
+        ];
+        let mut remapped_down = false;
+        remap_macos_ctrl_click(&mut events, &mut remapped_down);
+        assert_eq!(button_of(&events[0]), egui::PointerButton::Secondary);
+        assert_eq!(button_of(&events[1]), egui::PointerButton::Secondary);
+        assert!(!remapped_down);
+    }
+
+    #[test]
+    fn release_stays_secondary_if_control_lifts_first() {
+        let mut events = vec![
+            click(egui::PointerButton::Primary, true, true),
+            click(egui::PointerButton::Primary, false, false),
+        ];
+        let mut remapped_down = false;
+        remap_macos_ctrl_click(&mut events, &mut remapped_down);
+        assert_eq!(button_of(&events[0]), egui::PointerButton::Secondary);
+        assert_eq!(button_of(&events[1]), egui::PointerButton::Secondary);
+        assert!(!remapped_down);
+    }
+
+    #[test]
+    fn plain_click_and_real_right_click_stay_unchanged() {
+        let mut events = vec![
+            click(egui::PointerButton::Primary, true, false),
+            click(egui::PointerButton::Primary, false, false),
+            click(egui::PointerButton::Secondary, true, false),
+            click(egui::PointerButton::Secondary, false, false),
+        ];
+        let mut remapped_down = false;
+        remap_macos_ctrl_click(&mut events, &mut remapped_down);
+        assert_eq!(button_of(&events[0]), egui::PointerButton::Primary);
+        assert_eq!(button_of(&events[1]), egui::PointerButton::Primary);
+        assert_eq!(button_of(&events[2]), egui::PointerButton::Secondary);
+        assert_eq!(button_of(&events[3]), egui::PointerButton::Secondary);
+        assert!(!remapped_down);
     }
 }
