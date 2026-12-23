@@ -192,6 +192,20 @@ fn compact_panel_style(ui: &mut egui::Ui) {
     spacing.button_padding = egui::vec2(8.0, 3.0);
 }
 
+/// Fold a Settings or Shiyun group. `id` stays stable when the language changes.
+pub(super) fn fold_section(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    title: egui::RichText,
+    open: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CollapsingHeader::new(title.strong())
+        .id_salt(id)
+        .default_open(open)
+        .show(ui, add);
+}
+
 #[derive(Clone, Copy)]
 enum LibraryNav {
     Up,
@@ -3375,12 +3389,6 @@ impl HiFiApp {
 
     fn paint_profiles(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr();
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(tr.t("profiles"))
-                .color(theme::TEXT_BRIGHT())
-                .strong(),
-        );
         ui.label(
             egui::RichText::new(tr.t("profiles_hint"))
                 .color(theme::TEXT_DIM())

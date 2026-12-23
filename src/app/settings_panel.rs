@@ -19,31 +19,28 @@ impl HiFiApp {
             compact_panel_style(ui);
 
             // DSP / EQ first (merged from former DSP tab).
-            ui.label(
-                bright(&tr.t("dsp"))
-                    .strong()
-                    .size(theme::palette().heading_pt - 1.0),
-            );
-            self.draw_dsp_panel(ui);
-
-            ui.separator();
-            ui.label(bright(&tr.t("theme")));
-            ui.horizontal_wrapped(|ui| {
-                for id in ThemeId::all() {
-                    let selected = self.theme_id == id;
-                    if ui
-                        .selectable_label(selected, bright(&tr.t(id.key())))
-                        .clicked()
-                    {
-                        self.theme_id = id;
-                        theme::apply(ctx, id);
-                        self.mark_settings();
-                    }
-                }
+            fold_section(ui, "settings_dsp", bright(&tr.t("dsp")), true, |ui| {
+                self.draw_dsp_panel(ui);
             });
 
-            ui.separator();
-            ui.label(bright(&tr.t("output"))).on_hover_text(tr.t("output_hint"));
+            fold_section(ui, "settings_theme", bright(&tr.t("theme")), false, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for id in ThemeId::all() {
+                        let selected = self.theme_id == id;
+                        if ui
+                            .selectable_label(selected, bright(&tr.t(id.key())))
+                            .clicked()
+                        {
+                            self.theme_id = id;
+                            theme::apply(ctx, id);
+                            self.mark_settings();
+                        }
+                    }
+                });
+            });
+
+            fold_section(ui, "settings_output", bright(&tr.t("output")), true, |ui| {
+            ui.label(bright(&tr.t("output_hint")).small());
             if self.output_dev_names.is_none() && self.output_dev_rx.is_none() {
                 self.refresh_output_devices();
             }
@@ -193,14 +190,31 @@ impl HiFiApp {
                     });
             }
 
-            self.paint_profiles(ui);
-            ui.separator();
-            ui.label(bright(&tr.t("online_section")).strong());
-            if self.online_controls(ui) {
-                self.online_settings_changed();
-            }
-            ui.separator();
-            ui.label(bright(&tr.t("network")).strong());
+            });
+
+            fold_section(
+                ui,
+                "settings_profiles",
+                bright(&tr.t("profiles")),
+                false,
+                |ui| {
+                    self.paint_profiles(ui);
+                },
+            );
+
+            fold_section(
+                ui,
+                "settings_online",
+                bright(&tr.t("online_section")),
+                false,
+                |ui| {
+                    if self.online_controls(ui) {
+                        self.online_settings_changed();
+                    }
+                },
+            );
+
+            fold_section(ui, "settings_network", bright(&tr.t("network")), false, |ui| {
             ui.horizontal(|ui| {
                 let label = if self.upnp_scanning {
                     tr.t("upnp_scanning")
@@ -345,8 +359,9 @@ impl HiFiApp {
                 }
             }
 
-            ui.separator();
-            ui.label(bright(&tr.t("folders")));
+            });
+
+            fold_section(ui, "settings_library", bright(&tr.t("folders")), false, |ui| {
             ui.label(bright(&tr.tf("library", self.library.tracks.len())).small());
             ui.horizontal(|ui| {
                 if ui
@@ -395,14 +410,19 @@ impl HiFiApp {
                 }
             });
 
-            ui.separator();
-            ui.label(bright(&tr.t("cache_section")).strong());
-            self.cache_controls(ui);
+            });
 
-            ui.separator();
-            egui::CollapsingHeader::new(bright(&tr.t("about")))
-                .default_open(false)
-                .show(ui, |ui| {
+            fold_section(
+                ui,
+                "settings_cache",
+                bright(&tr.t("cache_section")),
+                false,
+                |ui| {
+                    self.cache_controls(ui);
+                },
+            );
+
+            fold_section(ui, "settings_about", bright(&tr.t("about")), false, |ui| {
                     ui.label(
                         bright(&format!("{} v{}", crate::brand::APP_TITLE, env!("CARGO_PKG_VERSION"))).small(),
                     );
