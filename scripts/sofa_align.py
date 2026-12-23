@@ -375,6 +375,41 @@ def phones_inside(phones: list[dict], start: float, end: float, offset: float) -
     return found
 
 
+# Lightning picks Apple MPS automatically, but SOFA builds the mel extractor
+# on CPU unless CUDA is present. Mixing those devices raises
+# "Placeholder storage has not been allocated on MPS device".
+MAC_CPU_LAUNCHER = r"""
+import runpy
+import sys
+
+script = sys.argv[1]
+sys.argv = sys.argv[1:]
+
+def _force_cpu(module):
+    original = module.Trainer
+
+    class Trainer(original):
+        def __init__(self, *args, **kwargs):
+            kwargs["accelerator"] = "cpu"
+            kwargs["devices"] = 1
+            super().__init__(*args, **kwargs)
+
+    module.Trainer = Trainer
+
+try:
+    import lightning.pytorch as pl
+    _force_cpu(pl)
+except Exception:
+    pass
+try:
+    import pytorch_lightning as legacy
+    _force_cpu(legacy)
+except Exception:
+    pass
+runpy.run_path(script, run_name="__main__")
+"""
+
+
 def run_sofa(args: argparse.Namespace, work: Path, model: Path | None = None, dictionary: Path | None = None) -> None:
     sofa = Path(args.sofa_dir)
     model = Path(args.model) if model is None else model
@@ -415,9 +450,11 @@ def run_sofa(args: argparse.Namespace, work: Path, model: Path | None = None, di
             "--mode",
             "force",
         ]
+        if sys.platform == "darwin":
+            command = [sys.executable, "-c", MAC_CPU_LAUNCHER, str(script), *command[2:]]
     if not script.is_file():
         raise SystemExit(f"missing {script}")
-    log(" ".join(command))
+    log(" ".join(command[:3] if sys.platform == "darwin" and script.name == "infer.py" else command))
     completed = subprocess.run(command, cwd=str(sofa))
     if completed.returncode != 0:
         raise SystemExit(f"SOFA exited with {completed.returncode}")

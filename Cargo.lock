@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "chifi_studio"
-version = "0.6.9"
+version = "0.6.10"
 dependencies = [
  "anyhow",
  "base64",

@@ -1,6 +1,14 @@
 CHIFI Studio — 变更摘要
 =======================
 
+0.6.10
+------
+- 安装人声分离和 SOFA 时改用 Python 3.10 到 3.13。Homebrew 当前的 python3 若是 3.14，不再拿来建环境，因为播放器固定的 PyTorch 2.8 没有 3.14 的安装包
+- 已有环境若是不受支持的 Python，会重建后再装
+- SOFA 把 numpy 降到 2 以下之后，会检查 PyTorch 能否使用 numpy；混装时会卸掉再装回 1.x，避免分离时报 Numpy is not available
+- macOS 上 SOFA 对齐固定走 CPU。Lightning 自动选用 Apple GPU 时，mel 特征还在 CPU 上，英文对齐会失败
+- SOFA 模型和源码下载若中途截断，会改用 curl 重试，不再把不完整的压缩包当成安装失败的终点
+
 0.6.9
 ------
 - macOS 上按住 Control 再点按，与右键一样打开上下文菜单。触控板没有单独右键时也可以用

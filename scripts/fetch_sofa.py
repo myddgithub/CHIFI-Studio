@@ -27,6 +27,19 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+def download_with_curl(url: str, dest: Path) -> None:
+    curl = shutil.which("curl") or shutil.which("curl.exe")
+    if not curl:
+        raise SystemExit("curl is not available")
+    import subprocess
+
+    completed = subprocess.run(
+        [curl, "-L", "--fail", "--retry", "3", "-o", str(dest), url]
+    )
+    if completed.returncode != 0:
+        raise SystemExit(f"curl download failed: {completed.returncode}")
+
+
 def download(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     log(f"download {url}")
@@ -55,16 +68,16 @@ def download(url: str, dest: Path) -> None:
                 out.write(chunk)
                 done += len(chunk)
                 report(done, 1, total)
+        # urllib can finish without an error after a truncated body. A short
+        # file would then fail the later digest check and stop the install.
+        if total > 0 and dest.stat().st_size != total:
+            raise RuntimeError(
+                f"truncated download: got {dest.stat().st_size} of {total} bytes"
+            )
     except Exception as exc:
         log(f"download failed ({exc}); trying curl")
-        curl = shutil.which("curl") or shutil.which("curl.exe")
-        if not curl:
-            raise
-        import subprocess
-
-        completed = subprocess.run([curl, "-L", "--fail", "-o", str(dest), url])
-        if completed.returncode != 0:
-            raise SystemExit(f"curl download failed: {completed.returncode}") from exc
+        dest.unlink(missing_ok=True)
+        download_with_curl(url, dest)
     log(f"saved {dest} ({dest.stat().st_size} bytes)")
 
 
@@ -135,8 +148,14 @@ def fetch_archive(url: str, zip_path: Path, sha256: str | None) -> None:
         try:
             require_digest(zip_path.name, file_sha256(zip_path), sha256)
         except SystemExit:
+            log("digest mismatch; retrying download with curl")
             zip_path.unlink(missing_ok=True)
-            raise
+            download_with_curl(url, zip_path)
+            try:
+                require_digest(zip_path.name, file_sha256(zip_path), sha256)
+            except SystemExit:
+                zip_path.unlink(missing_ok=True)
+                raise
 
 
 def install_source(url: str, sofa_dir: Path, work: Path, sha256: str) -> None:
@@ -148,15 +167,25 @@ def install_source(url: str, sofa_dir: Path, work: Path, sha256: str) -> None:
     if unpack.exists():
         shutil.rmtree(unpack)
     download(url, zip_path)
-    extract(zip_path, unpack)
-    roots = [path for path in unpack.iterdir() if path.is_dir()]
-    source = roots[0] if len(roots) == 1 else unpack
     try:
+        extract(zip_path, unpack)
+        roots = [path for path in unpack.iterdir() if path.is_dir()]
+        source = roots[0] if len(roots) == 1 else unpack
         require_digest("SOFA source", tree_sha256(source), sha256)
-    except SystemExit:
+    except (SystemExit, zipfile.BadZipFile, OSError) as exc:
+        log(f"source unpack failed ({exc}); retrying download with curl")
         shutil.rmtree(unpack, ignore_errors=True)
         zip_path.unlink(missing_ok=True)
-        raise
+        download_with_curl(url, zip_path)
+        extract(zip_path, unpack)
+        roots = [path for path in unpack.iterdir() if path.is_dir()]
+        source = roots[0] if len(roots) == 1 else unpack
+        try:
+            require_digest("SOFA source", tree_sha256(source), sha256)
+        except SystemExit:
+            shutil.rmtree(unpack, ignore_errors=True)
+            zip_path.unlink(missing_ok=True)
+            raise
     if not (source / "infer.py").is_file():
         raise SystemExit("SOFA archive did not contain infer.py")
     if sofa_dir.exists():

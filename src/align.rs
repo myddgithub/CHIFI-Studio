@@ -1225,7 +1225,7 @@ const SOFA_IMPORTS: &str = "import click,einops,h5py,librosa,lightning,matplotli
 
 /// True when the chosen Python can import the packages SOFA inference needs.
 pub fn deps_ready(python: &Path) -> bool {
-    python_code_ok(python, SOFA_IMPORTS)
+    python_code_ok(python, SOFA_IMPORTS) && crate::separate::numpy_torch_ok(python)
 }
 
 fn python_code_ok(python: &Path, code: &str) -> bool {
@@ -1344,18 +1344,7 @@ fn install_sofa_steps(
     std::fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
 
     let _ = tx.send(SofaInstallEvent::Step(0));
-    let mut py = crate::separate::venv_python_at(&venv);
-    if !py.is_file() {
-        let python = crate::separate::system_python()?;
-        let mut cmd = crate::separate::hidden(Command::new(&python));
-        cmd.args(["-m", "venv", "--system-site-packages"])
-            .arg(&venv);
-        crate::separate::run_child(cmd, slot, cancel, tx, SofaInstallEvent::Line)?;
-        py = crate::separate::venv_python_at(&venv);
-    }
-    if !py.is_file() {
-        return Err("venv 创建失败：找不到 python".into());
-    }
+    let py = crate::separate::ensure_venv(&venv, slot, cancel, tx, SofaInstallEvent::Line)?;
 
     let _ = tx.send(SofaInstallEvent::Step(1));
     // PyTorch before the other packages: lightning and Demucs pull in the
@@ -1382,6 +1371,7 @@ fn install_sofa_steps(
             "SOFA packages already installed".into(),
         ));
     }
+    crate::separate::ensure_numpy(&py, slot, cancel, tx, SofaInstallEvent::Line)?;
 
     let script = data.join("fetch_sofa.py");
     std::fs::write(&script, SOFA_FETCH).map_err(|e| format!("write {}: {e}", script.display()))?;
@@ -1522,6 +1512,15 @@ item []:
         for requirement in crate::separate::TORCH_REQUIREMENTS {
             assert!(requirement.ends_with("<2.9"), "{requirement}");
         }
+        assert!(crate::separate::NUMPY_REQUIREMENT.contains("<2"));
+    }
+
+    #[test]
+    fn mac_alignment_forces_sofa_onto_cpu() {
+        assert!(SOFA_SCRIPT.contains("MAC_CPU_LAUNCHER"));
+        assert!(SOFA_SCRIPT.contains("sys.platform == \"darwin\""));
+        assert!(SOFA_SCRIPT.contains("accelerator"));
+        assert!(SOFA_SCRIPT.contains("Placeholder storage has not been allocated on MPS device"));
     }
 
     #[test]

@@ -410,6 +410,12 @@ pub(crate) const DEMUCS_REQUIREMENT: &str = "demucs>=4.0.1,<5";
 /// `infer.py` does not install; 2.8 is the newest that reads the wav files
 /// on its own. torchaudio 2.8 needs torch 2.8.
 pub(crate) const TORCH_REQUIREMENTS: &[&str] = &["torch>=2.1,<2.9", "torchaudio>=2.1,<2.9"];
+/// SOFA pins numpy below 2. Torch 2.8 and Demucs still work with 1.26.
+pub(crate) const NUMPY_REQUIREMENT: &str = "numpy>=1.23,<2";
+/// PyTorch 2.8 has wheels for these versions only. 3.14 needs torch 2.9,
+/// which this player refuses because torchaudio 2.9 cannot read SOFA's wavs.
+const PYTHON_MIN: (u8, u8) = (3, 10);
+const PYTHON_MAX: (u8, u8) = (3, 13);
 /// The CUDA builds come from PyTorch's own index, which holds only those.
 pub(crate) const CUDA_INDEX: &str = "https://download.pytorch.org/whl/cu121";
 
@@ -453,16 +459,8 @@ fn install_steps(
     cancel: &Arc<AtomicBool>,
     tx: &Sender<InstallEvent>,
 ) -> Result<(), String> {
-    let python = system_python()?;
     let _ = tx.send(InstallEvent::Step(0));
-    let mut cmd = hidden(Command::new(&python));
-    cmd.args(["-m", "venv", "--system-site-packages"]).arg(venv);
-    run_step(cmd, slot, cancel, tx)?;
-
-    let py = venv_python_at(venv);
-    if !py.is_file() {
-        return Err("venv 创建失败：找不到 python".into());
-    }
+    let py = ensure_venv(venv, slot, cancel, tx, InstallEvent::Line)?;
     let _ = tx.send(InstallEvent::Step(1));
     // PyTorch first: Demucs accepts whatever version it finds and would
     // otherwise fetch the newest one, which SOFA's alignment cannot use.
@@ -473,10 +471,12 @@ fn install_steps(
     cmd.args(["-m", "pip", "install", "--disable-pip-version-check"])
         .arg(DEMUCS_REQUIREMENT);
     run_step(cmd, slot, cancel, tx)?;
+    ensure_numpy(&py, slot, cancel, tx, InstallEvent::Line)?;
 
     if gpu {
         let _ = tx.send(InstallEvent::Step(2));
         install_torch(&py, true, slot, cancel, tx, InstallEvent::Line)?;
+        ensure_numpy(&py, slot, cancel, tx, InstallEvent::Line)?;
     }
     Ok(())
 }
@@ -508,37 +508,191 @@ pub(crate) fn hidden(#[allow(unused_mut)] mut cmd: Command) -> Command {
     cmd
 }
 
-/// Find a Python 3 that can create a venv. A Finder-launched macOS app does not
-/// inherit the shell PATH, so check the usual Homebrew/system locations too.
-pub(crate) fn system_python() -> Result<PathBuf, String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+struct PythonCandidate {
+    program: PathBuf,
+    prefix: &'static [&'static str],
+}
+
+fn python_candidates() -> Vec<PythonCandidate> {
+    let mut candidates = Vec::new();
+    let mut push = |program: PathBuf, prefix: &'static [&'static str]| {
+        candidates.push(PythonCandidate { program, prefix });
+    };
+    // Newest supported first. Generic `python3` is last: Homebrew's current
+    // `python3` is often 3.14, which cannot install torch 2.8.
+    const MINORS: &[u8] = &[13, 12, 11, 10];
     #[cfg(windows)]
     {
-        candidates.push(PathBuf::from("python"));
-        candidates.push(PathBuf::from("py"));
+        const PY_PREFIX: [&[&str]; 4] = [&["-3.13"], &["-3.12"], &["-3.11"], &["-3.10"]];
+        for prefix in PY_PREFIX {
+            push(PathBuf::from("py"), prefix);
+        }
+        for minor in MINORS {
+            push(PathBuf::from(format!("python3.{minor}")), &[]);
+        }
+        push(PathBuf::from("python"), &[]);
+        push(PathBuf::from("py"), &[]);
     }
     #[cfg(target_os = "macos")]
     {
-        candidates.push(PathBuf::from("/opt/homebrew/bin/python3"));
-        candidates.push(PathBuf::from("/usr/local/bin/python3"));
-        candidates.push(PathBuf::from("/usr/bin/python3"));
-        candidates.push(PathBuf::from("python3"));
+        for minor in MINORS {
+            push(
+                PathBuf::from(format!("/opt/homebrew/bin/python3.{minor}")),
+                &[],
+            );
+            push(
+                PathBuf::from(format!("/usr/local/bin/python3.{minor}")),
+                &[],
+            );
+            push(PathBuf::from(format!("python3.{minor}")), &[]);
+        }
+        push(PathBuf::from("/opt/homebrew/bin/python3"), &[]);
+        push(PathBuf::from("/usr/local/bin/python3"), &[]);
+        push(PathBuf::from("/usr/bin/python3"), &[]);
+        push(PathBuf::from("python3"), &[]);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        candidates.push(PathBuf::from("python3"));
-        candidates.push(PathBuf::from("python"));
+        for minor in MINORS {
+            push(PathBuf::from(format!("python3.{minor}")), &[]);
+        }
+        push(PathBuf::from("python3"), &[]);
+        push(PathBuf::from("python"), &[]);
     }
-    for cand in candidates {
-        let mut cmd = hidden(Command::new(&cand));
-        cmd.arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if cmd.status().map(|s| s.success()).unwrap_or(false) {
-            return Ok(cand);
+    candidates
+}
+
+/// Resolve `program` plus launcher args to a real interpreter that can create
+/// a venv and install the pinned PyTorch wheels.
+fn resolve_supported_python(program: &Path, prefix: &[&str]) -> Option<PathBuf> {
+    let mut cmd = hidden(Command::new(program));
+    cmd.args(prefix).args([
+        "-c",
+        "import sys,venv; v=sys.version_info; ok=(3,10)<=(v.major,v.minor)<=(3,13); sys.stdout.write(sys.executable if ok else ''); sys.exit(0 if ok else 1)",
+    ]);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    let resolved = PathBuf::from(path);
+    resolved.is_file().then_some(resolved)
+}
+
+/// True when this interpreter is in the range that has torch 2.8 wheels.
+pub(crate) fn python_supported(python: &Path) -> bool {
+    resolve_supported_python(python, &[]).is_some()
+}
+
+/// Find a Python 3.10–3.13 that can create a venv. A Finder-launched macOS app
+/// does not inherit the shell PATH, so check the usual Homebrew locations too.
+pub(crate) fn system_python() -> Result<PathBuf, String> {
+    for cand in python_candidates() {
+        if let Some(python) = resolve_supported_python(&cand.program, cand.prefix) {
+            return Ok(python);
         }
     }
-    Err("Python 3 not found; install Python 3.10+ (macOS: brew install python3)".into())
+    Err(format!(
+        "Python {}.{}–{}.{} not found; install Python 3.11 or 3.12 (macOS: brew install python@3.12). Python 3.14 cannot install the PyTorch this player uses.",
+        PYTHON_MIN.0, PYTHON_MIN.1, PYTHON_MAX.0, PYTHON_MAX.1
+    ))
+}
+
+/// Create or reuse the app venv. An existing 3.14 environment is removed:
+/// torch 2.8 has no wheels for it, and a later 3.12 venv cannot reuse those
+/// binaries.
+pub(crate) fn ensure_venv<E: Send + 'static>(
+    venv: &Path,
+    slot: &Arc<Mutex<Option<std::process::Child>>>,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<E>,
+    line: fn(String) -> E,
+) -> Result<PathBuf, String> {
+    let existing = venv_python_at(venv);
+    if existing.is_file() && python_supported(&existing) {
+        return Ok(existing);
+    }
+    if venv.exists() {
+        let _ = tx.send(line(
+            "现有环境的 Python 不能安装所需的 PyTorch，正在重建".into(),
+        ));
+        fs::remove_dir_all(venv).map_err(|e| format!("remove {}: {e}", venv.display()))?;
+    }
+    let python = system_python()?;
+    let _ = tx.send(line(format!("venv Python: {}", python.display())));
+    let mut cmd = hidden(Command::new(&python));
+    cmd.args(["-m", "venv", "--system-site-packages"]).arg(venv);
+    run_child(cmd, slot, cancel, tx, line)?;
+    let py = venv_python_at(venv);
+    if !py.is_file() {
+        return Err("venv 创建失败：找不到 python".into());
+    }
+    if !python_supported(&py) {
+        return Err("venv Python 版本不受支持".into());
+    }
+    Ok(py)
+}
+
+/// True when numpy is 1.x and, if torch is present, `torch.from_numpy` works.
+/// A mixed 1.x/2.x install can still `import numpy` and then fail here.
+pub(crate) fn numpy_torch_ok(python: &Path) -> bool {
+    let mut cmd = hidden(Command::new(python));
+    cmd.args([
+        "-c",
+        "import sys,numpy; major=int(numpy.__version__.split('.')[0]);\n\
+         sys.exit(1) if major >= 2 else None\n\
+         try:\n import torch\nexcept ImportError:\n sys.exit(0)\n\
+         torch.from_numpy(numpy.zeros(1, dtype=numpy.float32))",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    cmd.status().map(|status| status.success()).unwrap_or(false)
+}
+
+/// Reinstall numpy 1.x when SOFA's pin left a mixed or 2.x tree behind.
+pub(crate) fn ensure_numpy<E: Send + 'static>(
+    python: &Path,
+    slot: &Arc<Mutex<Option<std::process::Child>>>,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<E>,
+    line: fn(String) -> E,
+) -> Result<(), String> {
+    if numpy_torch_ok(python) {
+        return Ok(());
+    }
+    let _ = tx.send(line("正在重新安装 numpy 1.x，避免和 PyTorch 混用".into()));
+    let mut uninstall = hidden(Command::new(python));
+    uninstall.args([
+        "-m",
+        "pip",
+        "uninstall",
+        "-y",
+        "--disable-pip-version-check",
+        "numpy",
+    ]);
+    // Missing numpy is fine; a mixed tree is what we are clearing.
+    let _ = run_child(uninstall, slot, cancel, tx, line);
+    if cancel.load(Ordering::SeqCst) {
+        return Err("已取消安装".into());
+    }
+    let mut install = hidden(Command::new(python));
+    install.args([
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--force-reinstall",
+        NUMPY_REQUIREMENT,
+    ]);
+    run_child(install, slot, cancel, tx, line)?;
+    if numpy_torch_ok(python) {
+        Ok(())
+    } else {
+        Err("numpy 安装后仍无法与 PyTorch 一起使用".into())
+    }
 }
 
 fn run_step(
@@ -1889,6 +2043,41 @@ mod tests {
             return;
         };
         assert!(super::torch_usable(&python), "{}", python.display());
+    }
+
+    #[test]
+    fn the_chosen_python_can_install_the_pinned_pytorch() {
+        assert!(!super::python_supported(Path::new(
+            "no-such-python-for-test"
+        )));
+        let Ok(python) = super::system_python() else {
+            eprintln!("skipped: no Python 3.10-3.13 on this machine");
+            return;
+        };
+        assert!(
+            super::python_supported(&python),
+            "{} is outside Python 3.10-3.13",
+            python.display()
+        );
+        let output = super::hidden(Command::new(&python))
+            .args([
+                "-c",
+                "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
+            ])
+            .output()
+            .expect("python version");
+        let version = String::from_utf8_lossy(&output.stdout);
+        let version = version.trim();
+        assert!(
+            matches!(version, "3.10" | "3.11" | "3.12" | "3.13"),
+            "system_python picked {version} at {}",
+            python.display()
+        );
+    }
+
+    #[test]
+    fn numpy_requirement_stays_below_2() {
+        assert!(super::NUMPY_REQUIREMENT.contains("<2"));
     }
 
     #[test]
