@@ -9,342 +9,20 @@ impl HiFiApp {
         let tr = self.tr();
         let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
 
-        let set = self.sep_stems.clone();
-        let has = set.as_ref().is_some_and(|s| s.any());
-        let status = if has {
-            tr.t("sep_found")
-        } else {
-            tr.t("sep_none")
-        };
-        ui.label(bright(&status).small());
-        if self.sep_base_path().is_some_and(|p| separate::is_dsd(&p)) {
-            ui.label(bright(&tr.t("sep_dsd")).small());
+        let sep_busy =
+            self.sep_job.is_some() || self.installer.is_some() || self.sep_convert_rx.is_some();
+        let mut sep_header = egui::CollapsingHeader::new(bright(&tr.t("sep_section")).strong())
+            .id_salt("sep_section")
+            .default_open(true);
+        if sep_busy {
+            sep_header = sep_header.open(Some(true));
         }
-
-        let mut want: Option<StemKind> = None;
-        let mut save_shifted = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(bright(&tr.t("sep_listen")).small());
-            let selected = tr.t(self.stem_view.key());
-            egui::ComboBox::from_id_salt("stem_view_combo")
-                .selected_text(bright(&selected))
-                .width(88.0)
-                .show_ui(ui, |ui| {
-                    for kind in [StemKind::Original, StemKind::Vocals, StemKind::Instrumental] {
-                        let enabled = match kind {
-                            StemKind::Original => true,
-                            _ => set.as_ref().and_then(|s| s.path(kind)).is_some(),
-                        };
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                egui::SelectableLabel::new(
-                                    self.stem_view == kind,
-                                    bright(&tr.t(kind.key())),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            want = Some(kind);
-                        }
-                    }
-                });
-            let shift = self.engine.snapshot().pitch_semitones;
-            let can_save = shift != 0
-                && self.shift_save_rx.is_none()
-                && set.as_ref().and_then(|s| s.instrumental.as_ref()).is_some();
-            let save = ui.add_enabled(
-                can_save,
-                egui::Button::new(bright(&tr.t("transpose_save"))).small(),
-            );
-            let save = if can_save {
-                save.on_hover_text(tr.t("transpose_save_tip"))
-            } else {
-                save.on_hover_text(tr.t("transpose_save_need"))
-            };
-            if save.clicked() {
-                save_shifted = true;
-            }
-        });
-        if let Some(kind) = want {
-            self.switch_stem(kind);
-        }
-        if save_shifted {
-            self.save_shifted_instrumental();
-        }
-
-        let shift = self.engine.snapshot().pitch_semitones;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(bright(&tr.t("transpose")).small())
-                .on_hover_text(tr.t("transpose_tip"));
-            let mut next = shift;
-            let label = if shift > 0 {
-                format!("+{shift}")
-            } else {
-                shift.to_string()
-            };
-            egui::ComboBox::from_id_salt("transpose_combo")
-                .selected_text(bright(&tr.tf("transpose_value", label)))
-                .width(96.0)
-                .show_ui(ui, |ui| {
-                    for value in -12..=12 {
-                        let text = if value > 0 {
-                            format!("+{value}")
-                        } else {
-                            value.to_string()
-                        };
-                        ui.selectable_value(
-                            &mut next,
-                            value,
-                            bright(&tr.tf("transpose_value", text)),
-                        )
-                        .on_hover_text(tr.t("transpose_tip"));
-                    }
-                });
-            if next != shift {
-                self.engine
-                    .send(EngineCommand::SetPitchShift(next.clamp(-12, 12)));
-            }
-            if shift != 0
-                && ui
-                    .small_button(tr.t("transpose_reset"))
-                    .on_hover_text(tr.t("transpose_tip"))
-                    .clicked()
-            {
-                self.engine.send(EngineCommand::SetPitchShift(0));
-            }
-        });
-
-        ui.add_space(2.0);
-        fold_section(
-            ui,
-            "sep_hf",
-            bright(&tr.t("sep_hf_section")),
-            self.separator.keep_hf,
-            |ui| {
-                if ui
-                    .checkbox(&mut self.separator.keep_hf, bright(&tr.t("sep_keep_hf")))
-                    .on_hover_text(tr.t("sep_keep_hf_tip"))
-                    .changed()
-                {
-                    self.mark_settings();
-                    if self.separator.keep_hf {
-                        self.start_hf_mix();
-                    } else if self.stem_view == StemKind::Vocals {
-                        self.switch_stem(StemKind::Vocals);
-                    }
-                }
-                if self.separator.keep_hf {
-                    ui.scope(|ui| {
-                        ui.label(bright(&tr.t("sep_hf_cutoff")).size(12.0))
-                            .on_hover_text(tr.t("sep_hf_cutoff_tip"));
-                        let mut cutoff = self.separator.hf_cutoff_hz;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut cutoff, 1_500.0..=16_000.0)
-                                    .integer()
-                                    .suffix(" Hz"),
-                            )
-                            .changed()
-                        {
-                            self.separator.hf_cutoff_hz = cutoff;
-                            self.mark_settings();
-                        }
-                        ui.label(bright(&tr.t("sep_hf_amount")).size(12.0))
-                            .on_hover_text(tr.t("sep_hf_amount_tip"));
-                        let mut amount = self.separator.hf_amount;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut amount, 0.0..=1.5)
-                                    .step_by(0.05)
-                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                            )
-                            .changed()
-                        {
-                            self.separator.hf_amount = amount;
-                            self.mark_settings();
-                        }
-                        if ui
-                            .button(bright(&tr.t("sep_hf_apply")))
-                            .on_hover_text(tr.t("sep_hf_apply_tip"))
-                            .clicked()
-                        {
-                            self.start_hf_mix();
-                        }
-                    });
-                }
-            },
-        );
-
-        if let Some(job) = self.sep_job.as_ref() {
-            // Distinguish "downloading the model" from "separating": the
-            // HuggingFace download also prints tqdm percentages, which used to
-            // look like a very slow separation.
-            let (progress, text) = if job.phase == separate::SepPhase::Download {
-                (
-                    (job.download_pct / 100.0).clamp(0.0, 1.0),
-                    format!("{} {:.0}%", tr.t("sep_download_model"), job.download_pct),
-                )
-            } else if job.progress > 0.0 {
-                (
-                    (job.progress / 100.0).clamp(0.0, 1.0),
-                    format!("{:.0}%", job.progress),
-                )
-            } else {
-                (0.0, tr.t("sep_preparing"))
-            };
-            ui.add(egui::ProgressBar::new(progress).text(text));
-            if job.phase == separate::SepPhase::Download {
-                ui.label(bright(&tr.t("sep_download_hint")).small());
-            }
-            let secs = job.elapsed().as_secs();
-            let elapsed = format!("{}:{:02}", secs / 60, secs % 60);
-            ui.label(bright(&tr.tf("sep_elapsed", elapsed)).small());
-            if ui.button(bright(&tr.t("sep_cancel"))).clicked() {
-                job.cancel();
-            }
-        } else if let Some(inst) = self.installer.as_ref() {
-            ui.add(
-                egui::ProgressBar::new(0.0)
-                    .animate(true)
-                    .text(tr.t("install_running")),
-            );
-            let step = match inst.step {
-                0 => tr.t("install_step_env"),
-                1 => tr.t("install_step_torch"),
-                2 => tr.t("install_step_demucs"),
-                _ => tr.t("install_step_cuda"),
-            };
-            let line = if inst.last_line.is_empty() {
-                step
-            } else {
-                format!("{step} · {}", inst.last_line)
-            };
-            let line: String = line.chars().take(90).collect();
-            ui.label(bright(&line).small());
-            let secs = inst.elapsed().as_secs();
-            ui.label(
-                bright(&tr.tf("sep_elapsed", format!("{}:{:02}", secs / 60, secs % 60))).small(),
-            );
-            if ui.button(bright(&tr.t("sep_cancel"))).clicked() {
-                inst.cancel();
-            }
-        } else if self.sep_convert_rx.is_some() {
-            ui.label(bright(&tr.t("sep_dsd_convert")).small());
-        } else if ui
-            .add_enabled(
-                self.sep_base_path().is_some(),
-                egui::Button::new(bright(&tr.t("sep_run"))),
-            )
-            .clicked()
-        {
-            self.start_separation();
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(bright(&tr.t("sep_model")).small())
-                .on_hover_text(tr.t("sep_model_tip"));
-            let before = self.separator.model.clone();
-            egui::ComboBox::from_id_salt("sep_model_combo")
-                .selected_text(bright(&before))
-                .width(148.0)
-                .show_ui(ui, |ui| {
-                    for (name, key) in SEP_MODELS {
-                        ui.selectable_value(
-                            &mut self.separator.model,
-                            (*name).to_string(),
-                            bright(name),
-                        )
-                        .on_hover_text(tr.t(key));
-                    }
-                    if !SEP_MODELS.iter().any(|(n, _)| *n == before) {
-                        ui.selectable_value(
-                            &mut self.separator.model,
-                            before.clone(),
-                            bright(&before),
-                        );
-                    }
-                });
-            if self.separator.model != before {
-                self.mark_settings();
-            }
-            if ui
-                .small_button(bright(&tr.t("install_repair")))
-                .on_hover_text(tr.t("install_repair_tip"))
-                .clicked()
-            {
-                self.install_dialog = true;
-                self.pending_separate = false;
-                self.install_gpu_avail = separate::has_nvidia();
-                self.install_gpu = self.install_gpu_avail;
-            }
-        });
-
-        let vocals = set.as_ref().and_then(|s| s.vocals.as_ref()).cloned();
-        fold_section(
-            ui,
-            "sep_export",
-            bright(&tr.t("sep_export_section")),
-            false,
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            vocals.is_some(),
-                            egui::Button::new(bright(&tr.t("sep_export"))),
-                        )
-                        .clicked()
-                    {
-                        self.export_vocals();
-                    }
-                    if ui.button(bright(&tr.t("sep_open_cache"))).clicked() {
-                        let dir = separate::cache_root();
-                        let _ = std::fs::create_dir_all(&dir);
-                        Self::open_path_in_os(&dir);
-                    }
-                });
-            },
-        );
-        fold_section(
-            ui,
-            "sep_advanced",
-            bright(&tr.t("sep_advanced")),
-            false,
-            |ui| {
-                ui.label(bright(&tr.t("sep_cmd")).small());
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.separator.cmd)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    self.mark_settings();
-                }
-                if ui
-                    .checkbox(&mut self.separator.sidecar, bright(&tr.t("sep_sidecar")))
-                    .changed()
-                {
-                    self.sep_stems = None;
-                    self.sep_base = None;
-                    self.sep_key = None;
-                    self.sep_cue_index = None;
-                    self.sep_cue_start = 0.0;
-                    self.sep_cue_end = None;
-                    self.mark_settings();
-                }
-                let env = separate::venv_python()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "python (PATH)".into());
-                ui.label(bright(&tr.tf("sep_env", env)).small());
-                let gpu = match self.sep_gpu {
-                    Some(true) => tr.t("sep_gpu_on"),
-                    Some(false) => tr.t("sep_gpu_off"),
-                    None => tr.t("sep_gpu_check"),
-                };
-                ui.label(bright(&gpu).small());
-            },
-        );
+        sep_header
+            .show(ui, |ui| {
+                self.draw_sep_controls(ui);
+            })
+            .header_response
+            .on_hover_text(tr.t("sep_hint"));
 
         fold_section(ui, "sep_viz", bright(&tr.t("viz_section")), true, |ui| {
             ui.label(bright(&tr.t("viz_section_tip")).small());
@@ -512,7 +190,7 @@ impl HiFiApp {
                                 .selected_text(bright(&above_before.to_string()))
                                 .width(48.0)
                                 .show_ui(ui, |ui| {
-                                    for n in 0u8..=4 {
+                                    for n in 0u8..=5 {
                                         ui.selectable_value(
                                             &mut self.staff_ledger_above,
                                             n,
@@ -533,7 +211,7 @@ impl HiFiApp {
                                 .selected_text(bright(&below_before.to_string()))
                                 .width(48.0)
                                 .show_ui(ui, |ui| {
-                                    for n in 0u8..=4 {
+                                    for n in 0u8..=5 {
                                         ui.selectable_value(
                                             &mut self.staff_ledger_below,
                                             n,
@@ -1154,6 +832,348 @@ impl HiFiApp {
                         });
                     },
                 );
+            },
+        );
+    }
+
+    fn draw_sep_controls(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
+
+        let set = self.sep_stems.clone();
+        let has = set.as_ref().is_some_and(|s| s.any());
+        let status = if has {
+            tr.t("sep_found")
+        } else {
+            tr.t("sep_none")
+        };
+        ui.label(bright(&status).small());
+        if self.sep_base_path().is_some_and(|p| separate::is_dsd(&p)) {
+            ui.label(bright(&tr.t("sep_dsd")).small());
+        }
+
+        let mut want: Option<StemKind> = None;
+        let mut save_shifted = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bright(&tr.t("sep_listen")).small());
+            let selected = tr.t(self.stem_view.key());
+            egui::ComboBox::from_id_salt("stem_view_combo")
+                .selected_text(bright(&selected))
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for kind in [StemKind::Original, StemKind::Vocals, StemKind::Instrumental] {
+                        let enabled = match kind {
+                            StemKind::Original => true,
+                            _ => set.as_ref().and_then(|s| s.path(kind)).is_some(),
+                        };
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                egui::SelectableLabel::new(
+                                    self.stem_view == kind,
+                                    bright(&tr.t(kind.key())),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            want = Some(kind);
+                        }
+                    }
+                });
+            let shift = self.engine.snapshot().pitch_semitones;
+            let can_save = shift != 0
+                && self.shift_save_rx.is_none()
+                && set.as_ref().and_then(|s| s.instrumental.as_ref()).is_some();
+            let save = ui.add_enabled(
+                can_save,
+                egui::Button::new(bright(&tr.t("transpose_save"))).small(),
+            );
+            let save = if can_save {
+                save.on_hover_text(tr.t("transpose_save_tip"))
+            } else {
+                save.on_hover_text(tr.t("transpose_save_need"))
+            };
+            if save.clicked() {
+                save_shifted = true;
+            }
+        });
+        if let Some(kind) = want {
+            self.switch_stem(kind);
+        }
+        if save_shifted {
+            self.save_shifted_instrumental();
+        }
+
+        let shift = self.engine.snapshot().pitch_semitones;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bright(&tr.t("transpose")).small())
+                .on_hover_text(tr.t("transpose_tip"));
+            let mut next = shift;
+            let label = if shift > 0 {
+                format!("+{shift}")
+            } else {
+                shift.to_string()
+            };
+            egui::ComboBox::from_id_salt("transpose_combo")
+                .selected_text(bright(&tr.tf("transpose_value", label)))
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for value in -12..=12 {
+                        let text = if value > 0 {
+                            format!("+{value}")
+                        } else {
+                            value.to_string()
+                        };
+                        ui.selectable_value(
+                            &mut next,
+                            value,
+                            bright(&tr.tf("transpose_value", text)),
+                        )
+                        .on_hover_text(tr.t("transpose_tip"));
+                    }
+                });
+            if next != shift {
+                self.engine
+                    .send(EngineCommand::SetPitchShift(next.clamp(-12, 12)));
+            }
+            if shift != 0
+                && ui
+                    .small_button(tr.t("transpose_reset"))
+                    .on_hover_text(tr.t("transpose_tip"))
+                    .clicked()
+            {
+                self.engine.send(EngineCommand::SetPitchShift(0));
+            }
+        });
+
+        ui.add_space(2.0);
+        fold_section(
+            ui,
+            "sep_hf",
+            bright(&tr.t("sep_hf_section")),
+            self.separator.keep_hf,
+            |ui| {
+                if ui
+                    .checkbox(&mut self.separator.keep_hf, bright(&tr.t("sep_keep_hf")))
+                    .on_hover_text(tr.t("sep_keep_hf_tip"))
+                    .changed()
+                {
+                    self.mark_settings();
+                    if self.separator.keep_hf {
+                        self.start_hf_mix();
+                    } else if self.stem_view == StemKind::Vocals {
+                        self.switch_stem(StemKind::Vocals);
+                    }
+                }
+                if self.separator.keep_hf {
+                    ui.scope(|ui| {
+                        ui.label(bright(&tr.t("sep_hf_cutoff")).size(12.0))
+                            .on_hover_text(tr.t("sep_hf_cutoff_tip"));
+                        let mut cutoff = self.separator.hf_cutoff_hz;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cutoff, 1_500.0..=16_000.0)
+                                    .integer()
+                                    .suffix(" Hz"),
+                            )
+                            .changed()
+                        {
+                            self.separator.hf_cutoff_hz = cutoff;
+                            self.mark_settings();
+                        }
+                        ui.label(bright(&tr.t("sep_hf_amount")).size(12.0))
+                            .on_hover_text(tr.t("sep_hf_amount_tip"));
+                        let mut amount = self.separator.hf_amount;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut amount, 0.0..=1.5)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            )
+                            .changed()
+                        {
+                            self.separator.hf_amount = amount;
+                            self.mark_settings();
+                        }
+                        if ui
+                            .button(bright(&tr.t("sep_hf_apply")))
+                            .on_hover_text(tr.t("sep_hf_apply_tip"))
+                            .clicked()
+                        {
+                            self.start_hf_mix();
+                        }
+                    });
+                }
+            },
+        );
+
+        if let Some(job) = self.sep_job.as_ref() {
+            // Distinguish "downloading the model" from "separating": the
+            // HuggingFace download also prints tqdm percentages, which used to
+            // look like a very slow separation.
+            let (progress, text) = if job.phase == separate::SepPhase::Download {
+                (
+                    (job.download_pct / 100.0).clamp(0.0, 1.0),
+                    format!("{} {:.0}%", tr.t("sep_download_model"), job.download_pct),
+                )
+            } else if job.progress > 0.0 {
+                (
+                    (job.progress / 100.0).clamp(0.0, 1.0),
+                    format!("{:.0}%", job.progress),
+                )
+            } else {
+                (0.0, tr.t("sep_preparing"))
+            };
+            ui.add(egui::ProgressBar::new(progress).text(text));
+            if job.phase == separate::SepPhase::Download {
+                ui.label(bright(&tr.t("sep_download_hint")).small());
+            }
+            let secs = job.elapsed().as_secs();
+            let elapsed = format!("{}:{:02}", secs / 60, secs % 60);
+            ui.label(bright(&tr.tf("sep_elapsed", elapsed)).small());
+            if ui.button(bright(&tr.t("sep_cancel"))).clicked() {
+                job.cancel();
+            }
+        } else if let Some(inst) = self.installer.as_ref() {
+            ui.add(
+                egui::ProgressBar::new(0.0)
+                    .animate(true)
+                    .text(tr.t("install_running")),
+            );
+            let step = match inst.step {
+                0 => tr.t("install_step_env"),
+                1 => tr.t("install_step_torch"),
+                2 => tr.t("install_step_demucs"),
+                _ => tr.t("install_step_cuda"),
+            };
+            let line = if inst.last_line.is_empty() {
+                step
+            } else {
+                format!("{step} · {}", inst.last_line)
+            };
+            let line: String = line.chars().take(90).collect();
+            ui.label(bright(&line).small());
+            let secs = inst.elapsed().as_secs();
+            ui.label(
+                bright(&tr.tf("sep_elapsed", format!("{}:{:02}", secs / 60, secs % 60))).small(),
+            );
+            if ui.button(bright(&tr.t("sep_cancel"))).clicked() {
+                inst.cancel();
+            }
+        } else if self.sep_convert_rx.is_some() {
+            ui.label(bright(&tr.t("sep_dsd_convert")).small());
+        } else if ui
+            .add_enabled(
+                self.sep_base_path().is_some(),
+                egui::Button::new(bright(&tr.t("sep_run"))),
+            )
+            .clicked()
+        {
+            self.start_separation();
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bright(&tr.t("sep_model")).small())
+                .on_hover_text(tr.t("sep_model_tip"));
+            let before = self.separator.model.clone();
+            egui::ComboBox::from_id_salt("sep_model_combo")
+                .selected_text(bright(&before))
+                .width(148.0)
+                .show_ui(ui, |ui| {
+                    for (name, key) in SEP_MODELS {
+                        ui.selectable_value(
+                            &mut self.separator.model,
+                            (*name).to_string(),
+                            bright(name),
+                        )
+                        .on_hover_text(tr.t(key));
+                    }
+                    if !SEP_MODELS.iter().any(|(n, _)| *n == before) {
+                        ui.selectable_value(
+                            &mut self.separator.model,
+                            before.clone(),
+                            bright(&before),
+                        );
+                    }
+                });
+            if self.separator.model != before {
+                self.mark_settings();
+            }
+            if ui
+                .small_button(bright(&tr.t("install_repair")))
+                .on_hover_text(tr.t("install_repair_tip"))
+                .clicked()
+            {
+                self.install_dialog = true;
+                self.pending_separate = false;
+                self.install_gpu_avail = separate::has_nvidia();
+                self.install_gpu = self.install_gpu_avail;
+            }
+        });
+
+        let vocals = set.as_ref().and_then(|s| s.vocals.as_ref()).cloned();
+        fold_section(
+            ui,
+            "sep_export",
+            bright(&tr.t("sep_export_section")),
+            false,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            vocals.is_some(),
+                            egui::Button::new(bright(&tr.t("sep_export"))),
+                        )
+                        .clicked()
+                    {
+                        self.export_vocals();
+                    }
+                    if ui.button(bright(&tr.t("sep_open_cache"))).clicked() {
+                        let dir = separate::cache_root();
+                        let _ = std::fs::create_dir_all(&dir);
+                        Self::open_path_in_os(&dir);
+                    }
+                });
+            },
+        );
+        fold_section(
+            ui,
+            "sep_advanced",
+            bright(&tr.t("sep_advanced")),
+            false,
+            |ui| {
+                ui.label(bright(&tr.t("sep_cmd")).small());
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.separator.cmd)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    self.mark_settings();
+                }
+                if ui
+                    .checkbox(&mut self.separator.sidecar, bright(&tr.t("sep_sidecar")))
+                    .changed()
+                {
+                    self.sep_stems = None;
+                    self.sep_base = None;
+                    self.sep_key = None;
+                    self.sep_cue_index = None;
+                    self.sep_cue_start = 0.0;
+                    self.sep_cue_end = None;
+                    self.mark_settings();
+                }
+                let env = separate::venv_python()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "python (PATH)".into());
+                ui.label(bright(&tr.tf("sep_env", env)).small());
+                let gpu = match self.sep_gpu {
+                    Some(true) => tr.t("sep_gpu_on"),
+                    Some(false) => tr.t("sep_gpu_off"),
+                    None => tr.t("sep_gpu_check"),
+                };
+                ui.label(bright(&gpu).small());
             },
         );
     }

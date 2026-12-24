@@ -504,8 +504,27 @@ pub(crate) fn hidden(#[allow(unused_mut)] mut cmd: Command) -> Command {
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
+        // Piped Python stdout on a Chinese Windows install is GBK unless UTF-8
+        // mode is on. The player always reads child output as UTF-8.
+        cmd.env("PYTHONUTF8", "1");
+        cmd.env("PYTHONIOENCODING", "utf-8");
     }
     cmd
+}
+
+/// Decode text that a child process wrote to a pipe. Prefer UTF-8; on Windows
+/// fall back to GBK so a path under a Chinese user name still resolves.
+fn decode_python_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    {
+        let (text, _, _) = encoding_rs::GBK.decode(bytes);
+        text.into_owned()
+    }
+    #[cfg(not(windows))]
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 struct PythonCandidate {
@@ -526,6 +545,32 @@ fn python_candidates() -> Vec<PythonCandidate> {
         const PY_PREFIX: [&[&str]; 4] = [&["-3.13"], &["-3.12"], &["-3.11"], &["-3.10"]];
         for prefix in PY_PREFIX {
             push(PathBuf::from("py"), prefix);
+        }
+        // GUI processes often miss `python` on PATH. The per-user installer
+        // still puts CPython under LocalAppData, including non-ASCII profiles.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            for minor in MINORS {
+                push(
+                    local
+                        .join("Programs")
+                        .join("Python")
+                        .join(format!("Python3{minor}"))
+                        .join("python.exe"),
+                    &[],
+                );
+            }
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            let program_files = PathBuf::from(program_files);
+            for minor in MINORS {
+                push(
+                    program_files
+                        .join(format!("Python3{minor}"))
+                        .join("python.exe"),
+                    &[],
+                );
+            }
         }
         for minor in MINORS {
             push(PathBuf::from(format!("python3.{minor}")), &[]);
@@ -568,13 +613,15 @@ fn resolve_supported_python(program: &Path, prefix: &[&str]) -> Option<PathBuf> 
     let mut cmd = hidden(Command::new(program));
     cmd.args(prefix).args([
         "-c",
-        "import sys,venv; v=sys.version_info; ok=(3,10)<=(v.major,v.minor)<=(3,13); sys.stdout.write(sys.executable if ok else ''); sys.exit(0 if ok else 1)",
+        // Write the executable path as UTF-8 bytes so a GBK console code page
+        // cannot corrupt a non-ASCII user name before the player reads it.
+        "import sys,venv; v=sys.version_info; ok=(3,10)<=(v.major,v.minor)<=(3,13); sys.stdout.buffer.write(sys.executable.encode('utf-8') if ok else b''); sys.exit(0 if ok else 1)",
     ]);
     let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let path = decode_python_output(&output.stdout).trim().to_string();
     if path.is_empty() {
         return None;
     }
@@ -763,7 +810,7 @@ fn pump_lines<R: Read, E>(mut reader: R, tx: Sender<E>, line: fn(String) -> E) {
             Ok(n) => {
                 for &b in &buf[..n] {
                     if b == b'\r' || b == b'\n' {
-                        let text = String::from_utf8_lossy(&pending).trim().to_string();
+                        let text = decode_python_output(&pending).trim().to_string();
                         if !text.is_empty() {
                             let _ = tx.send(line(text));
                         }
@@ -1533,7 +1580,7 @@ fn pump<R: Read>(mut reader: R, tx: Sender<SepEvent>, log: Option<Arc<Mutex<fs::
 }
 
 fn emit_line(pending: &[u8], tx: &Sender<SepEvent>, log: &Option<Arc<Mutex<fs::File>>>) {
-    let text = String::from_utf8_lossy(pending).trim().to_string();
+    let text = decode_python_output(pending).trim().to_string();
     if text.is_empty() {
         return;
     }
@@ -2046,6 +2093,17 @@ mod tests {
     }
 
     #[test]
+    fn python_stdout_path_decodes_utf8_and_windows_gbk() {
+        let path = r"C:\Users\陈玉东\AppData\Local\Programs\Python\Python311\python.exe";
+        assert_eq!(super::decode_python_output(path.as_bytes()), path);
+        #[cfg(windows)]
+        {
+            let (gbk, _, _) = encoding_rs::GBK.encode(path);
+            assert_eq!(super::decode_python_output(&gbk), path);
+        }
+    }
+
+    #[test]
     fn the_chosen_python_can_install_the_pinned_pytorch() {
         assert!(!super::python_supported(Path::new(
             "no-such-python-for-test"
@@ -2066,7 +2124,7 @@ mod tests {
             ])
             .output()
             .expect("python version");
-        let version = String::from_utf8_lossy(&output.stdout);
+        let version = decode_python_output(&output.stdout);
         let version = version.trim();
         assert!(
             matches!(version, "3.10" | "3.11" | "3.12" | "3.13"),

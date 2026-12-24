@@ -209,6 +209,7 @@ pub fn load(path: &Path) -> Result<Option<AlignFile>, String> {
         return Err(format!("unsupported align version {}", align.version));
     }
     repair_collapsed_syllables(&mut align.syllables);
+    drop_credit_syllables(&mut align.syllables);
     Ok(Some(align))
 }
 
@@ -395,6 +396,7 @@ pub fn parse_textgrid(text: &str) -> Result<AlignFile, String> {
     }
     assign_lines(&mut syllables, line_tier);
     repair_collapsed_syllables(&mut syllables);
+    drop_credit_syllables(&mut syllables);
     Ok(AlignFile {
         version: ALIGN_VERSION,
         source_stem: "vocals".into(),
@@ -866,8 +868,125 @@ const EN_CREDIT_HEADS: &[&str] = &[
     "vocals",
 ];
 
+/// Longest roles first, so 制作人 is not read as 制作.
+const ZH_CREDIT_ROLES: &[&str] = &[
+    "制作统筹",
+    "制作人",
+    "录音室",
+    "电贝斯",
+    "发行人",
+    "出品人",
+    "作词",
+    "作曲",
+    "编曲",
+    "演唱",
+    "歌手",
+    "专辑",
+    "监制",
+    "出品",
+    "录音",
+    "混音",
+    "母带",
+    "合声",
+    "和声",
+    "和音",
+    "伴唱",
+    "配器",
+    "统筹",
+    "混缩",
+    "后期",
+    "企划",
+    "唢呐",
+    "贝斯",
+    "吉他",
+    "钢琴",
+    "弦乐",
+    "鼓手",
+    "发行",
+    "演奏",
+    "制作",
+    "词",
+    "曲",
+];
+
+fn role_rest_is_credit(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    let Some(next) = rest.chars().next() else {
+        return true;
+    };
+    next == ':' || next == '：' || next.is_ascii_alphabetic()
+}
+
+/// Bilingual or Chinese credit lines, including truncated alignment text
+/// such as "词Ly" or "发行人Pub".
+fn is_zh_credit_line(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let upper = text.to_ascii_uppercase();
+    for tag in ["OP", "SP", "ISRC"] {
+        if let Some(rest) = upper.strip_prefix(tag) {
+            let next = rest.chars().next();
+            let token = next.is_none_or(|ch| !ch.is_ascii_alphabetic());
+            if token && (text.chars().count() <= 16 || text.contains(':') || text.contains('：')) {
+                return true;
+            }
+        }
+    }
+    ZH_CREDIT_ROLES
+        .iter()
+        .any(|role| text.strip_prefix(role).is_some_and(role_rest_is_credit))
+}
+
+fn is_title_line(text: &str) -> bool {
+    let text = text.trim();
+    [" - ", " – ", " — "].iter().any(|sep| {
+        text.split_once(sep)
+            .is_some_and(|(left, right)| !left.trim().is_empty() && !right.trim().is_empty())
+    })
+}
+
+/// Drop leading title and credit lines, and credit lines anywhere else.
+/// Those lines are not sung. Leaving them in takes time from the first lyric
+/// and piles the glyphs on top of each other under the staff.
+pub fn drop_credit_syllables(syllables: &mut Vec<AlignedSyllable>) {
+    if syllables.is_empty() {
+        return;
+    }
+    let mut order = Vec::new();
+    let mut lines = std::collections::HashMap::<usize, String>::new();
+    for syllable in syllables.iter() {
+        if !lines.contains_key(&syllable.line_idx) {
+            order.push(syllable.line_idx);
+        }
+        lines
+            .entry(syllable.line_idx)
+            .or_default()
+            .push_str(syllable.text.trim());
+    }
+    let mut drop = std::collections::HashSet::new();
+    let mut seen_sung = false;
+    for line_idx in order {
+        let text = lines.get(&line_idx).map(String::as_str).unwrap_or("");
+        let credit = is_credit_line(text);
+        if credit || (!seen_sung && is_title_line(text)) {
+            drop.insert(line_idx);
+            continue;
+        }
+        seen_sung = true;
+    }
+    if drop.is_empty() {
+        return;
+    }
+    syllables.retain(|syllable| !drop.contains(&syllable.line_idx));
+}
+
 /// True when a lyric line is a credit rather than something that is sung.
 fn is_credit_line(text: &str) -> bool {
+    if is_zh_credit_line(text) {
+        return true;
+    }
     let lower = text.trim().to_lowercase();
     let head: String = lower
         .chars()
@@ -920,7 +1039,7 @@ pub fn lyrics_need_english(path: &Path) -> bool {
             };
             rest = rest[end + 1..].trim_start();
         }
-        if is_credit_line(rest) {
+        if is_credit_line(rest) || is_title_line(rest) {
             return false;
         }
         let has_latin = rest.chars().any(|ch| ch.is_ascii_alphabetic());
@@ -1729,6 +1848,75 @@ item []:
         ] {
             assert!(!is_credit_line(text), "{text} should be sung");
         }
+        for text in [
+            "词Lyrics by：刀郎",
+            "曲Composed by：刀郎",
+            "编曲Music Arranged by：刀郎",
+            "制作人Producer：刀郎",
+            "制作统筹Musical Co-ordination：张旖旎Judy",
+            "录音Recorded by：刀郎",
+            "混音Mixed by：刀郎",
+            "母带Mastered by：刀郎",
+            "唢呐Suona：郑福兵",
+            "电贝斯Bass：李军",
+            "合声Backing Vocal：刀郎",
+            "录音室Recording Studio：Soundquake Studio",
+            "OP：刀郎",
+            "SP：旭润音乐",
+            "发行人Publisher：赵旭",
+            "作词：刀郎",
+            "词Ly",
+            "发行人Pub",
+            "OP刀",
+            "SP旭润",
+        ] {
+            assert!(is_credit_line(text), "{text} should be a credit");
+        }
+        for text in ["罗刹国向东两万六千里", "曲终人散", "词不达意", "合声响起"]
+        {
+            assert!(!is_credit_line(text), "{text} should be sung");
+        }
+    }
+
+    #[test]
+    fn leading_credits_are_dropped_before_the_first_lyric() {
+        let mut syllables = vec![
+            AlignedSyllable {
+                line_idx: 0,
+                text: "词Ly".into(),
+                start_secs: 0.63,
+                end_secs: 1.77,
+                ..AlignedSyllable::default()
+            },
+            AlignedSyllable {
+                line_idx: 1,
+                text: "发行人Pub".into(),
+                start_secs: 14.29,
+                end_secs: 14.67,
+                ..AlignedSyllable::default()
+            },
+            AlignedSyllable {
+                line_idx: 2,
+                text: "罗".into(),
+                start_secs: 14.67,
+                end_secs: 15.10,
+                ..AlignedSyllable::default()
+            },
+            AlignedSyllable {
+                line_idx: 2,
+                text: "刹".into(),
+                start_secs: 15.10,
+                end_secs: 15.40,
+                ..AlignedSyllable::default()
+            },
+        ];
+        drop_credit_syllables(&mut syllables);
+        let kept: String = syllables
+            .iter()
+            .map(|syllable| syllable.text.as_str())
+            .collect();
+        assert_eq!(kept, "罗刹");
+        assert_eq!(syllables[0].start_secs, 14.67);
     }
 
     #[test]

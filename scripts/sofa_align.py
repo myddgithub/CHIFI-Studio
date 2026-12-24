@@ -26,6 +26,46 @@ LATIN = re.compile(r"[A-Za-z]")
 EN_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 INVISIBLE = dict.fromkeys(map(ord, "\ufeff\u200b\u200c\u200d\u2060\u00a0"), None)
 CREDIT = re.compile(r"^(作词|作曲|词|曲|编曲|演唱|歌手|专辑|制作人|制作|监制|出品)[:：]")
+# Longest roles first, so 制作人 is not read as 制作. Matches src/align.rs.
+ZH_CREDIT_ROLES = (
+    "制作统筹",
+    "制作人",
+    "录音室",
+    "电贝斯",
+    "发行人",
+    "出品人",
+    "作词",
+    "作曲",
+    "编曲",
+    "演唱",
+    "歌手",
+    "专辑",
+    "监制",
+    "出品",
+    "录音",
+    "混音",
+    "母带",
+    "合声",
+    "和声",
+    "和音",
+    "伴唱",
+    "配器",
+    "统筹",
+    "混缩",
+    "后期",
+    "企划",
+    "唢呐",
+    "贝斯",
+    "吉他",
+    "钢琴",
+    "弦乐",
+    "鼓手",
+    "发行",
+    "演奏",
+    "制作",
+    "词",
+    "曲",
+)
 EN_CREDIT_HEADS = {
     "lyric",
     "lyrics",
@@ -112,8 +152,35 @@ def clean_lyric_body(text: str) -> str:
     return text
 
 
+def role_rest_is_credit(rest: str) -> bool:
+    rest = rest.lstrip(" \t")
+    if not rest:
+        return True
+    return rest[0] in ":：" or rest[0].isascii() and rest[0].isalpha()
+
+
+def is_zh_credit_line(text: str) -> bool:
+    """Chinese or bilingual credits, including 词Lyrics by：刀郎. Matches src/align.rs."""
+    text = text.strip()
+    if not text:
+        return False
+    upper = text.upper()
+    for tag in ("OP", "SP", "ISRC"):
+        if upper.startswith(tag):
+            rest = text[len(tag) :]
+            token = (not rest) or (not rest[0].isascii()) or (not rest[0].isalpha())
+            if token and (len(text) <= 16 or ":" in text or "：" in text):
+                return True
+    return any(
+        text.startswith(role) and role_rest_is_credit(text[len(role) :])
+        for role in ZH_CREDIT_ROLES
+    )
+
+
 def is_credit_line(text: str) -> bool:
     """Credit lines such as "Written by ..." or "Lyrics: ...". Matches src/align.rs."""
+    if is_zh_credit_line(text):
+        return True
     lower = text.strip().lower()
     head = re.match(r"[a-z]+", lower)
     if head is None or head.group(0) not in EN_CREDIT_HEADS:

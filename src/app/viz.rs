@@ -703,8 +703,8 @@ pub(super) fn staff_clef_inset(
         StaffClef::Treble => (30, 38),
         StaffClef::Bass => (18, 26),
     };
-    let above = (ledger_above as i32).clamp(0, 4);
-    let below = (ledger_below as i32).clamp(0, 4);
+    let above = (ledger_above as i32).clamp(0, 5);
+    let below = (ledger_below as i32).clamp(0, 5);
     let step_lo = (main_lo - below * 2) as f32 - 0.8;
     let step_hi = (main_hi + above * 2) as f32 + 0.8;
     let plot_h = (rect.height() - 2.0).max(1.0);
@@ -835,8 +835,8 @@ pub(super) fn draw_staff_band(
         StaffClef::Treble => (30, 38), // E4–F5
         StaffClef::Bass => (18, 26),   // G2–A3
     };
-    let above = (ledger_above as i32).clamp(0, 4);
-    let below = (ledger_below as i32).clamp(0, 4);
+    let above = (ledger_above as i32).clamp(0, 5);
+    let below = (ledger_below as i32).clamp(0, 5);
     let step_lo = (main_lo - below * 2) as f32 - 0.8;
     let step_hi = (main_hi + above * 2) as f32 + 0.8;
     let y_for_step =

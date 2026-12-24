@@ -121,9 +121,9 @@ pub struct StaffExport {
     /// Row height as a percent of the new default. 100 is one quarter of the
     /// previous row; 400 restores that previous height.
     pub row_height: u16,
-    /// Dashed lines above the five solid staff lines, 0–4.
+    /// Dashed lines above the five solid staff lines, 0–5.
     pub ledger_above: u8,
-    /// Dashed lines below the five solid staff lines, 0–4.
+    /// Dashed lines below the five solid staff lines, 0–5.
     pub ledger_below: u8,
     /// Note-name and solfège size in the exported SVG.
     pub font_size: f32,
@@ -701,8 +701,8 @@ fn render_page(
 
     let bass = staff_clef_bass(staff_min_hz, staff_max_hz);
     let (main_lo, main_hi) = if bass { (18, 26) } else { (30, 38) };
-    let above = (opts.ledger_above as i32).clamp(0, 4);
-    let below = (opts.ledger_below as i32).clamp(0, 4);
+    let above = (opts.ledger_above as i32).clamp(0, 5);
+    let below = (opts.ledger_below as i32).clamp(0, 5);
     let step_lo = (main_lo - below * 2) as f32 - 0.8;
     let step_hi = (main_hi + above * 2) as f32 + 0.8;
     let y_for_step =

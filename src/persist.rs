@@ -135,10 +135,10 @@ pub struct AppState {
     /// Older combined ledger count. Used when the split fields are absent.
     #[serde(default = "default_staff_ledger")]
     pub staff_ledger: u8,
-    /// Dashed lines above the five solid staff lines, 0–4.
+    /// Dashed lines above the five solid staff lines, 0–5.
     #[serde(default)]
     pub staff_ledger_above: Option<u8>,
-    /// Dashed lines below the five solid staff lines, 0–4.
+    /// Dashed lines below the five solid staff lines, 0–5.
     #[serde(default)]
     pub staff_ledger_below: Option<u8>,
     /// Vocal separation command template and model. Missing in old libraries.

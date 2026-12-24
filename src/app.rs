@@ -374,9 +374,9 @@ pub struct HiFiApp {
     score_export_time_font: Option<f32>,
     /// Lyric font size on the exported staff. None keeps the default of 11.
     score_export_lyric_font: Option<f32>,
-    /// Dashed ledger lines above the five solid staff lines, 0–4.
+    /// Dashed ledger lines above the five solid staff lines, 0–5.
     staff_ledger_above: u8,
-    /// Dashed ledger lines below the five solid staff lines, 0–4.
+    /// Dashed ledger lines below the five solid staff lines, 0–5.
     staff_ledger_below: u8,
     /// Draw aligned lyrics under the staff.
     staff_lyrics: bool,
@@ -742,17 +742,17 @@ impl HiFiApp {
             .as_ref()
             .map(|s| s.staff_ledger)
             .unwrap_or(2)
-            .clamp(0, 4);
+            .clamp(0, 5);
         let staff_ledger_above = saved
             .as_ref()
             .and_then(|s| s.staff_ledger_above)
             .unwrap_or(staff_ledger)
-            .clamp(0, 4);
+            .clamp(0, 5);
         let staff_ledger_below = saved
             .as_ref()
             .and_then(|s| s.staff_ledger_below)
             .unwrap_or(staff_ledger)
-            .clamp(0, 4);
+            .clamp(0, 5);
         let staff_lyrics = saved.as_ref().map(|s| s.staff_lyrics).unwrap_or(true);
         let staff_pinyin_tone = saved.as_ref().map(|s| s.staff_pinyin_tone).unwrap_or(false);
         let mut aligner = saved
@@ -7230,20 +7230,11 @@ impl HiFiApp {
     }
 
     fn draw_sep_panel(&mut self, ui: &mut egui::Ui) {
-        let tr = self.tr();
-        let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
         compact_panel_style(ui);
         egui::ScrollArea::vertical().show(ui, |ui| {
             compact_panel_style(ui);
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
-                bright(&tr.t("sep_section"))
-                    .strong()
-                    .size(theme::palette().heading_pt),
-            )
-            .on_hover_text(tr.t("sep_hint"));
-            ui.add_space(2.0);
             self.draw_sep_body(ui);
         });
     }
