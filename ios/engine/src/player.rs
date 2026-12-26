@@ -5,10 +5,11 @@ use crate::dsp::{DspChain, DspSettings};
 use crate::library::LibraryTrack;
 use crate::lyrics::{parse_lrc, sidecar_names, LyricLine};
 use crate::output::Output;
-use crate::smb::{Nas, NasConfig};
+use crate::smb::{same_endpoint, Nas, NasConfig};
 use crate::source::{LocalFile, SmbFile};
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -16,6 +17,9 @@ use std::time::Duration;
 
 pub struct Player {
     nas: Option<Arc<Nas>>,
+    sessions: Mutex<HashMap<String, Arc<Nas>>>,
+    credentials: Mutex<Vec<NasConfig>>,
+    active_login: Option<NasConfig>,
     library: Vec<LibraryTrack>,
     queue: Vec<usize>,
     queue_pos: usize,
@@ -30,6 +34,13 @@ pub struct Player {
     current_duration: f64,
     manual_output: bool,
     lyrics_cache: Mutex<(String, Vec<LyricLine>)>,
+    shuffle: bool,
+    /// 0 = stop at the end, 1 = repeat the queue, 2 = repeat one track.
+    repeat: u8,
+    shuffle_state: u64,
+    cover_cache: Mutex<Option<(String, String)>>,
+    folder_cache: Mutex<Option<(String, Vec<crate::smb::DirItem>)>>,
+    sleep_end_track: bool,
 }
 
 pub struct Shared {
@@ -49,6 +60,8 @@ pub struct Status {
     pub artist: String,
     pub album: String,
     pub path: String,
+    pub host: String,
+    pub share: String,
     pub position_secs: f64,
     pub duration_secs: f64,
     pub output_rate: u32,
@@ -61,6 +74,9 @@ impl Player {
     pub fn new() -> Self {
         Self {
             nas: None,
+            sessions: Mutex::new(HashMap::new()),
+            credentials: Mutex::new(Vec::new()),
+            active_login: None,
             library: Vec::new(),
             queue: Vec::new(),
             queue_pos: 0,
@@ -83,6 +99,12 @@ impl Player {
             current_duration: 0.0,
             manual_output: false,
             lyrics_cache: Mutex::new((String::new(), Vec::new())),
+            shuffle: false,
+            repeat: 1,
+            shuffle_state: 0x9E37_79B9_7F4A_7C15,
+            cover_cache: Mutex::new(None),
+            folder_cache: Mutex::new(None),
+            sleep_end_track: false,
         }
     }
 
@@ -92,11 +114,176 @@ impl Player {
         self.output_rate = if rate == 0 { 48_000 } else { rate };
     }
 
+    pub fn remember_source(&mut self, mut cfg: NasConfig) {
+        if cfg.password.is_empty() {
+            if let Some(password) = self.password_for(&cfg.host, &cfg.username) {
+                cfg.password = password;
+            }
+        }
+        let mut credentials = self.credentials.lock();
+        if let Some(slot) = credentials.iter_mut().find(|item| {
+            same_endpoint(&item.host, &item.share, &cfg.host, &cfg.share)
+                && item.username.trim().eq_ignore_ascii_case(cfg.username.trim())
+        }) {
+            if !cfg.password.is_empty() {
+                slot.password = cfg.password;
+            }
+            slot.root = cfg.root;
+            slot.username = cfg.username;
+            slot.host = cfg.host;
+            slot.share = cfg.share;
+        } else {
+            credentials.push(cfg);
+        }
+    }
+
+    fn password_for(&self, host: &str, username: &str) -> Option<String> {
+        if let Some(login) = &self.active_login {
+            if login.host.trim().eq_ignore_ascii_case(host.trim())
+                && login.username.trim().eq_ignore_ascii_case(username.trim())
+                && !login.password.is_empty()
+            {
+                return Some(login.password.clone());
+            }
+        }
+        self.credentials.lock().iter().find_map(|cfg| {
+            if cfg.host.trim().eq_ignore_ascii_case(host.trim())
+                && cfg.username.trim().eq_ignore_ascii_case(username.trim())
+                && !cfg.password.is_empty()
+            {
+                Some(cfg.password.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn connect(&mut self, cfg: NasConfig) -> Result<()> {
-        let nas = Nas::connect(&cfg)?;
-        self.nas = Some(Arc::new(nas));
+        self.remember_source(cfg.clone());
+        let cfg = self
+            .credentials
+            .lock()
+            .iter()
+            .find(|item| {
+                same_endpoint(&item.host, &item.share, &cfg.host, &cfg.share)
+                    && item.username.trim().eq_ignore_ascii_case(cfg.username.trim())
+            })
+            .cloned()
+            .unwrap_or(cfg);
+        let nas = Arc::new(Nas::connect(&cfg)?);
+        self.sessions.lock().insert(nas.source_key(), Arc::clone(&nas));
+        self.active_login = Some(cfg);
+        self.nas = Some(nas);
+        self.bind_unsourced_tracks();
         self.status = "已连接".into();
         Ok(())
+    }
+
+    fn filled_credentials(&self) -> Vec<NasConfig> {
+        let mut credentials = self.credentials.lock().clone();
+        for cfg in &mut credentials {
+            if cfg.password.is_empty() {
+                if let Some(password) = self.password_for(&cfg.host, &cfg.username) {
+                    cfg.password = password;
+                }
+            }
+        }
+        credentials
+    }
+
+    fn session_for(&self, cfg: &NasConfig) -> Result<Arc<Nas>> {
+        if let Some(nas) = self.nas.as_ref() {
+            if same_endpoint(nas.host(), nas.share_name(), &cfg.host, &cfg.share) {
+                return Ok(Arc::clone(nas));
+            }
+        }
+        if let Some(nas) = self.sessions.lock().values().find(|nas| {
+            same_endpoint(nas.host(), nas.share_name(), &cfg.host, &cfg.share)
+        }).cloned() {
+            return Ok(nas);
+        }
+        let mut cfg = cfg.clone();
+        if cfg.password.is_empty() {
+            if let Some(password) = self.password_for(&cfg.host, &cfg.username) {
+                cfg.password = password;
+            }
+        }
+        let nas = Arc::new(Nas::connect(&cfg)?);
+        self.sessions
+            .lock()
+            .insert(nas.source_key(), Arc::clone(&nas));
+        Ok(nas)
+    }
+
+    fn bind_unsourced_tracks(&mut self) {
+        if !self
+            .library
+            .iter()
+            .any(|track| track.host.is_empty() || track.share.is_empty())
+        {
+            return;
+        }
+        let mut roots = Vec::new();
+        for cfg in self.filled_credentials() {
+            let Ok(nas) = self.session_for(&cfg) else {
+                continue;
+            };
+            let Ok(items) = nas.list_share("") else {
+                continue;
+            };
+            roots.push((
+                nas.host().to_string(),
+                nas.share_name().to_string(),
+                items.into_iter().map(|item| item.name).collect::<Vec<_>>(),
+            ));
+        }
+        if roots.is_empty() {
+            return;
+        }
+        for track in &mut self.library {
+            if track.host.is_empty() || track.share.is_empty() {
+                if let Some((host, share)) = crate::library::unique_share_for_path(&track.path, &roots)
+                {
+                    track.host = host;
+                    track.share = share;
+                }
+            }
+        }
+    }
+
+    pub fn stamp_tracks(&self, tracks: &mut [LibraryTrack]) {
+        if let Some(nas) = self.nas.as_ref() {
+            crate::library::stamp_source(tracks, nas);
+        }
+    }
+
+    fn nas_for_track(&self, track: &LibraryTrack) -> Result<Arc<Nas>> {
+        if track.host.is_empty() || track.share.is_empty() {
+            return self
+                .nas
+                .clone()
+                .ok_or_else(|| anyhow!("尚未连接 NAS"));
+        }
+        if let Some(nas) = self.nas.as_ref() {
+            if same_endpoint(nas.host(), nas.share_name(), &track.host, &track.share) {
+                return Ok(Arc::clone(nas));
+            }
+        }
+        if let Some(nas) = self
+            .sessions
+            .lock()
+            .values()
+            .find(|nas| same_endpoint(nas.host(), nas.share_name(), &track.host, &track.share))
+            .cloned()
+        {
+            return Ok(nas);
+        }
+        let cfg = self
+            .filled_credentials()
+            .into_iter()
+            .find(|cfg| same_endpoint(&cfg.host, &cfg.share, &track.host, &track.share))
+            .ok_or_else(|| anyhow!("还没有登录 {} / {}", track.host, track.share))?;
+        self.session_for(&cfg)
     }
 
     pub fn list_json(&self, path: &str) -> Result<String> {
@@ -104,16 +291,302 @@ impl Player {
         Ok(serde_json::to_string(&nas.list(path)?)?)
     }
 
+    pub fn nas(&self) -> Option<Arc<Nas>> {
+        self.nas.clone()
+    }
+
+    pub fn merge_library(&mut self, tracks: Vec<LibraryTrack>) -> usize {
+        let current = self.current_track().ok().map(|track| {
+            (
+                track.host.clone(),
+                track.share.clone(),
+                track.path.clone(),
+                track.track_id.clone(),
+                track.cue_start,
+            )
+        });
+        let added = crate::library::merge_tracks(&mut self.library, tracks);
+        self.queue = (0..self.library.len()).collect();
+        if let Some((host, share, path, track_id, cue_start)) = current {
+            if let Some(index) = self.library.iter().position(|track| {
+                track.host == host
+                    && track.share == share
+                    && track.path == path
+                    && track.track_id == track_id
+                    && track.cue_start == cue_start
+            }) {
+                self.queue_pos = index;
+            }
+        } else {
+            self.queue_pos = 0;
+        }
+        self.status = format!("{} 首", self.library.len());
+        added
+    }
+
     pub fn scan(&mut self, folder: &str) -> Result<String> {
         let nas = self.nas.as_ref().ok_or_else(|| anyhow!("尚未连接 NAS"))?;
-        self.library = crate::library::scan(nas, folder)?;
-        self.queue = (0..self.library.len()).collect();
-        self.status = format!("{} 首", self.library.len());
+        let progress = crate::library::ScanProgress::default();
+        let mut tracks = crate::library::scan(nas, folder, &progress)?;
+        crate::library::stamp_source(&mut tracks, nas);
+        self.merge_library(tracks);
         Ok(serde_json::to_string(&self.library)?)
     }
 
     pub fn library_json(&self) -> String {
         serde_json::to_string(&self.library).unwrap_or_else(|_| "[]".into())
+    }
+
+    pub fn restore_library(&mut self, json: &str) -> Result<()> {
+        let tracks: Vec<LibraryTrack> = serde_json::from_str(json)?;
+        self.library = tracks;
+        self.queue = (0..self.library.len()).collect();
+        self.queue_pos = 0;
+        *self.cover_cache.lock() = None;
+        *self.folder_cache.lock() = None;
+        *self.lyrics_cache.lock() = (String::new(), Vec::new());
+        Ok(())
+    }
+
+    pub fn queue_json(&self) -> String {
+        serde_json::to_string(&self.queue).unwrap_or_else(|_| "[]".into())
+    }
+
+    pub fn queue_play_next(&mut self, index: usize) -> Result<()> {
+        if index >= self.library.len() {
+            return Err(anyhow!("没有这首"));
+        }
+        if self.queue.is_empty() {
+            self.queue.push(index);
+            self.queue_pos = 0;
+            return Ok(());
+        }
+        let insert_at = (self.queue_pos + 1).min(self.queue.len());
+        self.queue.insert(insert_at, index);
+        Ok(())
+    }
+
+    pub fn queue_append(&mut self, index: usize) -> Result<()> {
+        if index >= self.library.len() {
+            return Err(anyhow!("没有这首"));
+        }
+        self.queue.push(index);
+        Ok(())
+    }
+
+    pub fn queue_remove(&mut self, pos: usize) -> Result<()> {
+        if pos >= self.queue.len() {
+            return Err(anyhow!("队列里没有这首"));
+        }
+        let removing_current = pos == self.queue_pos;
+        self.queue.remove(pos);
+        if self.queue.is_empty() {
+            self.queue_pos = 0;
+            self.stop();
+            return Ok(());
+        }
+        if pos < self.queue_pos {
+            self.queue_pos -= 1;
+        } else if removing_current {
+            if self.queue_pos >= self.queue.len() {
+                self.queue_pos = self.queue.len() - 1;
+            }
+            self.start_current()?;
+        }
+        Ok(())
+    }
+
+    pub fn queue_clear(&mut self) {
+        self.queue.clear();
+        self.queue_pos = 0;
+        self.stop();
+    }
+
+    pub fn remove_tracks(&mut self, indexes: &[usize]) -> String {
+        let mut drop: Vec<usize> = indexes
+            .iter()
+            .copied()
+            .filter(|index| *index < self.library.len())
+            .collect();
+        drop.sort_unstable();
+        drop.dedup();
+        if drop.is_empty() {
+            return self.library_json();
+        }
+        let current = self.current_track().ok().map(|track| {
+            (
+                track.host.clone(),
+                track.share.clone(),
+                track.path.clone(),
+                track.track_id.clone(),
+                track.cue_start,
+            )
+        });
+        for index in drop.iter().rev() {
+            self.library.remove(*index);
+        }
+        self.queue = self
+            .queue
+            .iter()
+            .filter_map(|index| {
+                if drop.binary_search(index).is_ok() {
+                    None
+                } else {
+                    Some(index - drop.iter().filter(|removed| *removed < index).count())
+                }
+            })
+            .collect();
+        if let Some((host, share, path, track_id, cue_start)) = current {
+            if let Some(index) = self.library.iter().position(|track| {
+                track.host == host
+                    && track.share == share
+                    && track.path == path
+                    && track.track_id == track_id
+                    && track.cue_start == cue_start
+            }) {
+                if let Some(pos) = self.queue.iter().position(|item| *item == index) {
+                    self.queue_pos = pos;
+                } else {
+                    self.queue_pos = 0;
+                }
+            } else {
+                self.stop();
+                self.queue_pos = 0;
+            }
+        } else {
+            self.queue_pos = 0;
+        }
+        self.library_json()
+    }
+
+    pub fn nas_for_source(&mut self, host: &str, share: &str) -> Result<Arc<Nas>> {
+        if host.trim().is_empty() || share.trim().is_empty() {
+            return self
+                .nas
+                .clone()
+                .ok_or_else(|| anyhow!("尚未连接 NAS"));
+        }
+        let probe = LibraryTrack {
+            host: host.to_string(),
+            share: share.to_string(),
+            path: String::new(),
+            track_id: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            duration_secs: 0.0,
+            cue_start: None,
+            cue_end: None,
+            rg_gain_db: None,
+            rg_peak: None,
+            edited: false,
+        };
+        self.nas_for_track(&probe)
+    }
+
+    pub fn apply_folder_refresh(
+        &mut self,
+        folder: &str,
+        nas: &Nas,
+        mut tracks: Vec<LibraryTrack>,
+        drop_missing: bool,
+    ) -> String {
+        crate::library::stamp_source(&mut tracks, nas);
+        let found: Vec<(String, String, Option<f64>)> = tracks
+            .iter()
+            .map(|track| (track.path.clone(), track.track_id.clone(), track.cue_start))
+            .collect();
+        self.merge_library(tracks);
+        if drop_missing {
+            let host = nas.host().to_string();
+            let share = nas.share_name().to_string();
+            let drop: Vec<usize> = self
+                .library
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| {
+                    same_endpoint(&track.host, &track.share, &host, &share)
+                        && Self::track_in_folder(&track.path, folder)
+                        && !found.iter().any(|(path, track_id, cue_start)| {
+                            path == &track.path
+                                && track_id == &track.track_id
+                                && cue_start == &track.cue_start
+                        })
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if !drop.is_empty() {
+                return self.remove_tracks(&drop);
+            }
+        }
+        self.library_json()
+    }
+
+    pub fn update_tracks_meta(
+        &mut self,
+        indexes: &[usize],
+        title: &str,
+        artist: &str,
+        album: &str,
+    ) -> String {
+        let title = title.trim();
+        let artist = artist.trim();
+        let album = album.trim();
+        for index in indexes {
+            let Some(track) = self.library.get_mut(*index) else {
+                continue;
+            };
+            let mut changed = false;
+            if !title.is_empty() && track.title != title {
+                track.title = title.to_string();
+                changed = true;
+            }
+            if !artist.is_empty() && track.artist != artist {
+                track.artist = artist.to_string();
+                changed = true;
+            }
+            if !album.is_empty() && track.album != album {
+                track.album = album.to_string();
+                changed = true;
+            }
+            if changed {
+                track.edited = true;
+            }
+        }
+        self.library_json()
+    }
+
+    pub fn read_text_file(&self, path: &str) -> Result<String> {
+        let nas = self.nas.as_ref().ok_or_else(|| anyhow!("尚未连接 NAS"))?;
+        let bytes = nas
+            .read_all(path)
+            .or_else(|_| nas.read_share(path))?;
+        Ok(decode_playlist_bytes(&bytes))
+    }
+
+    pub fn set_sleep_end_track(&mut self, enabled: bool) {
+        self.sleep_end_track = enabled;
+    }
+
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        self.shuffle = shuffle;
+    }
+
+    pub fn set_repeat(&mut self, mode: u8) {
+        self.repeat = mode.min(2);
+    }
+
+    pub fn play_queue(&mut self, indexes: &[usize], start: usize) -> Result<()> {
+        if indexes.is_empty() || start >= indexes.len() {
+            return Err(anyhow!("没有这首"));
+        }
+        if indexes.iter().any(|index| *index >= self.library.len()) {
+            return Err(anyhow!("曲目不在曲库里"));
+        }
+        self.bind_unsourced_tracks();
+        self.queue = indexes.to_vec();
+        self.queue_pos = start;
+        self.start_current()
     }
 
     pub fn set_dsp(&mut self, settings: DspSettings) {
@@ -176,11 +649,12 @@ impl Player {
         if index >= self.library.len() {
             return Err(anyhow!("没有这首"));
         }
-        self.queue_pos = self
-            .queue
-            .iter()
-            .position(|i| *i == index)
-            .unwrap_or(0);
+        if let Some(pos) = self.queue.iter().position(|i| *i == index) {
+            self.queue_pos = pos;
+        } else {
+            self.queue = (0..self.library.len()).collect();
+            self.queue_pos = index;
+        }
         self.start_current()
     }
 
@@ -208,10 +682,38 @@ impl Player {
     }
 
     pub fn next(&mut self) -> Result<()> {
+        self.advance(false)
+    }
+
+    fn advance(&mut self, from_end: bool) -> Result<()> {
         if self.queue.is_empty() {
             return Ok(());
         }
-        self.queue_pos = (self.queue_pos + 1) % self.queue.len();
+        if from_end && self.sleep_end_track {
+            self.sleep_end_track = false;
+            self.shared.playing.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        if from_end && self.repeat == 2 {
+            return self.start_current();
+        }
+        if from_end && self.repeat == 0 && self.queue_pos + 1 >= self.queue.len() && !self.shuffle {
+            self.shared.playing.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        if self.shuffle && self.queue.len() > 1 {
+            self.shuffle_state = self
+                .shuffle_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1);
+            let mut next = (self.shuffle_state as usize) % self.queue.len();
+            if next == self.queue_pos {
+                next = (next + 1) % self.queue.len();
+            }
+            self.queue_pos = next;
+        } else {
+            self.queue_pos = (self.queue_pos + 1) % self.queue.len();
+        }
         self.start_current()
     }
 
@@ -248,7 +750,7 @@ impl Player {
                 .unwrap_or(0.0)
         };
         let lyric = track
-            .map(|t| current_lyric(&self.cached_lyrics(t), pos))
+            .map(|t| current_lyric(&self.lyrics_if_cached(t), pos))
             .unwrap_or_default();
         Status {
             playing: self.shared.playing.load(Ordering::SeqCst),
@@ -256,6 +758,8 @@ impl Player {
             artist: track.map(|t| t.artist.clone()).unwrap_or_default(),
             album: track.map(|t| t.album.clone()).unwrap_or_default(),
             path: track.map(|t| t.path.clone()).unwrap_or_default(),
+            host: track.map(|t| t.host.clone()).unwrap_or_default(),
+            share: track.map(|t| t.share.clone()).unwrap_or_default(),
             position_secs: pos,
             duration_secs: duration,
             output_rate: self.output_rate,
@@ -281,7 +785,146 @@ impl Player {
             return;
         }
         self.shared.finished.store(false, Ordering::SeqCst);
-        let _ = self.next();
+        let _ = self.advance(true);
+    }
+
+    pub fn cover_base64(&self) -> String {
+        let Ok(track) = self.current_track() else {
+            return String::new();
+        };
+        let parent = track
+            .path
+            .rsplit_once('/')
+            .map(|(folder, _)| folder.to_string())
+            .unwrap_or_default();
+        let cache_key = format!(
+            "{}#{}#{}#{}",
+            track.host, track.share, track.path, track.track_id
+        );
+        {
+            let cache = self.cover_cache.lock();
+            if let Some((cached_parent, encoded)) = cache.as_ref() {
+                if cached_parent == &cache_key {
+                    return encoded.clone();
+                }
+            }
+        }
+        let encoded = self
+            .load_cover(track, &parent)
+            .or_else(|| self.load_embedded_cover(track))
+            .unwrap_or_default();
+        *self.cover_cache.lock() = Some((cache_key, encoded.clone()));
+        encoded
+    }
+
+    fn folder_items(&self, track: &LibraryTrack, parent: &str) -> Vec<crate::smb::DirItem> {
+        let cache_key = format!("{}#{}#{}", track.host, track.share, parent);
+        {
+            let cache = self.folder_cache.lock();
+            if let Some((cached_parent, items)) = cache.as_ref() {
+                if cached_parent == &cache_key {
+                    return items.clone();
+                }
+            }
+        }
+        let Ok(nas) = self.nas_for_track(track) else {
+            return Vec::new();
+        };
+        let listed = if track.host.is_empty() {
+            nas.list(parent)
+        } else {
+            nas.list_share(parent)
+        };
+        let Ok(items) = listed else {
+            return Vec::new();
+        };
+        *self.folder_cache.lock() = Some((cache_key, items.clone()));
+        items
+    }
+
+    fn load_cover(&self, track: &LibraryTrack, parent: &str) -> Option<String> {
+        let nas = self.nas_for_track(track).ok()?;
+        let cover = self.folder_items(track, parent).into_iter().find(|item| {
+            !item.is_dir
+                && matches!(
+                    item.name.to_ascii_lowercase().as_str(),
+                    "cover.jpg" | "cover.png" | "folder.jpg" | "front.jpg"
+                )
+        })?;
+        let bytes = if track.host.is_empty() {
+            nas.read_all(&cover.path).ok()?
+        } else {
+            nas.read_share(&cover.path).ok()?
+        };
+        if bytes.is_empty() || bytes.len() > 6_000_000 {
+            return None;
+        }
+        Some(base64_encode(&bytes))
+    }
+
+    fn load_embedded_cover(&self, track: &LibraryTrack) -> Option<String> {
+        let mut file = self.open_track_file_for_cover(track).ok()?;
+        let tags = crate::decode::read_tags(&mut file, &track.track_id).ok()?;
+        let picture = tags.front_cover()?;
+        let bytes = karbon_audio::tags::load_picture(&mut file, picture).ok()?;
+        if bytes.is_empty() || bytes.len() > 6_000_000 {
+            return None;
+        }
+        Some(base64_encode(&bytes))
+    }
+
+    fn open_track_file_for_cover(&self, track: &LibraryTrack) -> Result<SmbFile> {
+        let nas = self.nas_for_track(track)?;
+        Self::open_on_nas(&nas, track)
+    }
+
+    fn open_on_nas(nas: &Nas, track: &LibraryTrack) -> Result<SmbFile> {
+        let reader = if track.host.is_empty() {
+            nas.open_reader(&track.path)
+                .or_else(|_| nas.open_share_reader(&track.path))?
+        } else {
+            nas.open_share_reader(&track.path)?
+        };
+        Ok(SmbFile::new(reader, nas.runtime().handle().clone()))
+    }
+
+    fn open_track_file(&mut self, track: &LibraryTrack) -> Result<SmbFile> {
+        if let Ok(nas) = self.nas_for_track(track) {
+            if let Ok(file) = Self::open_on_nas(&nas, track) {
+                self.stamp_track_source(track, &nas);
+                return Ok(file);
+            }
+        }
+        let mut last_error = anyhow!("找不到 {}", track.path);
+        for cfg in self.filled_credentials() {
+            let Ok(nas) = self.session_for(&cfg) else {
+                continue;
+            };
+            match nas.open_share_reader(&track.path) {
+                Ok(reader) => {
+                    self.stamp_track_source(track, &nas);
+                    return Ok(SmbFile::new(reader, nas.runtime().handle().clone()));
+                }
+                Err(err) => last_error = err,
+            }
+        }
+        Err(last_error)
+    }
+
+    fn stamp_track_source(&mut self, track: &LibraryTrack, nas: &Nas) {
+        if let Some(item) = self.library.iter_mut().find(|item| {
+            item.path == track.path && item.track_id == track.track_id && item.cue_start == track.cue_start
+        }) {
+            if item.host.is_empty() || item.share.is_empty() {
+                item.host = nas.host().to_string();
+                item.share = nas.share_name().to_string();
+            }
+        }
+    }
+
+    fn track_in_folder(path: &str, folder: &str) -> bool {
+        let folder = folder.trim().trim_matches('/');
+        folder.is_empty() || path == folder || path.starts_with(&format!("{folder}/"))
     }
 
     fn current_track(&self) -> Result<&LibraryTrack> {
@@ -300,31 +943,29 @@ impl Player {
         self.start_track(&track, start)
     }
 
-    fn open_smb(&self, track: &LibraryTrack, target_sr: u32) -> Result<OpenTrack> {
-        let nas = self.nas.clone().ok_or_else(|| anyhow!("尚未连接 NAS"))?;
-        let reader = nas.open_reader(&track.path)?;
-        let file = SmbFile::new(reader, nas.runtime().handle().clone());
+    fn open_smb(&mut self, track: &LibraryTrack, target_sr: u32) -> Result<OpenTrack> {
+        let file = self.open_track_file(track)?;
         open_track(Box::new(file), &track.track_id, target_sr)
     }
 
-    fn start_track(&mut self, track: &LibraryTrack, start_secs: f64) -> Result<()> {
+    fn start_track(&mut self, _track: &LibraryTrack, start_secs: f64) -> Result<()> {
         self.halt_decode();
-        self.refresh_tags(track);
+        self.bind_unsourced_tracks();
         let track = self.current_track()?.clone();
-        let probe = self.open_smb(&track, 0)?;
-        self.source_rate = probe.source_rate;
-        let preferred = if self.follow_source_rate {
-            probe.pcm_rate
-        } else {
-            48_000
-        };
-        drop(probe);
         let actual = if cfg!(target_os = "ios") || self.manual_output {
             if self.output_rate == 0 { 48_000 } else { self.output_rate }
         } else {
+            let probe = self.open_smb(&track, 0)?;
+            let preferred = if self.follow_source_rate {
+                probe.pcm_rate
+            } else {
+                48_000
+            };
+            drop(probe);
             self.output.open(preferred, Arc::clone(&self.shared))?
         };
         let mut opened = self.open_smb(&track, actual)?;
+        self.source_rate = opened.source_rate;
         if start_secs > 0.0 {
             let _ = opened.seek_secs(start_secs)?;
         }
@@ -355,45 +996,55 @@ impl Player {
         self.shared.finished.store(false, Ordering::SeqCst);
         self.shared.playing.store(true, Ordering::SeqCst);
         self.spawn_decode(opened, track.cue_end, start_secs);
-        let _ = self.cached_lyrics(&track);
         self.status = "正在播放".into();
         Ok(())
     }
 
+    pub fn refresh_current_tags(&mut self) {
+        if !self.dsp.replaygain {
+            return;
+        }
+        let Ok(track) = self.current_track().cloned() else {
+            return;
+        };
+        self.refresh_tags(&track);
+        self.apply_track_gain();
+    }
+
     fn refresh_tags(&mut self, track: &LibraryTrack) {
-        let Some(nas) = self.nas.as_ref() else {
+        let Ok(file) = self.open_track_file(track) else {
             return;
         };
-        let Ok(reader) = nas.open_reader(&track.path) else {
-            return;
-        };
-        let file = SmbFile::new(reader, nas.runtime().handle().clone());
         let Ok(tags) = read_tags(file, &track.track_id) else {
             return;
         };
-        let Some(index) = self
-            .library
-            .iter()
-            .position(|item| item.path == track.path && item.track_id == track.track_id)
+        let Some(index) = self.library.iter().position(|item| {
+            item.host == track.host
+                && item.share == track.share
+                && item.path == track.path
+                && item.track_id == track.track_id
+        })
         else {
             return;
         };
         let item = &mut self.library[index];
-        if track.cue_start.is_none() {
-            if let Some(title) = tags.title() {
-                if !title.is_empty() {
-                    item.title = title.to_string();
+        if !item.edited {
+            if track.cue_start.is_none() {
+                if let Some(title) = tags.title() {
+                    if !title.is_empty() {
+                        item.title = title.to_string();
+                    }
                 }
             }
-        }
-        if let Some(artist) = tags.artist() {
-            if !artist.is_empty() {
-                item.artist = artist.to_string();
+            if let Some(artist) = tags.artist() {
+                if !artist.is_empty() {
+                    item.artist = artist.to_string();
+                }
             }
-        }
-        if let Some(album) = tags.album() {
-            if !album.is_empty() {
-                item.album = album.to_string();
+            if let Some(album) = tags.album() {
+                if !album.is_empty() {
+                    item.album = album.to_string();
+                }
             }
         }
         let rg = tags.replay_gain();
@@ -467,8 +1118,25 @@ impl Player {
         thread::sleep(Duration::from_millis(30));
     }
 
+    fn lyrics_key(track: &LibraryTrack) -> String {
+        format!(
+            "{}#{}#{}#{}#{:?}",
+            track.host, track.share, track.path, track.track_id, track.cue_start
+        )
+    }
+
+    fn lyrics_if_cached(&self, track: &LibraryTrack) -> Vec<LyricLine> {
+        let key = Self::lyrics_key(track);
+        let cache = self.lyrics_cache.lock();
+        if cache.0 == key {
+            cache.1.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn cached_lyrics(&self, track: &LibraryTrack) -> Vec<LyricLine> {
-        let key = format!("{}#{}#{:?}", track.path, track.track_id, track.cue_start);
+        let key = Self::lyrics_key(track);
         {
             let cache = self.lyrics_cache.lock();
             if cache.0 == key {
@@ -481,7 +1149,7 @@ impl Player {
     }
 
     fn load_lyrics(&self, track: &LibraryTrack) -> Vec<LyricLine> {
-        let Some(nas) = self.nas.as_ref() else {
+        let Ok(nas) = self.nas_for_track(track) else {
             return Vec::new();
         };
         let parent = track
@@ -490,25 +1158,30 @@ impl Player {
             .map(|(p, _)| p.to_string())
             .unwrap_or_default();
         let name = track.path.rsplit('/').next().unwrap_or(&track.path);
-        for sidecar in sidecar_names(name, &track.track_id) {
-            let path = if parent.is_empty() {
-                sidecar
-            } else {
-                format!("{parent}/{sidecar}")
-            };
-            if let Ok(bytes) = nas.read_all(&path) {
-                let text = String::from_utf8_lossy(&bytes);
-                let mut lines = parse_lrc(&text);
-                if let Some(start) = track.cue_start {
-                    for line in &mut lines {
-                        line.time -= start;
-                    }
-                    lines.retain(|line| line.time >= -0.05);
-                }
-                return lines;
+        let wanted = sidecar_names(name, &track.track_id);
+        let items = self.folder_items(track, &parent);
+        let Some(sidecar) = wanted.iter().find_map(|want| {
+            items.iter().find(|item| !item.is_dir && item.name.eq_ignore_ascii_case(want))
+        }) else {
+            return Vec::new();
+        };
+        let bytes = if track.host.is_empty() {
+            nas.read_all(&sidecar.path)
+        } else {
+            nas.read_share(&sidecar.path)
+        };
+        let Ok(bytes) = bytes else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = parse_lrc(&text);
+        if let Some(start) = track.cue_start {
+            for line in &mut lines {
+                line.time -= start;
             }
+            lines.retain(|line| line.time >= -0.05);
         }
-        Vec::new()
+        lines
     }
 }
 
@@ -550,6 +1223,30 @@ fn cue_duration(start: Option<f64>, end: Option<f64>, file_duration: f64) -> f64
     }
 }
 
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 fn current_lyric(lines: &[LyricLine], pos: f64) -> String {
     lines
         .iter()
@@ -575,4 +1272,12 @@ pub fn decode_local_preview(path: &str, track_id: &str) -> Result<(u32, usize)> 
         }
     }
     Ok((track.sample_rate, frames))
+}
+
+fn decode_playlist_bytes(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }

@@ -16,6 +16,26 @@ pub struct NasConfig {
     pub root: String,
 }
 
+impl NasConfig {
+    pub fn source_key(&self) -> String {
+        source_key(&self.host, &self.share, &self.username)
+    }
+}
+
+pub fn source_key(host: &str, share: &str, username: &str) -> String {
+    format!(
+        "{}\n{}\n{}",
+        host.trim(),
+        share.trim(),
+        username.trim()
+    )
+}
+
+pub fn same_endpoint(left_host: &str, left_share: &str, right_host: &str, right_share: &str) -> bool {
+    left_host.trim().eq_ignore_ascii_case(right_host.trim())
+        && left_share.trim().eq_ignore_ascii_case(right_share.trim())
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct DirItem {
     pub name: String,
@@ -28,6 +48,9 @@ pub struct Nas {
     runtime: Arc<Runtime>,
     client: Arc<Mutex<SmbClient>>,
     share: Arc<Mutex<Tree>>,
+    host: String,
+    share_name: String,
+    username: String,
     root: String,
 }
 
@@ -46,8 +69,8 @@ impl Nas {
         };
         let config = ClientConfig {
             addr,
-            timeout: Duration::from_secs(8),
-            username: user,
+            timeout: Duration::from_secs(45),
+            username: user.clone(),
             password: cfg.password.clone(),
             auto_reconnect: true,
             ..Default::default()
@@ -67,12 +90,35 @@ impl Nas {
             runtime,
             client: Arc::new(Mutex::new(client)),
             share: Arc::new(Mutex::new(share)),
+            host: cfg.host.trim().to_string(),
+            share_name: cfg.share.trim().to_string(),
+            username: user,
             root: normalize(&cfg.root),
         })
     }
 
     pub fn runtime(&self) -> Arc<Runtime> {
         Arc::clone(&self.runtime)
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn share_name(&self) -> &str {
+        &self.share_name
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    pub fn source_key(&self) -> String {
+        source_key(&self.host, &self.share_name, &self.username)
     }
 
     pub fn resolve(&self, path: &str) -> String {
@@ -87,7 +133,17 @@ impl Nas {
     }
 
     pub fn list(&self, path: &str) -> Result<Vec<DirItem>> {
-        let remote = self.resolve(path);
+        self.list_at(&self.resolve(path), path)
+    }
+
+    /// List a path from the share root, ignoring the browse start folder.
+    pub fn list_share(&self, path: &str) -> Result<Vec<DirItem>> {
+        let path = normalize(path);
+        self.list_at(&path, &path)
+    }
+
+    fn list_at(&self, remote: &str, path: &str) -> Result<Vec<DirItem>> {
+        let remote = remote.to_string();
         let client = Arc::clone(&self.client);
         let share = Arc::clone(&self.share);
         let entries = self.runtime.block_on(async move {
@@ -124,7 +180,15 @@ impl Nas {
     }
 
     pub fn read_all(&self, path: &str) -> Result<Vec<u8>> {
-        let remote = self.resolve(path);
+        self.read_remote(&self.resolve(path))
+    }
+
+    pub fn read_share(&self, path: &str) -> Result<Vec<u8>> {
+        self.read_remote(&normalize(path))
+    }
+
+    fn read_remote(&self, remote: &str) -> Result<Vec<u8>> {
+        let remote = remote.to_string();
         let client = Arc::clone(&self.client);
         let share = Arc::clone(&self.share);
         self.runtime.block_on(async move {
@@ -138,7 +202,15 @@ impl Nas {
     }
 
     pub fn open_reader(&self, path: &str) -> Result<FileReader> {
-        let remote = self.resolve(path);
+        self.open_remote(&self.resolve(path))
+    }
+
+    pub fn open_share_reader(&self, path: &str) -> Result<FileReader> {
+        self.open_remote(&normalize(path))
+    }
+
+    fn open_remote(&self, remote: &str) -> Result<FileReader> {
+        let remote = remote.to_string();
         let client = Arc::clone(&self.client);
         let share = Arc::clone(&self.share);
         self.runtime.block_on(async move {
