@@ -1,0 +1,26 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+char *chifi_connect(const char *host, const char *share, const char *user, const char *password, const char *root);
+char *chifi_list(const char *path);
+char *chifi_scan(const char *folder);
+char *chifi_library(void);
+char *chifi_prepare(uint32_t index);
+char *chifi_play(uint32_t index);
+void chifi_pause(void);
+void chifi_resume(void);
+void chifi_stop(void);
+char *chifi_next(void);
+char *chifi_previous(void);
+char *chifi_seek(double secs);
+char *chifi_status(void);
+char *chifi_lyrics(void);
+void chifi_set_volume(float volume);
+void chifi_set_eq(bool enabled, const float *gains);
+void chifi_set_replaygain(bool enabled);
+void chifi_set_follow_source_rate(bool follow);
+uint32_t chifi_ensure_output(uint32_t preferred_rate);
+void chifi_render(float *out, uint32_t frames);
+void chifi_string_free(char *ptr);

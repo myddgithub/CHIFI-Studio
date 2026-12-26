@@ -4,6 +4,7 @@ CHIFI Studio is a desktop HiFi listening and score studio (Rust + egui), version
 
 - Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit. Releases do not include an ASIO build. The repository does not contain the Steinberg ASIO SDK. To use ASIO, obtain the SDK from Steinberg yourself, build locally, and follow Steinberg's ASIO SDK agreement. Local build notes: [ASIO-1bit.md](ASIO-1bit.md).
 - macOS: CoreAudio shared output. DSD is converted to PCM.
+- iPhone: a separate player in `ios/`. It reads the NAS over SMB and does not include 拾韵. Build notes: [ios/README.md](ios/README.md).
 
 The library folder stays `HiFiPlayer` (`%APPDATA%\HiFiPlayer` on Windows, `~/Library/Application Support/HiFiPlayer` on macOS), so an existing CHIFI Player library keeps loading.
 
