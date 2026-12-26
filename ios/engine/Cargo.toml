@@ -1,0 +1,26 @@
+[package]
+name = "chifi_ios_engine"
+version = "0.6.12"
+edition = "2021"
+description = "CHIFI iPhone player engine: SMB library, decode, DSP"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+cpal = "0.18"
+crossbeam-channel = "0.5"
+dsd2pcm = { version = "0.2.1", default-features = false }
+karbon-audio = { version = "0.3.7", default-features = false, features = ["wma"] }
+parking_lot = "0.12"
+rubato = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smb2 = "0.45"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+
+[dev-dependencies]
+tempfile = "3"

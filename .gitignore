@@ -1,4 +1,8 @@
 /target/
+ios/engine/target/
+ios/build/
+ios/CHIFIPlayer/CHIFIPlayer.xcodeproj/
+ios/CHIFIPlayer/*.xcodeproj/
 **/*.rs.bk
 *.pdb
 .DS_Store

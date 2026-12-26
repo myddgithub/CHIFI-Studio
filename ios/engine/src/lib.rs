@@ -1,0 +1,23 @@
+//! CHIFI iPhone player engine.
+
+mod cue;
+mod decode;
+mod dsp;
+mod ffi;
+mod library;
+mod lyrics;
+mod output;
+mod player;
+mod smb;
+mod source;
+
+pub use player::{decode_local_preview, Player};
+
+pub fn render_for_test(out: &mut [f32], shared: &player::Shared) {
+    player::fill(out, shared);
+}
+
+/// Host-side probe helpers. The iPhone app talks to the C ABI instead.
+pub mod smb_probe {
+    pub use crate::smb::NasConfig;
+}
