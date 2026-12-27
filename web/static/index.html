@@ -8,59 +8,83 @@
   <link rel="icon" href="/logo.png">
   <link rel="apple-touch-icon" href="/logo.png">
   <style>
-    :root { color-scheme: dark; --ui:17px; --bg:#1c1e22; --panel:#16181c; --card:#24272d; --line:#3a3e46; --muted:#d2d8e2; --accent:#64a8e6; --coral:#e87568; --text:#ecf0f6; --lyricc:#cfe; --spec:#08141c; --on:#1d3b36; }
+    :root { color-scheme: dark; --ui:17px; --bg:#1c1e22; --panel:#16181c; --card:#24272d; --line:#3a3e46; --muted:#d2d8e2; --accent:#64a8e6; --coral:#e87568; --text:#ecf0f6; --lyricc:#cfe; --spec:#08141c; --on:#1d3b36; --line-soft: color-mix(in srgb, var(--line) 45%, transparent); }
     * { box-sizing: border-box; }
     html, body { height: 100%; }
     html { font-size: var(--ui); }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 1rem; background: var(--bg); color: var(--text); display: flex; flex-direction: column; }
-    header { display: flex; align-items: center; gap: 10px; padding: calc(8px + env(safe-area-inset-top)) 12px 8px; border-bottom: 1px solid var(--line); }
-    header img { width: 28px; height: 28px; border-radius: 7px; }
-    header h1 { margin: 0; font-size: 1.15rem; }
-    #q { flex: 1; margin: 0; }
-    #status { color: var(--muted); font-size: 0.85rem; white-space: nowrap; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 1rem; background: var(--bg); color: var(--text); display: flex; flex-direction: column; -webkit-font-smoothing: antialiased; }
+    header { flex: 0 0 auto; display: flex; align-items: center; gap: 12px; padding: calc(8px + env(safe-area-inset-top)) 16px 8px; border-bottom: 1px solid var(--line); border-bottom-color: var(--line-soft); background: var(--panel); }
+    header img { width: 28px; height: 28px; border-radius: 7px; flex: 0 0 auto; }
+    header h1 { margin: 0; font-size: 1.15rem; letter-spacing: .02em; flex: 0 0 auto; }
+    #q { flex: 1 1 360px; max-width: 520px; margin: 0; }
+    #status { color: var(--muted); font-size: 0.82rem; white-space: nowrap; opacity: .85; margin-left: auto; }
     .langsw { position: relative; display: inline-flex; align-items: center; width: 5.2em; height: 1.8em; margin-left: 2px; padding: 0; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--muted); flex: 0 0 auto; }
     .langsw span { flex: 1; text-align: center; font-size: 0.72rem; line-height: 1.7em; z-index: 1; }
     .langsw i { position: absolute; top: 2px; bottom: 2px; left: 2px; width: calc(50% - 2px); border-radius: 999px; background: var(--on); transition: transform .18s ease; }
     .langsw.en i { transform: translateX(100%); }
     .langsw:not(.en) span:first-child, .langsw.en span:last-child { color: var(--accent); }
-    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 280px 1fr 300px; }
-    aside, .right { min-height: 0; overflow: auto; background: var(--panel); }
-    .center { min-height: 0; overflow: hidden; background: var(--panel); }
-    aside { border-right: 1px solid var(--line); padding: 10px; }
-    .right { border-left: 1px solid var(--line); padding: 10px; }
-    .center { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-    nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 288px minmax(0, 1fr) 336px; background: var(--bg); }
+    aside, .right { min-height: 0; overflow: hidden; background: var(--panel); display: flex; flex-direction: column; }
+    .center { min-height: 0; overflow: hidden; background: var(--panel); display: flex; flex-direction: column; }
+    aside { border-right: 1px solid var(--line); border-right-color: var(--line-soft); padding: 14px 12px 16px; }
+    .right { border-left: 1px solid var(--line); border-left-color: var(--line-soft); padding: 14px 12px 16px; }
+    .center { padding: 22px 28px 18px; gap: 14px; background: radial-gradient(120% 70% at 50% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 65%), var(--panel); }
+    nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; flex: 0 0 auto; }
     body.show-settings aside nav { display: none; }
     button, input, select, textarea { font: inherit; }
-    nav button, .chip, .mini { border: 0; border-radius: 999px; padding: 6px 10px; background: var(--card); color: inherit; font-size: 1rem; }
+    button { cursor: pointer; }
+    nav button, .chip, .mini { border: 0; border-radius: 999px; padding: 6px 10px; background: var(--card); color: var(--muted); font-size: 0.92rem; transition: background .15s, color .15s, border-color .15s; }
+    nav button:hover, .chip:hover, .mini:hover { color: var(--text); }
     nav button.on, .chip.on { background: var(--on); color: var(--accent); }
-    input, select, textarea { width: 100%; padding: 8px 10px; border: 0; border-radius: 10px; background: var(--card); color: inherit; font-size: 1rem; }
+    input, select, textarea { width: 100%; padding: 8px 10px; border: 0; border-radius: 10px; background: var(--card); color: inherit; font-size: max(16px, 0.95rem); }
+    select option { background: var(--panel); color: var(--text); }
     input[type=checkbox], input[type=range], input[type=file] { width: auto; }
-    input[type=range] { width: 100%; }
-    .crumb { color: var(--accent); font-size: 0.85rem; margin: 0 0 8px; word-break: break-all; }
-    button.row, .track { width: 100%; display: flex; justify-content: space-between; gap: 8px; text-align: left; padding: 8px 10px; margin: 0 0 6px; border: 0; border-radius: 10px; background: var(--card); color: inherit; font-size: 1rem; }
-    button.row.on, .track.on { outline: 1px solid var(--accent); }
-    .meta, .hint { color: var(--muted); font-size: 0.85rem; }
-    .badge { color: var(--coral); font-size: 0.85rem; white-space: nowrap; }
-    #hero { display: flex; gap: 16px; align-items: center; }
-    #cover { width: 168px; height: 168px; border-radius: 12px; object-fit: cover; background: var(--card); }
-    #now { font-size: 1.35rem; }
-    #stars { display: flex; gap: 4px; margin-top: 6px; }
-    #stars button { border: 0; background: transparent; color: var(--muted); font-size: 1.15rem; padding: 0 2px; }
+    input[type=range] { width: 100%; accent-color: var(--accent); }
+    input[type=checkbox] { accent-color: var(--accent); }
+    .crumb { color: var(--accent); font-size: 0.82rem; margin: 0 2px 8px; word-break: break-all; flex: 0 0 auto; }
+    #list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
+    button.row, .track { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 10px; text-align: left; padding: 9px 11px; margin: 0 0 6px; border: 1px solid transparent; border-radius: 10px; background: var(--card); color: inherit; font-size: 0.95rem; line-height: 1.35; transition: border-color .15s; }
+    button.row > span:first-child, .track > span:first-child { min-width: 0; }
+    button.row:hover, .track:hover { border-color: var(--line); border-color: var(--line-soft); }
+    button.row.on, .track.on { outline: none; border-color: var(--accent); }
+    .meta, .hint { color: var(--muted); font-size: 0.82rem; }
+    .badge { color: var(--coral); font-size: 0.8rem; white-space: nowrap; }
+    #hero { display: flex; gap: 18px; align-items: center; padding: 2px 2px 0; flex: 0 0 auto; }
+    #cover { width: 156px; height: 156px; border-radius: 14px; object-fit: cover; background: var(--card); box-shadow: 0 10px 28px rgba(0,0,0,.22); flex: 0 0 auto; }
+    #now { font-size: 1.55rem; font-weight: 650; line-height: 1.25; word-break: break-word; }
+    #sub { margin-top: 4px; font-size: 0.92rem; }
+    #tech { margin-top: 2px; opacity: .8; }
+    #stars { display: flex; gap: 2px; margin-top: 6px; }
+    #stars button { border: 0; background: transparent; color: var(--muted); font-size: 1.15rem; padding: 0 2px; line-height: 1; }
     #stars button.on { color: var(--coral); }
-    #spec { width: 100%; height: 72px; background: var(--spec); border-radius: 10px; }
-    #lyrics { flex: 1; min-height: 0; overflow: auto; font-size: var(--lyric, 16px); line-height: 1.7; color: var(--lyricc); }
-    #lyrics .on { color: var(--accent); font-size: calc(var(--lyric, 16px) + 3px); }
-    footer { border-top: 1px solid var(--line); padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); background: var(--panel); }
-    .transport { display: flex; gap: 8px; align-items: center; }
-    .transport button { border: 0; border-radius: 10px; padding: 8px 10px; background: var(--card); color: inherit; font-size: 1rem; }
-    .seekbar { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
-    .seekbar .meta { min-width: 4.2em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    #spec { width: 100%; height: 60px; background: var(--spec); border-radius: 12px; border: 1px solid var(--line); border-color: var(--line-soft); flex: 0 0 auto; }
+    #lyrics { flex: 1; min-height: 0; overflow: auto; font-size: var(--lyric, 16px); line-height: 1.8; color: var(--lyricc); text-align: center; padding: 6px 8px 32vh; scroll-behavior: smooth; }
+    #lyrics div { opacity: .68; padding: 2px 0; }
+    #lyrics .on { color: var(--accent); font-size: calc(var(--lyric, 16px) + 3px); font-weight: 600; opacity: 1; }
+    .right nav { display: inline-flex; align-self: flex-start; padding: 3px; margin: 0 0 10px; gap: 2px; background: var(--card); border-radius: 999px; flex: 0 0 auto; }
+    .right nav button { background: transparent; padding: 5px 13px; font-size: 0.88rem; }
+    .right nav button.on { background: var(--on); color: var(--accent); }
+    #queue, #eqpane { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
+    #queue .track { padding: 7px 10px; margin-bottom: 5px; font-size: 0.9rem; }
+    #queue .track .meta { font-size: 0.78rem; }
+    .right h2, aside h2 { margin: 8px 0; font-size: 0.85rem; color: var(--muted); font-weight: 600; }
+    footer { flex: 0 0 auto; border-top: 1px solid var(--line); border-top-color: var(--line-soft); padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); background: var(--panel); display: flex; flex-direction: column; gap: 8px; }
+    .transport { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .transport button { border: 1px solid transparent; border-radius: 10px; padding: 7px 11px; background: var(--card); color: var(--text); font-size: 0.9rem; white-space: nowrap; transition: border-color .15s, filter .15s; }
+    .transport button:hover { border-color: var(--line); border-color: var(--line-soft); }
+    .transport .chip { border-radius: 999px; padding: 5px 10px; font-size: 0.82rem; background: var(--card); color: var(--muted); }
+    .transport .chip.on { background: var(--on); color: var(--accent); }
+    .seekbar { display: flex; align-items: center; gap: 10px; margin: 0; }
+    .seekbar .meta { min-width: 3.4em; font-size: 0.78rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
     #elapsed { text-align: right; }
     #dur { text-align: left; }
     #seek { flex: 1; width: auto; }
-    .eq { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 8px; }
-    .eq label, .dsp label { font-size: 0.85rem; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+    .tmain, .tside { display: flex; align-items: center; gap: 6px; }
+    #play { background: var(--accent); color: #0b1220; font-weight: 650; padding: 7px 18px; }
+    #play:hover { filter: brightness(1.06); border-color: transparent; }
+    #speed { width: 68px; padding: 6px 4px; text-align: center; font-size: max(16px, 0.88rem); }
+    .eq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; margin-top: 8px; }
+    .eq label, .dsp label { font-size: 0.82rem; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
     .dsp .row2 label, label.hint { flex-direction: row; align-items: center; gap: 6px; }
     label.hint { display: flex; flex-wrap: wrap; }
     .eq input { width: 100%; }
@@ -68,35 +92,70 @@
     .dsp .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     #presets, #themes, #lyricSrc { flex-wrap: wrap; }
     #presets button, #themes button, #lyricSrc button { flex: 0 0 auto; white-space: nowrap; }
-    .right h2, aside h2 { margin: 8px 0; font-size: 0.9rem; color: var(--muted); font-weight: 600; }
-    .provrow { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
-    .provrow label { display: inline-flex; align-items: center; gap: 6px; width: auto; padding: 6px 10px; border-radius: 999px; background: var(--card); color: inherit; font-size: 0.9rem; }
-    .setblock { margin: 0 0 12px; }
-    .setblock h2 { margin: 10px 0 6px; }
+    .setblock { margin: 0; background: var(--panel); border: 1px solid var(--line); border-color: var(--line-soft); border-radius: 14px; padding: 14px 16px 12px; }
+    .setblock h2 { margin: 0 0 10px; font-size: 0.82rem; letter-spacing: .04em; }
+    .provrow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .provrow label { display: inline-flex; align-items: center; gap: 6px; width: auto; padding: 5px 10px; border-radius: 999px; background: var(--card); color: inherit; font-size: 0.84rem; }
+    .settings { display: none; grid-column: 1 / -1; min-height: 0; overflow-y: auto; background: var(--bg); padding: 22px clamp(14px, 4vw, 32px) 34px; -webkit-overflow-scrolling: touch; }
+    body.show-settings .settings { display: block; }
+    body.show-settings aside, body.show-settings .center, body.show-settings .right { display: none; }
+    .settings-head { max-width: 980px; margin: 0 auto 14px; display: flex; align-items: baseline; justify-content: space-between; }
+    .settings-head h1 { margin: 0; font-size: 1.2rem; font-weight: 650; letter-spacing: .02em; }
+    .settings-inner { max-width: 980px; margin: 0 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
+    .setblock.wide { grid-column: 1 / -1; }
+    .sizerow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+    .sizegroup { display: flex; align-items: center; gap: 6px; }
+    .sizelabel { font-size: 0.82rem; color: var(--muted); white-space: nowrap; }
+    .seg { display: inline-flex; background: var(--card); border-radius: 999px; padding: 2px; gap: 2px; }
+    .seg button { border: 0; background: transparent; color: var(--muted); padding: 4px 9px; font-size: 0.82rem; border-radius: 999px; white-space: nowrap; line-height: 1.4; }
+    .seg button.on { background: var(--on); color: var(--accent); font-weight: 600; }
+    .btnrow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .cachestats { line-height: 1.7; margin-bottom: 8px; }
+    #cachelimit { width: 86px; padding: 6px 8px; text-align: center; }
     @media (min-width: 901px) {
-      .workspace { grid-template-columns: minmax(0, 1fr) 440px; grid-template-rows: minmax(280px, 48%) minmax(0, 1fr); }
-      aside { grid-column: 1; grid-row: 1 / span 2; }
-      .center { grid-column: 2; grid-row: 1; border-left: 1px solid var(--line); padding: 14px; }
-      .right { grid-column: 2; grid-row: 2; border-top: 1px solid var(--line); }
-      #cover { width: 108px; height: 108px; }
-      #hero { gap: 12px; align-items: flex-start; }
-      #now { font-size: 1.2rem; }
-      #spec { height: 52px; }
+      .dock { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px; }
+      .dock .tleft { grid-column: 1; grid-row: 1; justify-content: flex-start; }
+      .dock .tmain { grid-column: 2; grid-row: 1; justify-content: center; gap: 8px; }
+      .dock .tright { grid-column: 3; grid-row: 1; justify-content: flex-end; }
       #shownow, #showqueue, #showeq { display: none; }
     }
+    @media (min-width: 901px) and (max-width: 1120px) {
+      .workspace { grid-template-columns: 236px minmax(0, 1fr) 288px; }
+      .center { padding: 16px 18px; }
+      #cover { width: 118px; height: 118px; }
+      #hero { gap: 14px; }
+      #now { font-size: 1.3rem; }
+      .setblock { padding: 12px 13px 10px; }
+    }
     @media (max-width: 900px) {
-      header { flex-wrap: wrap; }
-      #q { flex: 1 1 100%; order: 3; }
+      header { flex-wrap: wrap; gap: 8px; }
+      #q { flex: 1 1 100%; order: 3; max-width: none; }
       #status { margin-left: auto; }
       .langsw { order: 2; }
       .workspace { grid-template-columns: 1fr; }
       .right, .center { display: none; }
       body.show-now .center { display: flex; }
-      body.show-queue .right, body.show-eq .right { display: block; }
-      body.show-queue aside, body.show-now aside, body.show-eq aside { display: none; }
-      #cover { width: 96px; height: 96px; }
-      .transport { flex-wrap: wrap; }
-      .transport button { white-space: nowrap; padding: 8px; }
+      body.show-queue .right, body.show-eq .right { display: flex; }
+      body.show-now aside, body.show-queue aside, body.show-eq aside { display: none; }
+      aside { padding: 12px 12px 14px; }
+      .center { padding: 14px 14px 10px; gap: 12px; }
+      .right { padding: 12px 14px; }
+      #cover { width: 112px; height: 112px; }
+      #hero { gap: 14px; align-items: flex-start; }
+      #now { font-size: 1.25rem; }
+      #lyrics { padding: 4px 4px 28vh; }
+      footer { padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); gap: 6px; }
+      .transport { gap: 6px; }
+      .transport button { padding: 7px 8px; font-size: 0.86rem; }
+      .tmain, .tside { gap: 5px; }
+      .dock .tleft { flex: 1 1 auto; }
+      .dock .tright { flex: 1 1 100%; flex-wrap: wrap; }
+      #play { padding: 7px 14px; }
+      #speed { width: 66px; font-size: 16px; padding: 6px 2px; }
+      .settings { padding: 14px 12px calc(24px + env(safe-area-inset-bottom)); }
+      .settings-inner { grid-template-columns: 1fr; gap: 10px; }
+      .setblock { padding: 12px 13px 10px; }
+      .right nav { margin-bottom: 8px; }
     }
   </style>
 </head>
@@ -190,30 +249,37 @@
         </div>
       </div>
     </section>
+    <section class="settings" id="settingsPane"></section>
   </div>
   <footer>
-    <div class="transport">
-      <button id="prev" data-i18n="prev">上一首</button>
-      <button id="play" data-i18n="play">播放</button>
-      <button id="next" data-i18n="next">下一首</button>
-      <button id="shuffle" data-i18n="shuffle">随机</button>
-      <button id="repeat" data-i18n="repeat">循环</button>
-      <button id="ab">A-B</button>
-      <select id="speed" style="width:72px">
-        <option value="0.75">0.75x</option>
-        <option value="1" selected>1x</option>
-        <option value="1.25">1.25x</option>
-        <option value="1.5">1.5x</option>
-      </select>
-      <button id="shownow" data-i18n="now">正在播放</button>
-      <button id="showqueue" data-i18n="queue">队列</button>
-      <button id="showeq" data-i18n="eq">均衡</button>
-      <button id="showsettings" data-i18n="settings">设置</button>
-    </div>
     <div class="seekbar">
       <span class="meta" id="elapsed">0:00</span>
       <input id="seek" type="range" min="0" max="1000" value="0">
       <span class="meta" id="dur">0:00</span>
+    </div>
+    <div class="transport dock">
+      <div class="tmain">
+        <button id="prev" data-i18n="prev">上一首</button>
+        <button id="play" data-i18n="play">播放</button>
+        <button id="next" data-i18n="next">下一首</button>
+      </div>
+      <div class="tside tleft">
+        <button id="shuffle" data-i18n="shuffle">随机</button>
+        <button id="repeat" data-i18n="repeat">循环</button>
+        <select id="speed">
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.5x</option>
+        </select>
+      </div>
+      <div class="tside tright">
+        <button id="ab">A-B</button>
+        <button id="shownow" data-i18n="now">正在播放</button>
+        <button id="showqueue" data-i18n="queue">队列</button>
+        <button id="showeq" data-i18n="eq">均衡</button>
+        <button id="showsettings" data-i18n="settings">设置</button>
+      </div>
     </div>
     <audio id="audio" playsinline></audio>
   </footer>
@@ -251,17 +317,18 @@
         mono:"单声道", phase:"反相", swap:"左右对调", subsonic:"次声滤波", ultrasonic:"超声滤波", showlyrics:"显示歌词", offset:"歌词偏移", font:"歌词字号",
         sleep15:"15 分钟", sleep30:"30 分钟", sleepend:"本曲后停", sleep0:"取消定时", prev:"上一首", play:"播放", pause:"暂停", next:"下一首", volume:"音量",
         shuffle:"随机", shuffleon:"随机开", repeat:"循环", repeatall:"全部循环", repeatone:"单曲循环", star:"加星", starred:"已加星",
-        now:"正在播放", search:"搜索标题、艺人、专辑", reading:"正在读取曲库…", scanning:"正在扫描 ", tracks:" 首",
-        up:"上一级", recent:"最近播放", savepl:"把当前队列存成歌单", plname:"歌单名称", idle:"未播放", resume:"上次听到这里，点播放继续",
-        preparing:"正在准备 ", finding:"正在查找歌词…", nolyrics:"暂无歌词", theme:"主题", language:"语言", uifont:"界面字号", lookup:"没有本地歌词时自动联网查找",
-        providers:"歌词来源", cache:"缓存", cachelimit:"转换缓存上限（GB，0 为不限）", clearconv:"清空转换缓存", clearcovers:"清空封面缓存",
-        clearlyrics:"清空歌词缓存", rescan:"重新扫描曲库", profiles:"听音配置", saveprof:"保存当前听音配置", apply:"应用", del:"删除",
-        about:"关于", shortcuts:"快捷键：空格播放，左右方向键快进 5 秒，N 下一首，P 上一首。",
-        aboutnote:"网页版播放 NAS 曲库。DSD、WMA、AIFF 和 SACD ISO 会在 NAS 上转成 88.2 kHz FLAC。浏览器不能做独占输出、DoP、输出设备选择、投放、拾韵、人声分离和乐谱，也不能把歌词或封面写回只读的音乐目录。",
+        now:"正在播放", search:"搜索", reading:"读取曲库…", scanning:"扫描中 ", tracks:" 首",
+        up:"上一级", recent:"最近播放", savepl:"存为歌单", plname:"歌单名称", idle:"未播放", resume:"上次听到这里",
+        preparing:"准备中 ", finding:"查找歌词…", nolyrics:"暂无歌词", theme:"主题", language:"语言", uifont:"界面字号", size:"字号",
+        uisize:"界面", lyricsize:"歌词", small:"小", mid:"中", large:"大", xlarge:"特大", lookup:"自动联网查歌词",
+        providers:"歌词来源", cache:"缓存", cachelimit:"缓存上限 GB（0 不限）", clearconv:"清空转换", clearcovers:"清空封面",
+        clearlyrics:"清空歌词", rescan:"重新扫描", profiles:"听音配置", saveprof:"保存配置", apply:"应用", del:"删除",
+        about:"关于", shortcuts:"快捷键：空格播放，←/→ 5 秒，N 下一首，P 上一首",
+        aboutnote:"网页版播放 NAS 曲库。DSD、WMA、AIFF、SACD ISO 会转成 88.2 kHz FLAC。浏览器不支持独占输出、DoP、输出设备、投放、拾韵、人声分离和乐谱，也不能写回音乐目录。",
         folders:"曲库", searchcrumb:"搜索", uncat:"未分类", local:"本地", refreshlyr:"重新查找",
         theme_black:"黑色", theme_warm:"暖色", theme_blue:"炫蓝", theme_mist:"素白", theme_oled:"深空", theme_aurora:"清新", theme_moss:"护眼绿", theme_neon:"霓虹",
         flat:"平直", bass:"低音", rock:"摇滚", vocal:"人声", classical:"古典", jazz:"爵士", pop:"流行",
-        conv:"转换", covers:"封面", lyrics:"歌词", files:" 个文件，", mb:" MB"
+        conv:"转换", covers:"封面", lyrics:"歌词", files:" 个 · ", mb:" MB"
       },
       en: {
         library:"Library", artists:"Artists", albums:"Albums", genres:"Genres", favorites:"Favorites", history:"Recent", playlists:"Playlists", settings:"Settings",
@@ -270,17 +337,18 @@
         mono:"Mono", phase:"Invert phase", swap:"Swap L/R", subsonic:"Subsonic filter", ultrasonic:"Ultrasonic filter", showlyrics:"Show lyrics", offset:"Lyric offset", font:"Lyric size",
         sleep15:"15 min", sleep30:"30 min", sleepend:"Stop after track", sleep0:"Cancel timer", prev:"Prev", play:"Play", pause:"Pause", next:"Next", volume:"Volume",
         shuffle:"Shuffle", shuffleon:"Shuffle on", repeat:"Repeat", repeatall:"Repeat all", repeatone:"Repeat one", star:"Star", starred:"Starred",
-        now:"Now playing", search:"Search title, artist, album", reading:"Reading library…", scanning:"Scanning ", tracks:" tracks",
-        up:"Up", recent:"Recently played", savepl:"Save current queue as playlist", plname:"Playlist name", idle:"Not playing", resume:"Paused here. Press play to continue.",
-        preparing:"Preparing ", finding:"Looking up lyrics…", nolyrics:"No lyrics", theme:"Theme", language:"Language", uifont:"Interface size", lookup:"Look up lyrics online when none are local",
-        providers:"Lyric sources", cache:"Cache", cachelimit:"Conversion cache limit (GB, 0 = unlimited)", clearconv:"Clear conversion cache", clearcovers:"Clear cover cache",
-        clearlyrics:"Clear lyric cache", rescan:"Rescan library", profiles:"Listening profiles", saveprof:"Save current listening setup", apply:"Apply", del:"Delete",
-        about:"About", shortcuts:"Shortcuts: Space play, Left/Right seek 5s, N next, P previous.",
-        aboutnote:"The web player serves the NAS library. DSD, WMA, AIFF and SACD ISO are converted on the NAS to 88.2 kHz FLAC. The browser cannot do exclusive output, DoP, output-device selection, casting, pitch study, vocal separation or scores, and it cannot write lyrics or covers back to the read-only music folders.",
+        now:"Now playing", search:"Search", reading:"Loading library…", scanning:"Scanning ", tracks:" tracks",
+        up:"Up", recent:"Recently played", savepl:"Save as playlist", plname:"Playlist name", idle:"Not playing", resume:"Paused here",
+        preparing:"Preparing ", finding:"Looking up lyrics…", nolyrics:"No lyrics", theme:"Theme", language:"Language", uifont:"Interface size", size:"Text size",
+        uisize:"UI", lyricsize:"Lyrics", small:"S", mid:"M", large:"L", xlarge:"XL", lookup:"Look up lyrics online automatically",
+        providers:"Lyric sources", cache:"Cache", cachelimit:"Cache limit GB (0 = unlimited)", clearconv:"Clear conversion", clearcovers:"Clear covers",
+        clearlyrics:"Clear lyrics", rescan:"Rescan", profiles:"Listening profiles", saveprof:"Save setup", apply:"Apply", del:"Delete",
+        about:"About", shortcuts:"Space: play/pause  ←/→: seek 5s  N/P: next/prev",
+        aboutnote:"The web player serves the NAS library. DSD, WMA, AIFF and SACD ISO are converted on the NAS to 88.2 kHz FLAC. The browser cannot do exclusive output, DoP, output selection, casting, pitch study, vocal separation or scores, and cannot write back to the music folders.",
         folders:"Library", searchcrumb:"Search", uncat:"Uncategorized", local:"Local", refreshlyr:"Look up again",
         theme_black:"Black", theme_warm:"Warm", theme_blue:"Blue", theme_mist:"Mist", theme_oled:"OLED", theme_aurora:"Aurora", theme_moss:"Moss", theme_neon:"Neon",
         flat:"Flat", bass:"Bass", rock:"Rock", vocal:"Vocal", classical:"Classical", jazz:"Jazz", pop:"Pop",
-        conv:"Conversion", covers:"Covers", lyrics:"Lyrics", files:" files, ", mb:" MB"
+        conv:"Conversion", covers:"Covers", lyrics:"Lyrics", files:" · ", mb:" MB"
       }
     };
     const lyricSources = ["local","lrclib","netease","qq","kugou","kuwo","lyrics.ovh"];
@@ -297,6 +365,15 @@
       preamp_db:0, balance:0, crossfeed:false, crossfeed_mix:0.35, surround:false, surround_amount:0.35,
       compressor:false, alc:false, mono:false, phase_invert:false, swap_lr:false, subsonic:true, ultrasonic:true
     };
+    const UI_SIZES = [15, 17, 20], LYRIC_SIZES = [14, 16, 19, 23], SIZE_NAMES = ["small", "mid", "large", "xlarge"];
+    function nearestSize(options, value) {
+      let best = options[0], diff = Infinity;
+      options.forEach((n) => {
+        const d = Math.abs(n - value);
+        if (d < diff || (d === diff && n > best)) { best = n; diff = d; }
+      });
+      return best;
+    }
 
     if (navigator.audioSession) navigator.audioSession.type = "playback";
     function t(key) { return (i18n[settings.lang] || i18n.zh)[key] || key; }
@@ -667,13 +744,16 @@
       document.body.classList.add("show-settings");
       const cache = await (await fetch("/api/cache")).json();
       const profiles = await (await fetch("/api/profiles")).json();
-      crumb.textContent = t("settings");
-      list.innerHTML = "";
-      const block = (title) => {
+      const pane = document.getElementById("settingsPane");
+      pane.innerHTML = "<div class='settings-head'><h1>" + escapeHtml(t("settings")) + "</h1></div>";
+      const inner = document.createElement("div");
+      inner.className = "settings-inner";
+      pane.appendChild(inner);
+      const block = (title, cls) => {
         const wrap = document.createElement("div");
-        wrap.className = "setblock";
+        wrap.className = "setblock" + (cls ? " " + cls : "");
         wrap.innerHTML = "<h2>" + escapeHtml(title) + "</h2>";
-        list.appendChild(wrap);
+        inner.appendChild(wrap);
         return wrap;
       };
       const themeBox = block(t("theme"));
@@ -688,27 +768,40 @@
         themeRow.appendChild(btn);
       });
       themeBox.appendChild(themeRow);
-      const fontBox = block(t("uifont"));
-      const fontLab = document.createElement("label");
-      fontLab.className = "hint";
-      fontLab.innerHTML = "<span id='uifontv'>" + (settings.ui_font || 17) + "</span><input id='uifont' type='range' min='14' max='22' step='1' value='" + (settings.ui_font || 17) + "'>";
-      fontLab.querySelector("input").oninput = (e) => {
-        settings.ui_font = Number(e.target.value);
-        fontLab.querySelector("#uifontv").textContent = settings.ui_font;
-        applyUiFont();
+      const sizeBox = block(t("size"));
+      const sizeRow = document.createElement("div");
+      sizeRow.className = "sizerow";
+      const addSizeGroup = (labelKey, options, value, onPick) => {
+        const group = document.createElement("div");
+        group.className = "sizegroup";
+        const label = document.createElement("span");
+        label.className = "sizelabel";
+        label.textContent = t(labelKey);
+        const seg = document.createElement("div");
+        seg.className = "seg";
+        const active = nearestSize(options, Number(value) || options[0]);
+        options.forEach((size, i) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "sizeopt" + (size === active ? " on" : "");
+          btn.textContent = t(SIZE_NAMES[i]);
+          btn.title = size + " px";
+          btn.setAttribute("aria-pressed", size === active ? "true" : "false");
+          btn.onclick = () => {
+            seg.querySelectorAll(".sizeopt").forEach((b) => { b.classList.remove("on"); b.setAttribute("aria-pressed", "false"); });
+            btn.classList.add("on");
+            btn.setAttribute("aria-pressed", "true");
+            onPick(size);
+          };
+          seg.appendChild(btn);
+        });
+        group.appendChild(label);
+        group.appendChild(seg);
+        sizeRow.appendChild(group);
       };
-      fontLab.querySelector("input").onchange = saveSettings;
-      fontBox.appendChild(fontLab);
-      const lyricFontBox = block(t("font"));
-      const lyricFontLab = document.createElement("label");
-      lyricFontLab.className = "hint";
-      lyricFontLab.innerHTML = "<span id='lyricfontv'>" + (settings.lyrics_font || 16) + "</span><input id='lyricfont' type='range' min='12' max='36' step='1' value='" + (settings.lyrics_font || 16) + "'>";
-      lyricFontLab.querySelector("input").oninput = (e) => {
-        settings.lyrics_font = Number(e.target.value);
-        applyLyricSize();
-      };
-      lyricFontLab.querySelector("input").onchange = saveSettings;
-      lyricFontBox.appendChild(lyricFontLab);
+      addSizeGroup("uisize", UI_SIZES, settings.ui_font || 17, (value) => { settings.ui_font = value; applyUiFont(); saveSettings(); });
+      addSizeGroup("lyricsize", LYRIC_SIZES, settings.lyrics_font || 16, (value) => { settings.lyrics_font = value; applyLyricSize(); saveSettings(); });
+      sizeBox.appendChild(sizeRow);
       const lyrBox = block(t("lyrics"));
       const lookup = document.createElement("label");
       lookup.className = "hint";
@@ -735,18 +828,21 @@
       });
       lyrBox.appendChild(provRow);
       const cacheBox = block(t("cache"));
-      cacheBox.insertAdjacentHTML("beforeend", "<div class='hint'>" + t("conv") + " " + cache.files + t("files") + mb(cache.bytes) + t("mb") + "<br>" + t("covers") + " " + (cache.covers && cache.covers.files || 0) + t("files") + mb(cache.covers && cache.covers.bytes) + t("mb") + "<br>" + t("lyrics") + " " + (cache.lyrics && cache.lyrics.files || 0) + t("files") + mb(cache.lyrics && cache.lyrics.bytes) + t("mb") + "</div>");
+      cacheBox.insertAdjacentHTML("beforeend", "<div class='hint cachestats'>" + t("conv") + " " + cache.files + t("files") + mb(cache.bytes) + t("mb") + "<br>" + t("covers") + " " + (cache.covers && cache.covers.files || 0) + t("files") + mb(cache.covers && cache.covers.bytes) + t("mb") + "<br>" + t("lyrics") + " " + (cache.lyrics && cache.lyrics.files || 0) + t("files") + mb(cache.lyrics && cache.lyrics.bytes) + t("mb") + "</div>");
       const limit = document.createElement("label");
       limit.className = "hint";
       limit.innerHTML = t("cachelimit") + "<input id='cachelimit' type='number' min='0' max='200' value='" + (settings.cache_limit_gb ?? cache.limit_gb ?? 20) + "'>";
       limit.querySelector("input").onchange = (e) => { settings.cache_limit_gb = Number(e.target.value) || 0; saveSettings(); };
       cacheBox.appendChild(limit);
+      const cacheActions = document.createElement("div");
+      cacheActions.className = "btnrow";
       [["clearconv","cache"],["clearcovers","covers"],["clearlyrics","lyrics"]].forEach(([label, kind]) => {
         const btn = document.createElement("button");
-        btn.className = "row"; btn.textContent = t(label);
+        btn.className = "mini"; btn.type = "button"; btn.textContent = t(label);
         btn.onclick = async () => { await fetch("/api/cache/clear?kind=" + kind, { method: "POST" }); showSettings(); };
-        cacheBox.appendChild(btn);
+        cacheActions.appendChild(btn);
       });
+      cacheBox.appendChild(cacheActions);
       const libBox = block(t("library"));
       const rescan = document.createElement("button");
       rescan.className = "row"; rescan.textContent = t("rescan");
@@ -779,7 +875,7 @@
         };
         profBox.appendChild(row);
       });
-      const about = block(t("about"));
+      const about = block(t("about"), "wide");
       about.insertAdjacentHTML("beforeend", "<div class='hint'>" + t("aboutnote") + "<br><br>" + t("shortcuts") + "</div>");
     }
     function currentProfile(name) {
@@ -1060,6 +1156,11 @@
       render();
     }
     function openEq() {
+      if (view === "settings") {
+        view = libraryView || "folders";
+        document.querySelectorAll("nav button[data-view]").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
+        render();
+      }
       document.body.classList.add("show-eq");
       document.body.classList.remove("show-now", "show-queue", "show-settings");
       document.querySelectorAll("nav button[data-right]").forEach((b) => b.classList.toggle("on", b.dataset.right === "eq"));
