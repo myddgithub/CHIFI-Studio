@@ -388,6 +388,10 @@ fn handle(mut request: Request, app: Arc<App>) -> Result<()> {
             let tracks = app.tracks.read().unwrap();
             respond_json(request, &browse(&tracks, &folder))
         }
+        (Method::Get, "/api/foldertree") => {
+            let tracks = app.tracks.read().unwrap();
+            respond_json(request, &folder_tree(&tracks))
+        }
         (Method::Get, "/api/artists") => {
             let tracks = app.tracks.read().unwrap();
             respond_json(request, &group_counts(tracks.iter().map(|t| t.artist.as_str())))
@@ -468,6 +472,35 @@ fn handle(mut request: Request, app: Arc<App>) -> Result<()> {
     }
 }
 
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ac.len() && j < bc.len() {
+        if ac[i].is_ascii_digit() && bc[j].is_ascii_digit() {
+            let si = i;
+            while i < ac.len() && ac[i].is_ascii_digit() { i += 1; }
+            let sj = j;
+            while j < bc.len() && bc[j].is_ascii_digit() { j += 1; }
+            let an: String = ac[si..i].iter().skip_while(|c| **c == '0').collect();
+            let bn: String = bc[sj..j].iter().skip_while(|c| **c == '0').collect();
+            let ord = an.len().cmp(&bn.len()).then_with(|| an.cmp(&bn));
+            if ord != Ordering::Equal { return ord; }
+            let zord = ac[si..i].len().cmp(&bc[sj..j].len());
+            if zord != Ordering::Equal { return zord; }
+        } else {
+            let al = ac[i].to_lowercase().next().unwrap_or(ac[i]);
+            let bl = bc[j].to_lowercase().next().unwrap_or(bc[j]);
+            let ord = al.cmp(&bl);
+            if ord != Ordering::Equal { return ord; }
+            i += 1;
+            j += 1;
+        }
+    }
+    ac.len().cmp(&bc.len()).then_with(|| a.cmp(b))
+}
+
 fn browse(tracks: &[Track], folder: &str) -> serde_json::Value {
     let prefix = if folder.is_empty() {
         String::new()
@@ -501,7 +534,7 @@ fn browse(tracks: &[Track], folder: &str) -> serde_json::Value {
             }
         }
     }
-    let items: Vec<BrowseItem> = folders
+    let mut items: Vec<BrowseItem> = folders
         .into_iter()
         .map(|(name, count)| BrowseItem {
             path: if folder.is_empty() {
@@ -514,11 +547,54 @@ fn browse(tracks: &[Track], folder: &str) -> serde_json::Value {
             count,
         })
         .collect();
+    items.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    here.sort_by(|a, b| natural_cmp(&a.title, &b.title));
     serde_json::json!({
         "path": folder,
         "folders": items,
         "tracks": here,
     })
+}
+
+#[derive(Default)]
+struct FolderTreeNode {
+    count: usize,
+    children: std::collections::BTreeMap<String, FolderTreeNode>,
+}
+
+fn insert_folder_node(map: &mut std::collections::BTreeMap<String, FolderTreeNode>, parts: &[&str]) {
+    let Some((first, rest)) = parts.split_first() else { return; };
+    let node = map.entry((*first).to_string()).or_default();
+    node.count += 1;
+    if !rest.is_empty() {
+        insert_folder_node(&mut node.children, rest);
+    }
+}
+
+fn folder_tree_json(map: &std::collections::BTreeMap<String, FolderTreeNode>, parent: &str) -> Vec<serde_json::Value> {
+    let mut names: Vec<&String> = map.keys().collect();
+    names.sort_by(|a, b| natural_cmp(a, b));
+    names.into_iter().map(|name| {
+        let node = &map[name];
+        let path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+        serde_json::json!({
+            "name": name,
+            "path": path,
+            "count": node.count,
+            "children": folder_tree_json(&node.children, &path),
+        })
+    }).collect()
+}
+
+fn folder_tree(tracks: &[Track]) -> serde_json::Value {
+    let mut root: std::collections::BTreeMap<String, FolderTreeNode> = std::collections::BTreeMap::new();
+    for track in tracks {
+        let parts: Vec<&str> = track.folder.split('/').filter(|part| !part.is_empty()).collect();
+        if !parts.is_empty() {
+            insert_folder_node(&mut root, &parts);
+        }
+    }
+    serde_json::Value::Array(folder_tree_json(&root, ""))
 }
 
 fn track_matches(track: &Track, query: &str) -> bool {
@@ -540,10 +616,9 @@ fn scan_library(app: &App) -> Result<Vec<Track>> {
         scan_isos(app, &app.sacd, "SACD", &mut tracks)?;
     }
     tracks.sort_by(|a, b| {
-        a.folder
-            .cmp(&b.folder)
-            .then(a.album.cmp(&b.album))
-            .then(a.title.cmp(&b.title))
+        natural_cmp(&a.folder, &b.folder)
+            .then_with(|| natural_cmp(&a.album, &b.album))
+            .then_with(|| natural_cmp(&a.title, &b.title))
     });
     Ok(tracks)
 }
@@ -1229,10 +1304,11 @@ fn group_counts<'a>(names: impl Iterator<Item = &'a str>) -> serde_json::Value {
         let key = if name.trim().is_empty() { "未知艺人" } else { name };
         *counts.entry(key.to_string()).or_default() += 1;
     }
-    let items: Vec<_> = counts
+    let mut items: Vec<_> = counts
         .into_iter()
         .map(|(name, count)| serde_json::json!({"name": name, "count": count}))
         .collect();
+    items.sort_by(|a, b| natural_cmp(a.get("name").and_then(|v| v.as_str()).unwrap_or(""), b.get("name").and_then(|v| v.as_str()).unwrap_or("")));
     serde_json::Value::Array(items)
 }
 
@@ -1251,10 +1327,17 @@ fn album_groups(tracks: &[Track]) -> serde_json::Value {
         };
         *counts.entry((artist, album)).or_default() += 1;
     }
-    let items: Vec<_> = counts
+    let mut items: Vec<_> = counts
         .into_iter()
         .map(|((artist, album), count)| serde_json::json!({"artist": artist, "album": album, "count": count}))
         .collect();
+    items.sort_by(|a, b| {
+        let aa = a.get("artist").and_then(|v| v.as_str()).unwrap_or("");
+        let ba = b.get("artist").and_then(|v| v.as_str()).unwrap_or("");
+        let al = a.get("album").and_then(|v| v.as_str()).unwrap_or("");
+        let bl = b.get("album").and_then(|v| v.as_str()).unwrap_or("");
+        natural_cmp(aa, ba).then_with(|| natural_cmp(al, bl))
+    });
     serde_json::Value::Array(items)
 }
 
@@ -1263,6 +1346,7 @@ fn filter_tracks(tracks: &[Track], query: &str) -> serde_json::Value {
     let album = query_value(query, "album");
     let genre = query_value(query, "genre");
     let format = query_value(query, "format");
+    let folder_filter = query_value(query, "folder");
     let favorites = query_value(query, "favorites").as_deref() == Some("1");
     let offset = query_value(query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let limit = query_value(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(400).min(2000);
@@ -1290,6 +1374,12 @@ fn filter_tracks(tracks: &[Track], query: &str) -> serde_json::Value {
                     return false;
                 }
             }
+            if let Some(folder) = folder_filter.as_deref() {
+                let prefix = format!("{folder}/");
+                if track.folder != folder && !track.folder.starts_with(&prefix) {
+                    return false;
+                }
+            }
             if let Some(format) = format.as_deref() {
                 if !track.format.eq_ignore_ascii_case(format) {
                     return false;
@@ -1298,12 +1388,20 @@ fn filter_tracks(tracks: &[Track], query: &str) -> serde_json::Value {
             true
         })
         .collect();
-    match query_value(query, "sort").as_deref() {
-        Some("artist") => hits.sort_by(|a, b| a.artist.cmp(&b.artist).then(a.title.cmp(&b.title))),
-        Some("album") => hits.sort_by(|a, b| a.album.cmp(&b.album).then(a.title.cmp(&b.title))),
-        Some("duration") => hits.sort_by(|a, b| a.duration_secs.partial_cmp(&b.duration_secs).unwrap_or(std::cmp::Ordering::Equal)),
-        Some("title") => hits.sort_by(|a, b| a.title.cmp(&b.title)),
-        _ => {}
+    let sort = query_value(query, "sort");
+    if sort.is_none() && folder_filter.is_some() {
+        hits.sort_by(|a, b| {
+            natural_cmp(&a.folder, &b.folder)
+                .then_with(|| natural_cmp(&a.album, &b.album))
+                .then_with(|| natural_cmp(&a.title, &b.title))
+        });
+    } else {
+        match sort.as_deref() {
+            Some("artist") => hits.sort_by(|a, b| natural_cmp(&a.artist, &b.artist).then_with(|| natural_cmp(&a.title, &b.title))),
+            Some("album") => hits.sort_by(|a, b| natural_cmp(&a.album, &b.album).then_with(|| natural_cmp(&a.title, &b.title))),
+            Some("duration") => hits.sort_by(|a, b| a.duration_secs.partial_cmp(&b.duration_secs).unwrap_or(std::cmp::Ordering::Equal)),
+            _ => hits.sort_by(|a, b| natural_cmp(&a.title, &b.title)),
+        }
     }
     let total = hits.len();
     let page: Vec<&Track> = hits.into_iter().skip(offset).take(limit).collect();
@@ -1664,6 +1762,44 @@ fn lyrics_for(app: &App, id: &str, provider: Option<&str>, refresh: bool) -> Res
     Err(anyhow!("no lyrics"))
 }
 
+fn itunes_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
+    for term in album_search_queries(artist, album).into_iter().take(5) {
+        let url = format!(
+            "https://itunes.apple.com/search?term={}&entity=album&limit=12",
+            urlencoding_lite(&term)
+        );
+        let Ok(search) = get_json_timeout(&url, "https://itunes.apple.com/", 5) else { continue; };
+        let Some(results) = search.get("results").and_then(|v| v.as_array()) else { continue; };
+        let mut best: Option<(i32, &serde_json::Value)> = None;
+        for item in results {
+            let name = item.get("collectionName").and_then(|v| v.as_str()).unwrap_or("");
+            let singer = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let score = album_match_score(singer, name, artist, album);
+            if score < 70 || best.as_ref().map_or(false, |(best_score, _)| score <= *best_score) {
+                continue;
+            }
+            best = Some((score, item));
+        }
+        if let Some((_, item)) = best {
+            let name = item.get("collectionName").and_then(|v| v.as_str()).unwrap_or(album);
+            let singer = item.get("artistName").and_then(|v| v.as_str()).unwrap_or(artist);
+            let date = item.get("releaseDate").and_then(|v| v.as_str()).unwrap_or("");
+            let year: String = date.chars().take(4).collect();
+            let year = if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) { year } else { String::new() };
+            let genre = clean_album_field(item.get("primaryGenreName").and_then(|v| v.as_str()).unwrap_or(""));
+            let company = clean_album_field(item.get("copyright").and_then(|v| v.as_str()).unwrap_or(""));
+            return Ok(serde_json::json!({
+                "found": true, "source": "itunes", "artist": singer, "album": name,
+                "year": year, "genre": genre, "company": company, "desc": ""
+            }));
+        }
+    }
+    Err(anyhow!("itunes album miss"))
+}
+
 fn album_info_for(app: &App, artist: &str, album: &str) -> Result<serde_json::Value> {
     let artist = artist.trim();
     let album = album.trim();
@@ -1679,7 +1815,7 @@ fn album_info_for(app: &App, artist: &str, album: &str) -> Result<serde_json::Va
     }
     let mut basic: Option<serde_json::Value> = None;
     let mut errors = Vec::new();
-    for result in [qq_album_info(artist, album), netease_album_info(artist, album)] {
+    for result in [qq_album_info(artist, album), netease_album_info(artist, album), itunes_album_info(artist, album)] {
         match result {
             Ok(value) => {
                 let has_desc = value.get("desc").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
@@ -1722,32 +1858,35 @@ fn collapse_spaces(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn artist_variants(artist: &str) -> Vec<String> {
+    let raw = collapse_spaces(artist);
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |value: &str| {
+        let value = collapse_spaces(value);
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    let primary = raw.split('·').next().unwrap_or(&raw).trim();
+    add(primary);
+    let no_br = strip_bracketed(primary).trim().to_string();
+    add(&no_br);
+    if let Some((last, first)) = no_br.split_once(',') {
+        add(&format!("{} {}", first.trim(), last.trim()));
+        add(last.trim());
+        add(first.trim());
+    }
+    add(&raw);
+    out.truncate(4);
+    out
+}
+
 fn album_search_queries(artist: &str, album: &str) -> Vec<String> {
     let artist = artist.trim();
     let album = album.trim();
-    let clean_full = collapse_spaces(&strip_bracketed(album));
-    let folder_style = album.starts_with('#')
-        || album.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
-        || album.matches(" - ").count() >= 2;
-    let mut titles: Vec<String> = Vec::new();
-    let mut add_title = |value: &str| {
-        let value = collapse_spaces(value);
-        if !value.is_empty() && !titles.contains(&value) {
-            titles.push(value);
-        }
-    };
-    if folder_style {
-        if let Some(idx) = album.rfind(" - ") {
-            let tail = &album[idx + 3..];
-            add_title(&strip_bracketed(tail));
-            add_title(tail);
-        }
-        add_title(&clean_full);
-        add_title(album);
-    } else {
-        add_title(album);
-        add_title(&clean_full);
-    }
+    let titles = album_title_candidates(album);
+    let artists = artist_variants(artist);
+    let compilation = is_compilation_album(album) || is_compilation_artist(artist);
     let mut queries: Vec<String> = Vec::new();
     let mut add_query = |value: String| {
         let value = collapse_spaces(&value);
@@ -1755,13 +1894,30 @@ fn album_search_queries(artist: &str, album: &str) -> Vec<String> {
             queries.push(value);
         }
     };
-    for title in &titles {
-        if !artist.is_empty() {
-            add_query(format!("{artist} {title}"));
+    for (index, title) in titles.iter().enumerate() {
+        if compilation || index > 0 {
+            add_query(title.clone());
+            if let Some(first_artist) = artists.first() {
+                if !compilation {
+                    add_query(format!("{first_artist} {title}"));
+                }
+            }
+        } else {
+            for name in &artists {
+                add_query(format!("{name} {title}"));
+            }
+            add_query(title.clone());
         }
-        add_query(title.clone());
     }
-    queries.truncate(8);
+    if is_tas_title(album) || is_tas_title(artist) {
+        for year in album_years(album) {
+            add_query(format!("The Absolute Sound {year}"));
+            add_query(format!("绝对的声音 TAS {year}"));
+            add_query(format!("绝对的声音{year}"));
+            add_query(format!("TAS {year}"));
+        }
+    }
+    queries.truncate(14);
     queries
 }
 
@@ -1789,7 +1945,14 @@ fn qq_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
             .filter(|(_, score)| *score >= 70)
             .collect();
         order.sort_by(|a, b| b.1.cmp(&a.1));
-        for (idx, _) in order.into_iter().take(3) {
+        let Some(top_score) = order.first().map(|(_, score)| *score) else { continue; };
+        let near: Vec<(usize, i32)> = order
+            .into_iter()
+            .filter(|(_, score)| *score >= top_score - 8)
+            .take(4)
+            .collect();
+        let mut query_basic: Option<serde_json::Value> = None;
+        for (idx, _) in near {
             let mid = list[idx].get("albumMID").and_then(|v| v.as_str()).unwrap_or("");
             if mid.is_empty() || tried.iter().any(|item| item == mid) {
                 continue;
@@ -1813,6 +1976,14 @@ fn qq_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
                 "year": year, "genre": genre, "company": company, "desc": desc
             });
             if !desc.is_empty() {
+                return Ok(value);
+            }
+            if query_basic.is_none() {
+                query_basic = Some(value);
+            }
+        }
+        if let Some(value) = query_basic {
+            if top_score >= 105 {
                 return Ok(value);
             }
             if basic.is_none() {
@@ -1877,12 +2048,35 @@ fn netease_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
     basic.ok_or_else(|| anyhow!("netease album miss"))
 }
 
+fn looks_garbled_desc(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.len() < 8 {
+        return false;
+    }
+    let suspicious = chars
+        .iter()
+        .filter(|c| {
+            let u = **c as u32;
+            (0x0370..=0x052F).contains(&u)
+                || (0x2500..=0x257F).contains(&u)
+                || (0xE000..=0xF8FF).contains(&u)
+                || **c == '\u{FFFD}'
+        })
+        .count();
+    suspicious >= 2 && (suspicious as f32 / chars.len() as f32) >= 0.03
+}
+
 fn clean_album_desc(text: &str) -> String {
     let mut out = text.replace("\r\n", "\n").replace('\r', "\n").replace("&nbsp;", " ");
     for tag in ["<br/>", "<br />", "<br>", "</p>"] {
         out = out.replace(tag, "\n");
     }
-    out.trim().to_string()
+    let out = out.trim().to_string();
+    if looks_garbled_desc(&out) {
+        String::new()
+    } else {
+        out
+    }
 }
 
 fn clean_album_field(text: &str) -> String {
@@ -1942,25 +2136,167 @@ fn strip_bracketed(text: &str) -> String {
     out
 }
 
-fn album_variants(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut add = |value: String| {
+fn is_format_segment(segment: &str) -> bool {
+    let lower = segment.to_lowercase();
+    let starts_digit = lower.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+    lower.contains("khz")
+        || lower.contains("hdtrack")
+        || lower.contains("24bit")
+        || lower.contains("16bit")
+        || lower.contains("32bit")
+        || (starts_digit && (lower.contains("bit") || lower.contains('k')))
+        || matches!(lower.as_str(), "sacd" | "dsd" | "flac" | "wav" | "ape" | "cue" | "hires" | "hi-res" | "mp3")
+        || lower.contains("无损")
+        || lower.contains("分轨")
+        || lower.contains("整轨")
+        || lower.contains("镜像")
+}
+
+fn strip_format_suffix(text: &str) -> String {
+    let normalized = text.replace('／', "/").replace('｜', "|");
+    let segments: Vec<&str> = normalized.split(|c| c == '/' || c == '|').collect();
+    if segments.len() <= 1 {
+        return text.trim().to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for segment in segments {
+        let segment = segment.trim();
+        if segment.is_empty() || is_format_segment(segment) {
+            continue;
+        }
+        kept.push(segment);
+    }
+    if kept.is_empty() {
+        text.trim().to_string()
+    } else {
+        kept.join(" ")
+    }
+}
+
+fn album_title_candidates(album: &str) -> Vec<String> {
+    let raw = collapse_spaces(album);
+    let no_fmt = collapse_spaces(&strip_format_suffix(&raw));
+    let no_br = collapse_spaces(&strip_bracketed(&no_fmt));
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |value: &str| {
+        let value = collapse_spaces(value);
         if !value.is_empty() && !out.contains(&value) {
             out.push(value);
         }
     };
-    let raw = text.trim();
-    add(album_norm(raw));
-    let no_brackets = strip_bracketed(raw);
-    add(album_norm(&no_brackets));
-    for source in [raw, no_brackets.as_str()] {
-        if let Some(idx) = source.rfind(" - ") {
-            let tail = source[idx + 3..].trim();
-            add(album_norm(tail));
-            add(album_norm(&strip_bracketed(tail)));
+    let starts_index = raw.starts_with('#')
+        || raw.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+    let folder_style = starts_index
+        || raw.matches(" - ").count() >= 2
+        || raw.contains("唱片")
+        || raw.contains('《');
+    if folder_style {
+        for base in [raw.as_str(), no_br.as_str()] {
+            if let Some(idx) = base.rfind(" - ") {
+                let tail = &base[idx + 3..];
+                add(&strip_bracketed(tail));
+                add(tail);
+            }
+        }
+        if let (Some(start), Some(end)) = (raw.find('《'), raw.rfind('》')) {
+            let inner_start = start + '《'.len_utf8();
+            if end > inner_start {
+                let inner = &raw[inner_start..end];
+                add(&strip_bracketed(inner));
+                add(inner);
+            }
+        }
+        if starts_index {
+            if let Some(idx) = raw.rfind('-') {
+                let tail = &raw[idx + 1..];
+                add(&strip_bracketed(tail));
+                add(tail);
+            }
+        }
+    }
+    add(&no_br);
+    add(&no_fmt);
+    add(&raw);
+    if let Some(idx) = raw.rfind('-') {
+        let tail = &raw[idx + 1..];
+        add(&strip_bracketed(tail));
+    }
+    out
+}
+
+fn album_variants(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for candidate in album_title_candidates(text) {
+        let norm = album_norm(&candidate);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
         }
     }
     out
+}
+
+fn album_years(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut years = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= chars.len() {
+        if chars[i].is_ascii_digit() && chars[i..i + 4].iter().all(|c| c.is_ascii_digit()) {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = i + 4 < chars.len() && chars[i + 4].is_ascii_digit();
+            if !prev_digit && !next_digit {
+                let year: String = chars[i..i + 4].iter().collect();
+                if let Ok(value) = year.parse::<u32>() {
+                    if (1900..=2099).contains(&value) {
+                        years.push(year);
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    years
+}
+
+fn is_compilation_artist(name: &str) -> bool {
+    let norm = album_norm(name);
+    if norm.is_empty() {
+        return false;
+    }
+    if matches!(norm.as_str(), "va" | "various" | "variousartists" | "群星" | "合辑" | "精选" | "未知艺人" | "unknown" | "unknownartist" | "na") {
+        return true;
+    }
+    ["variousartists", "群星", "合辑", "集锦", "典藏", "unknownartist", "群星合唱"]
+        .iter()
+        .any(|key| norm.contains(key))
+}
+
+fn is_compilation_album(album: &str) -> bool {
+    let lower = album.to_lowercase();
+    if lower.contains("absolute sound") || lower.contains("绝对的声音") || lower.contains("絕對的聲音") {
+        return true;
+    }
+    let cleaned = lower.replace(['（', '(', '【', '['], " ");
+    if cleaned.split_whitespace().any(|word| word.trim_matches(|c: char| !c.is_alphanumeric()) == "tas") {
+        return true;
+    }
+    [
+        "发烧", "發燒", "天碟", "试音", "試音", "精选", "精選", "示范", "示範",
+        "音响", "音響", "监听", "監聽", "audiophile", "hifi", "hi-fi", "sampler",
+        "唱片", "雨果", "瑞鸣", "达人", "风林", "妙音", "惠威", "天乐", "柏菲", "雨林",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+}
+
+fn is_tas_title(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("absolute sound") || lower.contains("绝对的声音") || lower.contains("絕對的聲音") {
+        return true;
+    }
+    let cleaned = lower.replace(['（', '(', '【', '['], " ");
+    cleaned.split_whitespace().any(|word| word.trim_matches(|c: char| !c.is_alphanumeric()) == "tas")
 }
 
 fn album_match_score(cand_artist: &str, cand_album: &str, artist: &str, album: &str) -> i32 {
@@ -1976,12 +2312,17 @@ fn album_match_score(cand_artist: &str, cand_album: &str, artist: &str, album: &
             if q.is_empty() || c.is_empty() {
                 continue;
             }
+            let numeric = |v: &str| !v.is_empty() && v.chars().all(|ch| ch.is_ascii_digit());
+            let contains_ok = q.chars().count() >= 4
+                && c.chars().count() >= 4
+                && !numeric(q)
+                && !numeric(c);
             let sim = if q == c {
                 100
-            } else if q.contains(c) || c.contains(q) {
-                70
+            } else if contains_ok && (q.contains(c) || c.contains(q)) {
+                85
             } else {
-                (bigram_dice(q, c) * 50.0).round() as i32
+                (bigram_dice(q, c) * 100.0).round() as i32
             };
             if sim > best_sim {
                 best_sim = sim;
@@ -1991,12 +2332,28 @@ fn album_match_score(cand_artist: &str, cand_album: &str, artist: &str, album: &
     if best_sim < -500 {
         return -1000;
     }
+    let q_years = album_years(album);
+    let c_years = album_years(cand_album);
+    let years_overlap = !q_years.is_empty() && !c_years.is_empty() && q_years.iter().any(|y| c_years.contains(y));
+    let years_conflict = !q_years.is_empty() && !c_years.is_empty() && !years_overlap;
+    // "TAS" and "绝对的声音" are the same compilation series in two languages.
+    if is_tas_title(album) && is_tas_title(cand_album) && (years_overlap || (q_years.is_empty() && c_years.is_empty())) {
+        best_sim = best_sim.max(if years_overlap { 95 } else { 75 });
+    }
     let mut score = best_sim;
     let qr = album_norm(artist);
     let cr = album_norm(cand_artist);
+    let compilation = is_compilation_artist(artist) || is_compilation_album(album);
+    if years_conflict {
+        score -= 120;
+    } else if !q_years.is_empty() && c_years.is_empty() && compilation {
+        score -= 70;
+    }
     if !qr.is_empty() {
         if !cr.is_empty() && (qr == cr || cr.contains(&qr) || qr.contains(&cr)) {
             score += 45;
+        } else if compilation {
+            score += 5;
         } else {
             let parts: Vec<String> = artist
                 .split(|c: char| c.is_whitespace() || matches!(c, '/' | '&' | ',' | ';' | '、' | '·' | '×'))
@@ -2013,6 +2370,8 @@ fn album_match_score(cand_artist: &str, cand_album: &str, artist: &str, album: &
                 score -= 90;
             }
         }
+    } else if compilation {
+        score += 5;
     }
     score
 }
