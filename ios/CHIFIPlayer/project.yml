@@ -23,6 +23,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: studio.chifi.player
         INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: CHIFIPlayer-Bridging-Header.h
         LIBRARY_SEARCH_PATHS:
           - $(inherited)

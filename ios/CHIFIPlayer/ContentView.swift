@@ -98,13 +98,27 @@ struct ConnectView: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 8) {
+                    Image("Logo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 28, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .accessibilityHidden(true)
+                    Text("CHIFI")
+                        .font(.headline)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("CHIFI")
+            }
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
                 Button("完成") { hideKeyboard() }
             }
         }
-        .navigationTitle("CHIFI")
     }
 }
 
