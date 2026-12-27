@@ -413,6 +413,18 @@ fn handle(mut request: Request, app: Arc<App>) -> Result<()> {
                 Err(err) => respond_text(request, 404, &format!("{err:#}")),
             }
         }
+        (Method::Get, "/api/albuminfo") => {
+            let artist = query_value(query, "artist").unwrap_or_default();
+            let album = query_value(query, "album").unwrap_or_default();
+            if artist.trim().is_empty() && album.trim().is_empty() {
+                respond_json(request, &serde_json::json!({"found": false, "error": "missing album"}))
+            } else {
+                match album_info_for(&app, &artist, &album) {
+                    Ok(value) => respond_json(request, &value),
+                    Err(err) => respond_json(request, &serde_json::json!({"found": false, "error": format!("{err:#}")})),
+                }
+            }
+        }
         (Method::Post, path) if path.starts_with("/api/rating/") => {
             let id = path.trim_start_matches("/api/rating/").to_string();
             let mut body = String::new();
@@ -1417,6 +1429,355 @@ fn lyrics_for(app: &App, id: &str, provider: Option<&str>, refresh: bool) -> Res
     Err(anyhow!("no lyrics"))
 }
 
+fn album_info_for(app: &App, artist: &str, album: &str) -> Result<serde_json::Value> {
+    let artist = artist.trim();
+    let album = album.trim();
+    let cache_dir = app.data.join("albuminfo");
+    let key = track_id(&format!("album|{}|{}", artist.to_lowercase(), album.to_lowercase()));
+    let cache = cache_dir.join(format!("{key}.json"));
+    if cache.is_file() {
+        if let Ok(text) = fs::read_to_string(&cache) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                return Ok(value);
+            }
+        }
+    }
+    let mut basic: Option<serde_json::Value> = None;
+    let mut errors = Vec::new();
+    for result in [qq_album_info(artist, album), netease_album_info(artist, album)] {
+        match result {
+            Ok(value) => {
+                let has_desc = value.get("desc").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+                if has_desc {
+                    let _ = fs::create_dir_all(&cache_dir);
+                    let _ = fs::write(&cache, value.to_string());
+                    return Ok(value);
+                }
+                if basic.is_none() {
+                    basic = Some(value);
+                }
+            }
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+    }
+    if let Some(value) = basic {
+        let _ = fs::create_dir_all(&cache_dir);
+        let _ = fs::write(&cache, value.to_string());
+        return Ok(value);
+    }
+    Err(anyhow!("album info not found: {}", errors.join("; ")))
+}
+
+fn get_json(url: &str, referer: &str) -> Result<serde_json::Value> {
+    let value = ureq::get(url)
+        .set("Referer", referer)
+        .set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36")
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+        .map_err(|e| anyhow!("album info request: {e}"))?
+        .into_json()?;
+    Ok(value)
+}
+
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn album_search_queries(artist: &str, album: &str) -> Vec<String> {
+    let artist = artist.trim();
+    let album = album.trim();
+    let clean_full = collapse_spaces(&strip_bracketed(album));
+    let folder_style = album.starts_with('#')
+        || album.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        || album.matches(" - ").count() >= 2;
+    let mut titles: Vec<String> = Vec::new();
+    let mut add_title = |value: &str| {
+        let value = collapse_spaces(value);
+        if !value.is_empty() && !titles.contains(&value) {
+            titles.push(value);
+        }
+    };
+    if folder_style {
+        if let Some(idx) = album.rfind(" - ") {
+            let tail = &album[idx + 3..];
+            add_title(&strip_bracketed(tail));
+            add_title(tail);
+        }
+        add_title(&clean_full);
+        add_title(album);
+    } else {
+        add_title(album);
+        add_title(&clean_full);
+    }
+    let mut queries: Vec<String> = Vec::new();
+    let mut add_query = |value: String| {
+        let value = collapse_spaces(&value);
+        if !value.is_empty() && !queries.contains(&value) {
+            queries.push(value);
+        }
+    };
+    for title in &titles {
+        if !artist.is_empty() {
+            add_query(format!("{artist} {title}"));
+        }
+        add_query(title.clone());
+    }
+    queries.truncate(8);
+    queries
+}
+
+fn qq_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
+    let mut basic: Option<serde_json::Value> = None;
+    let mut tried: Vec<String> = Vec::new();
+    for query in album_search_queries(artist, album) {
+        let url = format!(
+            "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={}&t=8&format=json&p=1&n=8&cr=1&new_json=1",
+            urlencoding_lite(&query)
+        );
+        let Ok(search) = get_json(&url, "https://y.qq.com/") else { continue; };
+        let list = search.pointer("/data/album/list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let candidates: Vec<(String, String)> = list
+            .iter()
+            .map(|item| (
+                item.get("singerName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                item.get("albumName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            ))
+            .collect();
+        let mut order: Vec<(usize, i32)> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, (cand_artist, cand_album))| (i, album_match_score(cand_artist, cand_album, artist, album)))
+            .filter(|(_, score)| *score >= 70)
+            .collect();
+        order.sort_by(|a, b| b.1.cmp(&a.1));
+        for (idx, _) in order.into_iter().take(3) {
+            let mid = list[idx].get("albumMID").and_then(|v| v.as_str()).unwrap_or("");
+            if mid.is_empty() || tried.iter().any(|item| item == mid) {
+                continue;
+            }
+            tried.push(mid.to_string());
+            let Ok(detail) = get_json(
+                &format!("https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg?albummid={}&format=json", urlencoding_lite(mid)),
+                "https://y.qq.com/",
+            ) else { continue; };
+            let Some(data) = detail.get("data") else { continue; };
+            let name = data.get("name").and_then(|v| v.as_str()).unwrap_or(&candidates[idx].1);
+            let singer = data.get("singername").and_then(|v| v.as_str()).unwrap_or(&candidates[idx].0);
+            let date = data.get("aDate").and_then(|v| v.as_str()).unwrap_or("");
+            let year: String = date.chars().take(4).collect();
+            let year = if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) { year } else { String::new() };
+            let genre = clean_album_field(data.get("genre").and_then(|v| v.as_str()).unwrap_or(""));
+            let company = clean_album_field(data.get("company").and_then(|v| v.as_str()).unwrap_or(""));
+            let desc = clean_album_desc(data.get("desc").and_then(|v| v.as_str()).unwrap_or(""));
+            let value = serde_json::json!({
+                "found": true, "source": "qq", "artist": singer, "album": name,
+                "year": year, "genre": genre, "company": company, "desc": desc
+            });
+            if !desc.is_empty() {
+                return Ok(value);
+            }
+            if basic.is_none() {
+                basic = Some(value);
+            }
+        }
+    }
+    basic.ok_or_else(|| anyhow!("qq album miss"))
+}
+
+fn netease_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
+    let mut basic: Option<serde_json::Value> = None;
+    let mut tried: Vec<i64> = Vec::new();
+    for query in album_search_queries(artist, album) {
+        let url = format!(
+            "https://music.163.com/api/search/get/web?s={}&type=10&offset=0&total=true&limit=8",
+            urlencoding_lite(&query)
+        );
+        let Ok(search) = get_json(&url, "https://music.163.com/") else { continue; };
+        let list = search.pointer("/result/albums").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let candidates: Vec<(String, String)> = list
+            .iter()
+            .map(|item| (
+                item.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            ))
+            .collect();
+        let mut order: Vec<(usize, i32)> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, (cand_artist, cand_album))| (i, album_match_score(cand_artist, cand_album, artist, album)))
+            .filter(|(_, score)| *score >= 70)
+            .collect();
+        order.sort_by(|a, b| b.1.cmp(&a.1));
+        for (idx, _) in order.into_iter().take(3) {
+            let Some(id) = list[idx].get("id").and_then(|v| v.as_i64()) else { continue; };
+            if tried.contains(&id) {
+                continue;
+            }
+            tried.push(id);
+            let Ok(detail) = get_json(&format!("https://music.163.com/api/v1/album/{id}"), "https://music.163.com/") else { continue; };
+            let Some(data) = detail.get("album") else { continue; };
+            let name = data.get("name").and_then(|v| v.as_str()).unwrap_or(&candidates[idx].1);
+            let singer = data.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or(&candidates[idx].0);
+            let desc = clean_album_desc(data.get("description").and_then(|v| v.as_str()).unwrap_or(""));
+            let company = clean_album_field(data.get("company").and_then(|v| v.as_str()).unwrap_or(""));
+            let genre = clean_album_field(data.get("tags").and_then(|v| v.as_str()).unwrap_or(""));
+            let ms = data.get("publishTime").and_then(|v| v.as_i64()).unwrap_or(0);
+            let year = if ms > 0 { year_from_unix_ms(ms) } else { String::new() };
+            let value = serde_json::json!({
+                "found": true, "source": "netease", "artist": singer, "album": name,
+                "year": year, "genre": genre, "company": company, "desc": desc
+            });
+            if !desc.is_empty() {
+                return Ok(value);
+            }
+            if basic.is_none() {
+                basic = Some(value);
+            }
+        }
+    }
+    basic.ok_or_else(|| anyhow!("netease album miss"))
+}
+
+fn clean_album_desc(text: &str) -> String {
+    let mut out = text.replace("\r\n", "\n").replace('\r', "\n").replace("&nbsp;", " ");
+    for tag in ["<br/>", "<br />", "<br>", "</p>"] {
+        out = out.replace(tag, "\n");
+    }
+    out.trim().to_string()
+}
+
+fn clean_album_field(text: &str) -> String {
+    let text = text.trim();
+    if text == "未确定" { String::new() } else { text.to_string() }
+}
+
+fn year_from_unix_ms(ms: i64) -> String {
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    year.to_string()
+}
+
+fn album_norm(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn bigram_dice(a: &str, b: &str) -> f64 {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.len() < 2 || bc.len() < 2 {
+        return 0.0;
+    }
+    let mut bgrams: Vec<String> = bc.windows(2).map(|w| w.iter().collect()).collect();
+    let mut matched = 0usize;
+    for w in ac.windows(2) {
+        let s: String = w.iter().collect();
+        if let Some(pos) = bgrams.iter().position(|x| *x == s) {
+            matched += 1;
+            bgrams.remove(pos);
+        }
+    }
+    (2 * matched) as f64 / ((ac.len() - 1 + bc.len() - 1) as f64)
+}
+
+fn strip_bracketed(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    for ch in text.chars() {
+        match ch {
+            '(' | '[' | '（' | '【' => depth += 1,
+            ')' | ']' | '）' | '】' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn album_variants(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut add = |value: String| {
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    let raw = text.trim();
+    add(album_norm(raw));
+    let no_brackets = strip_bracketed(raw);
+    add(album_norm(&no_brackets));
+    for source in [raw, no_brackets.as_str()] {
+        if let Some(idx) = source.rfind(" - ") {
+            let tail = source[idx + 3..].trim();
+            add(album_norm(tail));
+            add(album_norm(&strip_bracketed(tail)));
+        }
+    }
+    out
+}
+
+fn album_match_score(cand_artist: &str, cand_album: &str, artist: &str, album: &str) -> i32 {
+    let qa = album_norm(album);
+    if qa.is_empty() {
+        return -1000;
+    }
+    let q_variants = album_variants(album);
+    let c_variants = album_variants(cand_album);
+    let mut best_sim = -1000;
+    for q in &q_variants {
+        for c in &c_variants {
+            if q.is_empty() || c.is_empty() {
+                continue;
+            }
+            let sim = if q == c {
+                100
+            } else if q.contains(c) || c.contains(q) {
+                70
+            } else {
+                (bigram_dice(q, c) * 50.0).round() as i32
+            };
+            if sim > best_sim {
+                best_sim = sim;
+            }
+        }
+    }
+    if best_sim < -500 {
+        return -1000;
+    }
+    let mut score = best_sim;
+    let qr = album_norm(artist);
+    let cr = album_norm(cand_artist);
+    if !qr.is_empty() {
+        if !cr.is_empty() && (qr == cr || cr.contains(&qr) || qr.contains(&cr)) {
+            score += 45;
+        } else {
+            let parts: Vec<String> = artist
+                .split(|c: char| c.is_whitespace() || matches!(c, '/' | '&' | ',' | ';' | '、' | '·' | '×'))
+                .map(album_norm)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.iter().any(|p| !cr.is_empty() && (cr.contains(p) || p.contains(&cr))) {
+                score += 30;
+            } else if !cr.is_empty() && qa.contains(&cr) {
+                // Folder-style album names often embed the artist, e.g.
+                // "1963 - The Beatles - Please Please Me".
+                score += 25;
+            } else {
+                score -= 90;
+            }
+        }
+    }
+    score
+}
+
 fn fetch_lyric_source(source: &str, track: &Track) -> Result<String> {
     match source {
         "lrclib" => fetch_lrclib(&track.title, &track.artist),
@@ -1780,31 +2141,145 @@ fn fetch_lrclib(title: &str, artist: &str) -> Result<String> {
 fn parse_lrc(text: &str) -> Vec<serde_json::Value> {
     let mut lines = Vec::new();
     for raw in text.lines() {
-        let raw = raw.trim().trim_start_matches('\u{feff}');
-        if !raw.starts_with('[') {
-            if !raw.is_empty() {
-                lines.push(serde_json::json!({"time": 0.0, "text": raw}));
+        let line = strip_lyric_marks(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let mut body = line;
+        if line.starts_with('[') {
+            let mut rest = line;
+            let mut times = Vec::new();
+            let mut metadata = false;
+            while rest.starts_with('[') {
+                let Some(end) = rest.find(']') else { break; };
+                let tag = &rest[1..end];
+                rest = strip_lyric_marks(&rest[end + 1..]);
+                if let Some(time) = parse_lrc_time(tag) {
+                    times.push(time);
+                } else {
+                    metadata = true;
+                }
             }
+            if !times.is_empty() {
+                let (clean, _) = split_enhanced_text(rest);
+                if clean.is_empty() {
+                    continue;
+                }
+                for time in times {
+                    lines.push(serde_json::json!({"time": time, "text": clean}));
+                }
+                continue;
+            }
+            if metadata {
+                let text = rest.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                body = text;
+            } else {
+                body = rest.trim();
+            }
+        }
+        let (clean, first) = split_enhanced_text(body);
+        if clean.is_empty() {
             continue;
         }
-        let Some(end) = raw.find(']') else { continue };
-        let stamp = &raw[1..end];
-        let lyric = raw[end + 1..].trim();
-        if lyric.is_empty() {
-            continue;
-        }
-        if let Some(time) = parse_stamp(stamp) {
-            lines.push(serde_json::json!({"time": time, "text": lyric}));
-        }
+        lines.push(serde_json::json!({"time": first.unwrap_or(0.0), "text": clean}));
     }
+    lines.sort_by(|a, b| {
+        let at = a.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let bt = b.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        at.partial_cmp(&bt).unwrap_or(std::cmp::Ordering::Equal)
+    });
     lines
 }
 
-fn parse_stamp(stamp: &str) -> Option<f64> {
-    let (min, rest) = stamp.split_once(':')?;
-    let minutes: f64 = min.parse().ok()?;
-    let seconds: f64 = rest.parse().ok()?;
+fn strip_lyric_marks(text: &str) -> &str {
+    text.trim_matches(|ch: char| {
+        ch.is_whitespace()
+            || matches!(ch, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}')
+    })
+}
+
+fn parse_lrc_time(tag: &str) -> Option<f64> {
+    let tag = tag.trim();
+    if tag.is_empty() || tag.contains(char::is_alphabetic) {
+        return None;
+    }
+    let (mm, ss) = tag.split_once(':')?;
+    if let Some((sec, frac)) = ss.split_once(':') {
+        let minutes: f64 = mm.parse().ok()?;
+        let seconds: f64 = sec.parse().ok()?;
+        let centi: f64 = frac.parse().ok()?;
+        return Some(minutes * 60.0 + seconds + centi / 100.0);
+    }
+    let minutes: f64 = mm.parse().ok()?;
+    let seconds: f64 = ss.parse().ok()?;
     Some(minutes * 60.0 + seconds)
+}
+
+fn is_latin_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '\'' | '\u{2019}' | '-')
+}
+
+fn needs_space_between(left: &str, right: &str) -> bool {
+    let Some(lc) = left.chars().rev().find(|c| !c.is_whitespace()) else { return false; };
+    let Some(rc) = right.chars().find(|c| !c.is_whitespace()) else { return false; };
+    is_latin_word_char(lc) && is_latin_word_char(rc)
+}
+
+/// Strip enhanced-LRC word timestamps (`<mm:ss.xx>`, inline `[mm:ss.xx]`) from
+/// a lyric line, returning the clean text plus the first word time if any.
+fn split_enhanced_text(body: &str) -> (String, Option<f64>) {
+    let body = strip_lyric_marks(body);
+    if body.is_empty() {
+        return (String::new(), None);
+    }
+    if !body.contains('<') && !body.contains('[') {
+        return (body.to_string(), None);
+    }
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut clean = String::new();
+    let mut first_time: Option<f64> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'<' || c == b'[' {
+            let close = if c == b'<' { b'>' } else { b']' };
+            if let Some(rel) = body[i + 1..].find(close as char) {
+                let tag = &body[i + 1..i + 1 + rel];
+                if let Some(time) = parse_lrc_time(tag) {
+                    if first_time.is_none() {
+                        first_time = Some(time);
+                    }
+                    i += 2 + rel;
+                    continue;
+                }
+            }
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() {
+            let next = bytes[i];
+            if next == b'<' || next == b'[' {
+                let close = if next == b'<' { b'>' } else { b']' };
+                if let Some(rel) = body[i + 1..].find(close as char) {
+                    if parse_lrc_time(&body[i + 1..i + 1 + rel]).is_some() {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let piece = body[start..i].trim();
+        if !piece.is_empty() {
+            if needs_space_between(&clean, piece) {
+                clean.push(' ');
+            }
+            clean.push_str(piece);
+        }
+    }
+    (clean.trim().to_string(), first_time)
 }
 
 fn urlencoding_lite(value: &str) -> String {

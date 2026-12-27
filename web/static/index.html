@@ -23,7 +23,7 @@
     .langsw i { position: absolute; top: 2px; bottom: 2px; left: 2px; width: calc(50% - 2px); border-radius: 999px; background: var(--on); transition: transform .18s ease; }
     .langsw.en i { transform: translateX(100%); }
     .langsw:not(.en) span:first-child, .langsw.en span:last-child { color: var(--accent); }
-    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 288px minmax(0, 1fr) 336px; background: var(--bg); }
+    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); background: var(--bg); }
     aside, .right { min-height: 0; overflow: hidden; background: var(--panel); display: flex; flex-direction: column; }
     .center { min-height: 0; overflow: hidden; background: var(--panel); display: flex; flex-direction: column; }
     aside { border-right: 1px solid var(--line); border-right-color: var(--line-soft); padding: 14px 12px 16px; }
@@ -61,6 +61,19 @@
     #lyrics { flex: 1; min-height: 0; overflow: auto; font-size: var(--lyric, 16px); line-height: 1.8; color: var(--lyricc); text-align: center; padding: 6px 8px 32vh; scroll-behavior: smooth; }
     #lyrics div { opacity: .68; padding: 2px 0; }
     #lyrics .on { color: var(--accent); font-size: calc(var(--lyric, 16px) + 3px); font-weight: 600; opacity: 1; }
+    #albumInfo { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 30px; scrollbar-width: thin; }
+    #albumInfo[hidden] { display: none; }
+    .albumhead { display: flex; gap: 18px; align-items: center; margin-bottom: 18px; }
+    #albumArt { width: 156px; height: 156px; border-radius: 14px; object-fit: cover; background: var(--card); box-shadow: 0 10px 28px rgba(0,0,0,.22); flex: 0 0 auto; }
+    .albumtitlewrap { min-width: 0; }
+    .albumkicker { font-size: 0.75rem; color: var(--accent); letter-spacing: .08em; margin-bottom: 4px; }
+    #albumName { margin: 0; font-size: 1.55rem; font-weight: 650; line-height: 1.25; word-break: break-word; }
+    #albumMeta { margin-top: 8px; font-size: 0.9rem; line-height: 1.6; }
+    .albumbody { max-width: 760px; margin: 0 auto; }
+    .albumlabel { font-size: 0.82rem; color: var(--muted); font-weight: 600; letter-spacing: .04em; margin-bottom: 8px; }
+    #albumDesc { font-size: 0.95rem; line-height: 1.8; color: var(--lyricc); white-space: pre-wrap; word-break: break-word; }
+    #albumDesc.albumstate { color: var(--muted); font-size: 0.88rem; }
+    body.album-preview #hero, body.album-preview #spec, body.album-preview #lyrics { display: none; }
     .right nav { display: inline-flex; align-self: flex-start; padding: 3px; margin: 0 0 10px; gap: 2px; background: var(--card); border-radius: 999px; flex: 0 0 auto; }
     .right nav button { background: transparent; padding: 5px 13px; font-size: 0.88rem; }
     .right nav button.on { background: var(--on); color: var(--accent); }
@@ -73,7 +86,7 @@
     .transport button { border: 1px solid transparent; border-radius: 10px; padding: 7px 11px; background: var(--card); color: var(--text); font-size: 0.9rem; white-space: nowrap; transition: border-color .15s, filter .15s; }
     .transport button:hover { border-color: var(--line); border-color: var(--line-soft); }
     .transport .chip { border-radius: 999px; padding: 5px 10px; font-size: 0.82rem; background: var(--card); color: var(--muted); }
-    .transport .chip.on { background: var(--on); color: var(--accent); }
+    .transport .chip.on { background: var(--on); color: var(--accent); font-weight: 600; }
     .seekbar { display: flex; align-items: center; gap: 10px; margin: 0; }
     .seekbar .meta { min-width: 3.4em; font-size: 0.78rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
     #elapsed { text-align: right; }
@@ -120,8 +133,8 @@
       #shownow, #showqueue, #showeq { display: none; }
     }
     @media (min-width: 901px) and (max-width: 1120px) {
-      .workspace { grid-template-columns: 236px minmax(0, 1fr) 288px; }
       .center { padding: 16px 18px; }
+      aside, .right { padding: 12px 10px 14px; }
       #cover { width: 118px; height: 118px; }
       #hero { gap: 14px; }
       #now { font-size: 1.3rem; }
@@ -144,6 +157,10 @@
       #hero { gap: 14px; align-items: flex-start; }
       #now { font-size: 1.25rem; }
       #lyrics { padding: 4px 4px 28vh; }
+      #albumArt { width: 112px; height: 112px; }
+      .albumhead { gap: 14px; align-items: flex-start; margin-bottom: 14px; }
+      #albumName { font-size: 1.25rem; }
+      #albumDesc { font-size: 0.92rem; line-height: 1.7; }
       footer { padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); gap: 6px; }
       .transport { gap: 6px; }
       .transport button { padding: 7px 8px; font-size: 0.86rem; }
@@ -182,6 +199,20 @@
       <div id="list"></div>
     </aside>
     <section class="center">
+      <div id="albumInfo" hidden>
+        <div class="albumhead">
+          <img id="albumArt" alt="">
+          <div class="albumtitlewrap">
+            <div class="albumkicker" data-i18n="album">专辑</div>
+            <h2 id="albumName"></h2>
+            <div class="meta" id="albumMeta"></div>
+          </div>
+        </div>
+        <div class="albumbody">
+          <div class="albumlabel" data-i18n="albuminfo">专辑介绍</div>
+          <div id="albumDesc"></div>
+        </div>
+      </div>
       <div id="hero">
         <img id="cover" alt="">
         <div>
@@ -318,6 +349,7 @@
         sleep15:"15 分钟", sleep30:"30 分钟", sleepend:"本曲后停", sleep0:"取消定时", prev:"上一首", play:"播放", pause:"暂停", next:"下一首", volume:"音量",
         shuffle:"随机", shuffleon:"随机开", repeat:"循环", repeatall:"全部循环", repeatone:"单曲循环", star:"加星", starred:"已加星",
         now:"正在播放", search:"搜索", reading:"读取曲库…", scanning:"扫描中 ", tracks:" 首",
+        album:"专辑", albuminfo:"专辑介绍", loadingAlbum:"正在获取专辑介绍…", noAlbumInfo:"暂无这张专辑的介绍。",
         up:"上一级", recent:"最近播放", savepl:"存为歌单", plname:"歌单名称", idle:"未播放", resume:"上次听到这里",
         preparing:"准备中 ", finding:"查找歌词…", nolyrics:"暂无歌词", theme:"主题", language:"语言", uifont:"界面字号", size:"字号",
         uisize:"界面", lyricsize:"歌词", small:"小", mid:"中", large:"大", xlarge:"特大", lookup:"自动联网查歌词",
@@ -338,6 +370,7 @@
         sleep15:"15 min", sleep30:"30 min", sleepend:"Stop after track", sleep0:"Cancel timer", prev:"Prev", play:"Play", pause:"Pause", next:"Next", volume:"Volume",
         shuffle:"Shuffle", shuffleon:"Shuffle on", repeat:"Repeat", repeatall:"Repeat all", repeatone:"Repeat one", star:"Star", starred:"Starred",
         now:"Now playing", search:"Search", reading:"Loading library…", scanning:"Scanning ", tracks:" tracks",
+        album:"Album", albuminfo:"About this album", loadingAlbum:"Loading album info…", noAlbumInfo:"No album description found.",
         up:"Up", recent:"Recently played", savepl:"Save as playlist", plname:"Playlist name", idle:"Not playing", resume:"Paused here",
         preparing:"Preparing ", finding:"Looking up lyrics…", nolyrics:"No lyrics", theme:"Theme", language:"Language", uifont:"Interface size", size:"Text size",
         uisize:"UI", lyricsize:"Lyrics", small:"S", mid:"M", large:"L", xlarge:"XL", lookup:"Look up lyrics online automatically",
@@ -353,10 +386,11 @@
     };
     const lyricSources = ["local","lrclib","netease","qq","kugou","kuwo","lyrics.ovh"];
     let view = "folders", libraryView = "folders", path = "", queue = [], playQueue = [], index = -1;
-    let shuffle = false, repeat = 0, gains = presets.flat.slice(), eqOn = true, rgMode = "off";
+    let shuffle = false, repeat = 0, gains = presets.flat.slice(), eqOn = true, rgMode = "off", eqPreset = "";
     let lyricLines = [], lyricOffset = 0, sleepTimer = 0, stopAfterTrack = false;
     let audioCtx, filters, sourceNode, analyser, specData, ab = null, cueEnd = null, seeking = false;
     let current = null, volume = 1, sessionPosition = 0;
+    let albumContext = null, albumInfo = null, albumInfoToken = 0;
     let hpf, lpf, splitter, merger, delayL, delayR, surDelayL, surDelayR, compressor, preampNode;
     let gainLL, gainLR, gainRL, gainRR, phaseNode, dryL, dryR, xfL, xfR, surL, surR, surInvL, surInvR;
     let settings = {
@@ -389,6 +423,7 @@
       paintLyricSources();
       paintPaneButtons();
       paintLangSwitch();
+      if (albumContext) renderAlbumInfo();
     }
     function paintLangSwitch() {
       const sw = document.getElementById("langsw");
@@ -617,6 +652,7 @@
     }
     async function render() {
       crumb.textContent = "";
+      if (view !== "folders") clearAlbumContext();
       if (view === "folders") return browse();
       if (view === "artists") {
         const rows = await (await fetch("/api/artists")).json();
@@ -662,6 +698,12 @@
         list.appendChild(btn);
       });
       queue = data.tracks;
+      const first = data.tracks[0];
+      if (first && first.album && first.album.trim()) {
+        setAlbumContext({ artist: first.artist || "", album: first.album, coverId: first.id });
+      } else {
+        clearAlbumContext();
+      }
       data.tracks.forEach((track, i) => list.appendChild(trackButton(track, i)));
     }
     async function openList(params) {
@@ -669,7 +711,99 @@
       const data = await (await fetch("/api/list?" + q)).json();
       queue = data.tracks || data;
       crumb.textContent = params.album || params.artist || params.genre || t("favorites");
+      if (params.album) {
+        const first = queue.find((track) => track.album === params.album) || queue[0];
+        setAlbumContext({ artist: params.artist || (first && first.artist) || "", album: params.album, coverId: first ? first.id : "" });
+      } else {
+        clearAlbumContext();
+      }
       paintTracks(queue);
+    }
+    function setAlbumContext(ctx) {
+      const artist = ((ctx && ctx.artist) || "").trim();
+      const album = ((ctx && ctx.album) || "").trim();
+      if (!album) { clearAlbumContext(); return; }
+      if (albumContext && albumContext.album === album && albumContext.artist === artist) {
+        if (ctx.coverId && !albumContext.coverId) albumContext.coverId = ctx.coverId;
+        updateCenterMode();
+        return;
+      }
+      albumContext = { artist, album, coverId: (ctx && ctx.coverId) || "" };
+      albumInfo = null;
+      albumInfoToken++;
+      const token = albumInfoToken;
+      renderAlbumInfo();
+      updateCenterMode();
+      fetchAlbumInfo(artist, album, token);
+    }
+    function clearAlbumContext() {
+      albumContext = null;
+      albumInfo = null;
+      albumInfoToken++;
+      updateCenterMode();
+    }
+    async function fetchAlbumInfo(artist, album, token) {
+      try {
+        const params = new URLSearchParams({ artist, album });
+        const res = await fetch("/api/albuminfo?" + params.toString());
+        const data = await res.json();
+        if (token !== albumInfoToken) return;
+        albumInfo = data && data.found ? data : { found: false };
+      } catch (err) {
+        if (token !== albumInfoToken) return;
+        albumInfo = { found: false };
+      }
+      renderAlbumInfo();
+      updateCenterMode();
+    }
+    function albumPreviewActive() {
+      if (!albumContext) return false;
+      if (!audio.paused) return false;
+      if (!audio.src) return true;
+      return !(current && current.album === albumContext.album);
+    }
+    function updateCenterMode() {
+      const preview = albumPreviewActive();
+      document.body.classList.toggle("album-preview", preview);
+      const infoEl = document.getElementById("albumInfo");
+      if (infoEl) infoEl.hidden = !preview;
+      if (preview) renderAlbumInfo();
+    }
+    function renderAlbumInfo() {
+      if (!albumContext) return;
+      const art = document.getElementById("albumArt");
+      if (art && !art.dataset.fallback) {
+        art.dataset.fallback = "1";
+        art.addEventListener("error", () => {
+          if (!art.src.endsWith("/logo.png")) art.src = "/logo.png";
+        });
+      }
+      if (albumContext.coverId) {
+        const src = "/api/cover/" + albumContext.coverId;
+        if (art.getAttribute("src") !== src) art.src = src;
+      } else if (!art.getAttribute("src")) {
+        art.src = "/logo.png";
+      }
+      const data = albumInfo || {};
+      document.getElementById("albumName").textContent = data.album || albumContext.album;
+      const metaBits = [
+        data.artist || albumContext.artist,
+        data.year || "",
+        data.genre || "",
+        data.company || ""
+      ].filter(Boolean);
+      document.getElementById("albumMeta").textContent = metaBits.join(" · ");
+      const descEl = document.getElementById("albumDesc");
+      if (!albumInfo) {
+        descEl.textContent = t("loadingAlbum");
+        descEl.classList.add("albumstate");
+      } else if (data.desc) {
+        descEl.textContent = data.desc;
+        descEl.classList.remove("albumstate");
+      } else {
+        descEl.textContent = t("noAlbumInfo");
+        descEl.classList.add("albumstate");
+      }
     }
     function paintTracks(tracks) {
       list.innerHTML = "";
@@ -881,7 +1015,7 @@
     function currentProfile(name) {
       return {
         name,
-        eq_on: eqOn, eq_gains: gains, replaygain: rgMode, volume,
+        eq_on: eqOn, eq_gains: gains, eq_preset: eqPreset, replaygain: rgMode, volume,
         preamp_db: settings.preamp_db, balance: settings.balance,
         crossfeed: settings.crossfeed, crossfeed_mix: settings.crossfeed_mix,
         surround: settings.surround, surround_amount: settings.surround_amount,
@@ -895,6 +1029,7 @@
       if (dsp.eq_on != null) eqOn = !!dsp.eq_on;
       if (Array.isArray(dsp.eq_gains) && dsp.eq_gains.length === 10) gains = dsp.eq_gains.slice();
       if (Array.isArray(dsp.eq_gains_db) && dsp.eq_gains_db.length === 10) gains = dsp.eq_gains_db.slice();
+      eqPreset = matchingPreset();
       if (dsp.replaygain) rgMode = dsp.replaygain;
       if (dsp.replaygain_mode) rgMode = dsp.replaygain_mode;
       ["preamp_db","balance","crossfeed","crossfeed_mix","surround","surround_amount","compressor","alc","mono","phase_invert","swap_lr","subsonic","ultrasonic"].forEach((key) => {
@@ -931,6 +1066,7 @@
       const info = await res.json();
       cueEnd = info.cue_end;
       audio.src = info.url;
+      updateCenterMode();
       applyGain(track);
       document.getElementById("now").textContent = track.title;
       document.getElementById("sub").textContent = [track.artist, track.album].filter(Boolean).join(" · ");
@@ -979,9 +1115,16 @@
       const tpos = position + lyricOffset;
       let active = 0;
       lyricLines.forEach((line, i) => { if (line.time <= tpos) active = i; });
-      lyricsEl.innerHTML = lyricLines.map((line, i) => "<div class='" + (i === active ? "on" : "") + "'>" + escapeHtml(line.text) + "</div>").join("");
+      lyricsEl.innerHTML = lyricLines.map((line, i) => "<div class='" + (i === active ? "on" : "") + "'>" + escapeHtml(cleanLyricText(line.text)) + "</div>").join("");
       const on = lyricsEl.querySelector(".on");
       if (on) on.scrollIntoView({ block: "center" });
+    }
+    function cleanLyricText(text) {
+      return String(text)
+        .replace(/<\s*\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\s*>/g, " ")
+        .replace(/\[\s*\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\s*\]/g, " ")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
     }
     function paintStars() {
       const box = document.getElementById("stars");
@@ -1018,7 +1161,7 @@
         queue: playQueue.map(t => t.id),
         index: Math.max(0, index),
         position: audio.currentTime || 0,
-        volume, eq_on: eqOn, eq_gains: gains, eq_preset: "",
+        volume, eq_on: eqOn, eq_gains: gains, eq_preset: eqPreset,
         replaygain: rgMode, shuffle, repeat, last_id: current ? current.id : ""
       };
       fetch("/api/session", { method: "POST", body: JSON.stringify(body) });
@@ -1031,6 +1174,7 @@
       document.getElementById("eqon").checked = eqOn;
       if (session.eq_gains && session.eq_gains.length === 10) gains = session.eq_gains;
       if (session.eq_preset && presets[session.eq_preset]) gains = presets[session.eq_preset].slice();
+      eqPreset = matchingPreset();
       rgMode = session.replaygain || "off";
       document.getElementById("rg").value = rgMode;
       shuffle = !!session.shuffle;
@@ -1050,6 +1194,7 @@
         document.getElementById("tech").textContent = formatBadge(current);
         paintStars();
       }
+      updateCenterMode();
     }
     audio.addEventListener("loadedmetadata", paintClock);
     audio.addEventListener("durationchange", paintClock);
@@ -1061,8 +1206,8 @@
       paintClock();
     });
     audio.addEventListener("ended", () => { if (stopAfterTrack) { stopAfterTrack = false; return; } next(); });
-    audio.addEventListener("play", () => document.getElementById("play").textContent = t("pause"));
-    audio.addEventListener("pause", () => { document.getElementById("play").textContent = t("play"); saveSession(); });
+    audio.addEventListener("play", () => { document.getElementById("play").textContent = t("pause"); updateCenterMode(); });
+    audio.addEventListener("pause", () => { document.getElementById("play").textContent = t("play"); updateCenterMode(); saveSession(); });
     document.getElementById("play").onclick = async () => {
       ensureEq();
       if (audioCtx.state === "suspended") await audioCtx.resume();
@@ -1116,7 +1261,7 @@
       const text = await file.text();
       const parsed = parseAutoEq(text);
       if (!parsed) { alert(t("autoeq")); return; }
-      gains = parsed.gains; eqOn = true;
+      gains = parsed.gains; eqOn = true; eqPreset = matchingPreset();
       if (parsed.preamp) { settings.preamp_db = parsed.preamp; }
       applySettingsToControls(); drawEq(); saveSettings(); saveSession();
     };
@@ -1210,14 +1355,33 @@
       const rect = e.currentTarget.getBoundingClientRect();
       setLang(e.clientX - rect.left < rect.width / 2 ? "zh" : "en");
     };
+    function matchingPreset() {
+      return Object.keys(presets).find((name) =>
+        presets[name].every((value, i) => Math.abs((Number(gains[i]) || 0) - value) < 0.01)
+      ) || "";
+    }
+    function markPresets() {
+      document.querySelectorAll("#presets button").forEach((btn) => {
+        const on = btn.dataset.preset === eqPreset;
+        btn.classList.toggle("on", on);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+    }
     function paintPresets() {
       const presetBox = document.getElementById("presets");
       presetBox.innerHTML = "";
       Object.keys(presets).forEach((key) => {
         const btn = document.createElement("button");
-        btn.className = "chip";
+        btn.type = "button";
+        btn.dataset.preset = key;
+        btn.className = "chip" + (eqPreset === key ? " on" : "");
+        btn.setAttribute("aria-pressed", eqPreset === key ? "true" : "false");
         btn.textContent = t(key);
-        btn.onclick = () => { gains = presets[key].slice(); applyEq(); drawEq(); saveSession(); };
+        btn.onclick = () => {
+          eqPreset = key;
+          gains = presets[key].slice();
+          applyEq(); drawEq(); paintPresets(); saveSession();
+        };
         presetBox.appendChild(btn);
       });
     }
@@ -1243,7 +1407,12 @@
       freqs.forEach((freq, i) => {
         const label = document.createElement("label");
         label.innerHTML = freq + "<input type='range' min='-12' max='12' step='0.5' value='" + gains[i] + "'>";
-        label.querySelector("input").oninput = (e) => { gains[i] = Number(e.target.value); applyEq(); };
+        label.querySelector("input").oninput = (e) => {
+          gains[i] = Number(e.target.value);
+          eqPreset = matchingPreset();
+          markPresets();
+          applyEq();
+        };
         label.querySelector("input").onchange = saveSession;
         box.appendChild(label);
       });
