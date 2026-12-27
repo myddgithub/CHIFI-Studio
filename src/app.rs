@@ -249,6 +249,27 @@ enum LyricsPick {
     Online(lyrics::LyricsProvider),
 }
 
+/// The album folder chosen in the library tree. While it is active its cover
+/// is shown and its information takes the place of lyrics; starting playback
+/// leaves the preview and brings the lyrics back.
+#[derive(Clone, Debug)]
+struct ActiveAlbum {
+    folder: PathBuf,
+    artist: String,
+    album: String,
+    /// First track in the folder: its cover is the album cover.
+    track: PathBuf,
+}
+
+#[derive(Clone, Debug, Default)]
+enum AlbumInfoState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(album_meta::AlbumInfo),
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SepTarget {
     base: PathBuf,
@@ -319,6 +340,13 @@ pub struct HiFiApp {
     album_meta_tracks_rx:
         Option<mpsc::Receiver<Result<(usize, Vec<album_meta::AlbumTrackMeta>), String>>>,
     album_meta_apply_rx: Option<mpsc::Receiver<Result<album_meta::ApplyReport, String>>>,
+    /// Album folder activated in the library tree (cover + info preview).
+    active_album: Option<ActiveAlbum>,
+    /// While true the album info replaces the lyrics in the lyrics panel.
+    album_preview: bool,
+    album_info: AlbumInfoState,
+    album_info_seq: u64,
+    album_info_rx: Option<mpsc::Receiver<(u64, Result<album_meta::AlbumInfo, String>)>>,
     last_snap_path: Option<PathBuf>,
     /// Previous-frame gapless_armed — falling edge re-primes after a seamless swap.
     prev_gapless_armed: bool,
@@ -1097,6 +1125,11 @@ impl HiFiApp {
             album_meta_search_rx: None,
             album_meta_tracks_rx: None,
             album_meta_apply_rx: None,
+            active_album: None,
+            album_preview: false,
+            album_info: AlbumInfoState::Idle,
+            album_info_seq: 0,
+            album_info_rx: None,
             last_snap_path: None,
             prev_gapless_armed: false,
             shuffle: false,
@@ -1920,6 +1953,148 @@ impl HiFiApp {
         );
         Self::open_path_in_os(Path::new(&url));
         self.status_line = self.tr().tf("google_opened", query);
+    }
+
+    fn album_preview_active(&self) -> bool {
+        self.album_preview && self.active_album.is_some()
+    }
+
+    fn track_in_folder(track: &crate::library::Track, folder: &Path) -> bool {
+        crate::library::folder_contains(Path::new(&track.folder), folder)
+            || crate::library::folder_contains(&track.path, folder)
+    }
+
+    /// Track the play button should start while an album is activated: the
+    /// selected track when it belongs to this album, otherwise the first one.
+    fn album_preview_play_index(&self) -> Option<usize> {
+        if !self.album_preview_active() {
+            return None;
+        }
+        let album = self.active_album.as_ref()?;
+        if let Some(idx) = self.selected {
+            if self
+                .library
+                .tracks
+                .get(idx)
+                .is_some_and(|track| Self::track_in_folder(track, &album.folder))
+            {
+                return Some(idx);
+            }
+        }
+        self.library
+            .tracks
+            .iter()
+            .position(|track| Self::track_in_folder(track, &album.folder))
+    }
+
+    fn clear_active_album(&mut self) {
+        self.active_album = None;
+        self.album_preview = false;
+        self.album_info = AlbumInfoState::Idle;
+        self.album_info_seq = self.album_info_seq.wrapping_add(1);
+        self.album_info_rx = None;
+    }
+
+    /// Selecting an album folder activates the album: its cover is shown and
+    /// its information is fetched for the lyrics panel. Playback is not
+    /// started and lyrics are not searched yet.
+    fn activate_album_folder(&mut self, folder: &Path) {
+        let Some(first_idx) = self
+            .library
+            .tracks
+            .iter()
+            .position(|track| Self::track_in_folder(track, folder))
+        else {
+            self.clear_active_album();
+            return;
+        };
+        let track = self.library.tracks[first_idx].clone();
+        let (guess_artist, guess_album) = crate::library::folder_album_guess(folder);
+        let artist = if track.artist.trim().is_empty() {
+            guess_artist
+        } else {
+            track.artist.trim().to_string()
+        };
+        let album = if track.album.trim().is_empty() {
+            guess_album
+        } else {
+            track.album.trim().to_string()
+        };
+        // Like the web player, choosing a folder also chooses its first track
+        // while nothing is playing, so the play button starts this album.
+        let snap = self.engine.snapshot();
+        let selected_in_folder = self
+            .selected
+            .and_then(|idx| self.library.tracks.get(idx))
+            .is_some_and(|track| Self::track_in_folder(track, folder));
+        if !snap.playing && !selected_in_folder {
+            self.selected = Some(first_idx);
+        }
+        self.album_preview = true;
+        // A cover lookup may have missed before; the album was now chosen by
+        // hand, so let the cover be looked up again.
+        self.cover_miss.remove(&track.path);
+        if let Some(cover) = track.cover.as_ref() {
+            self.cover_decode_miss.remove(cover);
+        }
+        let same = self.active_album.as_ref().is_some_and(|active| {
+            active.folder == folder && active.artist == artist && active.album == album
+        });
+        if same {
+            if matches!(
+                self.album_info,
+                AlbumInfoState::Idle | AlbumInfoState::Failed
+            ) && self.album_info_rx.is_none()
+            {
+                self.start_album_info(artist, album);
+            }
+            return;
+        }
+        self.active_album = Some(ActiveAlbum {
+            folder: folder.to_path_buf(),
+            artist: artist.clone(),
+            album: album.clone(),
+            track: track.path.clone(),
+        });
+        self.start_album_info(artist, album);
+    }
+
+    fn start_album_info(&mut self, artist: String, album: String) {
+        self.album_info_seq = self.album_info_seq.wrapping_add(1);
+        let seq = self.album_info_seq;
+        let (tx, rx) = mpsc::channel();
+        self.album_info_rx = Some(rx);
+        self.album_info = AlbumInfoState::Loading;
+        std::thread::Builder::new()
+            .name("album-info".into())
+            .spawn(move || {
+                let result = album_meta::lookup_album_info(&artist, &album);
+                let _ = tx.send((seq, result));
+            })
+            .ok();
+    }
+
+    fn poll_album_info(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.album_info_rx.take() {
+            match rx.try_recv() {
+                Ok((seq, result)) => {
+                    if seq == self.album_info_seq {
+                        self.album_info = match result {
+                            Ok(info) => AlbumInfoState::Ready(info),
+                            Err(_) => AlbumInfoState::Failed,
+                        };
+                        ctx.request_repaint();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.album_info_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.album_info = AlbumInfoState::Failed;
+                    ctx.request_repaint();
+                }
+            }
+        }
     }
 
     fn open_album_meta(&mut self, folder: PathBuf) {
@@ -2994,6 +3169,8 @@ impl HiFiApp {
         // A single-file album may ship a sidecar .cue instead of per-track
         // files. Treat that image as the CUE playlist, not one long track.
         if let Some(t) = self.library.tracks.get(idx).cloned() {
+            // Playing this album leaves the album preview and shows lyrics.
+            self.album_preview = false;
             if let Some(cue_idx) = self.auto_open_cue_for_audio(&t.path) {
                 self.play_cue(cue_idx);
                 return;
@@ -3087,6 +3264,7 @@ impl HiFiApp {
             self.status_line = self.tr().tf("cue_missing", &track.title);
             return;
         }
+        self.album_preview = false;
         self.refresh_stems();
         if let Some(lib) = self
             .library
@@ -3281,6 +3459,7 @@ impl HiFiApp {
             .zip(cue_audio.as_ref())
             .is_some_and(|(playing, audio)| m3u::same_path(playing, audio));
         if on_this_audio && !snap.finished {
+            self.album_preview = false;
             self.engine.send(EngineCommand::Resume);
         } else {
             self.play_cue(index);
@@ -5044,6 +5223,10 @@ impl HiFiApp {
         if self.cue_play_or_resume() {
             return;
         }
+        if let Some(i) = self.album_preview_play_index() {
+            self.play_index(i);
+            return;
+        }
         if snap.finished {
             if let Some(i) = self.selected {
                 self.play_index(i);
@@ -5987,20 +6170,29 @@ impl HiFiApp {
 
     /// Return known cover path immediately; kick off background resolve if needed.
     fn ensure_cover_path(&mut self) -> Option<PathBuf> {
-        let idx = self.selected.or_else(|| {
-            if let LibFilter::Folder(folder) = &self.lib_filter {
-                self.library.tracks.iter().position(|t| {
-                    Path::new(&t.folder) == folder.as_path()
-                        || t.folder.starts_with(&format!(
-                            "{}{}",
-                            folder.display(),
-                            std::path::MAIN_SEPARATOR
-                        ))
-                })
-            } else {
-                None
-            }
-        })?;
+        let album_preview = self.album_preview_active();
+        let album_track = if album_preview {
+            self.active_album.as_ref().map(|album| album.track.clone())
+        } else {
+            None
+        };
+        let idx = album_track
+            .and_then(|path| self.library.tracks.iter().position(|t| t.path == path))
+            .or(self.selected)
+            .or_else(|| {
+                if let LibFilter::Folder(folder) = &self.lib_filter {
+                    self.library.tracks.iter().position(|t| {
+                        Path::new(&t.folder) == folder.as_path()
+                            || t.folder.starts_with(&format!(
+                                "{}{}",
+                                folder.display(),
+                                std::path::MAIN_SEPARATOR
+                            ))
+                    })
+                } else {
+                    None
+                }
+            })?;
         // Return the known cover immediately. Do not stat it here: this runs
         // every UI frame, and a missing/renamed file on a stalled network share
         // used to freeze the window. The background decoder reports failures.
@@ -6022,7 +6214,9 @@ impl HiFiApp {
         self.cover_resolve_inflight.insert(path.clone());
         let tx = self.cover_resolve_tx.clone();
         let online = cover::OnlineCover {
-            lookup: self.online.auto_lookup(),
+            // Choosing an album by hand is a request in itself, so its cover
+            // may also be looked up online while the preview is shown.
+            lookup: self.online.auto_lookup() || album_preview,
             save_to_folder: self.online.save_to_music_folders,
         };
         std::thread::Builder::new()
@@ -6072,6 +6266,7 @@ impl HiFiApp {
         convert: &mut Option<PathBuf>,
         google: &mut Option<PathBuf>,
         album_meta: &mut Option<PathBuf>,
+        clicked: &mut Option<PathBuf>,
     ) {
         const INDENT: f32 = 14.0;
         const TOGGLE_W: f32 = 16.0;
@@ -6134,6 +6329,7 @@ impl HiFiApp {
                 }
                 if resp.clicked() {
                     *filter = LibFilter::Folder(node.path.clone());
+                    *clicked = Some(node.path.clone());
                 }
                 if is_sel && *scroll_to_sel {
                     resp.scroll_to_me(Some(egui::Align::Center));
@@ -6195,6 +6391,7 @@ impl HiFiApp {
                     convert,
                     google,
                     album_meta,
+                    clicked,
                 );
             }
         }
@@ -6411,6 +6608,7 @@ impl HiFiApp {
         let mut convert_folder: Option<PathBuf> = None;
         let mut google_folder: Option<PathBuf> = None;
         let mut album_meta_folder: Option<PathBuf> = None;
+        let mut clicked_folder: Option<PathBuf> = None;
         let filter_before = self.lib_filter.clone();
         let tree_sel = self.lib_tree_sel.clone();
         Self::show_folder_tree(
@@ -6434,17 +6632,23 @@ impl HiFiApp {
             &mut convert_folder,
             &mut google_folder,
             &mut album_meta_folder,
+            &mut clicked_folder,
         );
         if let LibFilter::Folder(folder) = self.lib_filter.clone() {
             self.lib_tree_sel = Some(folder.clone());
-            if self.lib_filter != filter_before {
+            let clicked_again = clicked_folder
+                .as_deref()
+                .is_some_and(|path| paths_eq(path, &folder));
+            if self.lib_filter != filter_before || clicked_again {
                 self.clear_cue();
                 self.auto_open_cue_for_folder(&folder);
+                self.activate_album_folder(&folder);
             }
-        } else if self.lib_filter != filter_before
-            && !matches!(self.lib_filter, LibFilter::Cue { .. })
-        {
-            self.lib_tree_sel = None;
+        } else if self.lib_filter != filter_before {
+            if !matches!(self.lib_filter, LibFilter::Cue { .. }) {
+                self.lib_tree_sel = None;
+            }
+            self.clear_active_album();
         }
         if let Some(folder) = remove_folder {
             self.remove_folder_from_library(&folder);
@@ -7369,6 +7573,9 @@ impl HiFiApp {
             || self.cache_usage_rx.is_some()
             || self.cache_clear_rx.is_some()
             || self.font_load_rx.is_some()
+            || self.album_info_rx.is_some()
+            || !self.cover_resolve_inflight.is_empty()
+            || !self.cover_decode_inflight.is_empty()
     }
 
     fn prepare_frame(
@@ -7473,6 +7680,7 @@ impl HiFiApp {
         self.poll_cover_jobs(ctx);
         self.poll_duration_probes();
         self.poll_album_meta();
+        self.poll_album_info(ctx);
         self.poll_upnp();
         self.poll_output_device_list();
         let snap = self.engine.snapshot();
@@ -7580,6 +7788,7 @@ impl HiFiApp {
             && snap.last_cmd.starts_with("LoadAndPlay");
         let mut skip_consumed = false;
         if path_changed {
+            self.album_preview = false;
             self.last_snap_path = snap.path.clone();
             self.view_start = None;
             self.view_secs = 4.0;
@@ -8102,6 +8311,8 @@ impl HiFiApp {
                                     self.engine.send(EngineCommand::Pause);
                                 } else if self.cue_play_or_resume() {
                                     // CUE playlist handling already resumed or started playback.
+                                } else if let Some(i) = self.album_preview_play_index() {
+                                    self.play_index(i);
                                 } else if snap.finished {
                                     if let Some(i) = self.selected {
                                         self.play_index(i);

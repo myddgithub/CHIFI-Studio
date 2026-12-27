@@ -1131,6 +1131,126 @@ impl HiFiApp {
 
     /// Apply a change to the online switches: save it, and let the current
     /// track look again for what an earlier setting did not allow.
+    /// Album preview in the lyrics slot: cover sits above in the centre
+    /// panel, this area shows the album's name, details and introduction.
+    fn draw_album_info_panel(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
+        let tr = self.tr();
+        let (rect, _response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        ui.painter().rect_filled(rect, 2.0, theme::BG_PANEL());
+        ui.painter()
+            .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
+        let Some(album) = self.active_album.clone() else {
+            return;
+        };
+        let info = match &self.album_info {
+            AlbumInfoState::Ready(info) => Some(info.clone()),
+            _ => None,
+        };
+        let loading = matches!(self.album_info, AlbumInfoState::Loading);
+        let title = info
+            .as_ref()
+            .map(|info| info.album.trim())
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if !album.album.trim().is_empty() {
+                    album.album.clone()
+                } else {
+                    album
+                        .folder
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                }
+            });
+        let artist = info
+            .as_ref()
+            .map(|info| info.artist.trim())
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| album.artist.clone());
+        let meta_bits: Vec<String> = match info.as_ref() {
+            Some(info) => [
+                artist,
+                info.year.clone(),
+                info.genre.clone(),
+                info.company.clone(),
+            ]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect(),
+            None => [artist]
+                .into_iter()
+                .filter(|text| !text.trim().is_empty())
+                .collect(),
+        };
+        let meta = meta_bits.join(" · ");
+        let desc = info
+            .as_ref()
+            .map(|info| info.desc.trim().to_string())
+            .filter(|text| !text.is_empty());
+        let placeholder = if loading {
+            tr.t("album_info_loading")
+        } else {
+            tr.t("album_info_none")
+        };
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(tr.t("album"))
+                        .color(theme::ACCENT())
+                        .small()
+                        .strong(),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(&title)
+                        .color(theme::TEXT_BRIGHT())
+                        .size(20.0)
+                        .strong(),
+                );
+                if !meta.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(&meta)
+                            .color(theme::TEXT_DIM())
+                            .size(13.0),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(tr.t("album_info_intro"))
+                    .color(theme::TEXT_DIM())
+                    .small()
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("album_info_scroll")
+                .max_height((height - 96.0).max(40.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match desc.as_deref() {
+                        Some(desc) => {
+                            ui.label(egui::RichText::new(desc).color(theme::TEXT()).size(14.0));
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(&placeholder)
+                                    .color(theme::TEXT_DIM())
+                                    .size(13.0),
+                            );
+                        }
+                    }
+                });
+        });
+    }
+
     pub(super) fn draw_lyrics_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -1140,6 +1260,10 @@ impl HiFiApp {
         snap: &crate::engine::player::PlayerSnapshot,
         info_only: bool,
     ) {
+        if self.album_preview_active() {
+            self.draw_album_info_panel(ui, width, height);
+            return;
+        }
         let tr = self.tr();
         let (rect, panel_response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
