@@ -3353,17 +3353,19 @@ fn expand_cues(app: &App) {
 fn expanded_cues(snapshot: &[Track]) -> Option<Vec<Track>> {
     let mut extra = Vec::new();
     let mut hide = std::collections::HashSet::new();
-    let mut cue_by_dir = std::collections::HashMap::<PathBuf, Option<PathBuf>>::new();
+    let mut cues_by_dir = std::collections::HashMap::<PathBuf, Vec<PathBuf>>::new();
+    let mut sheets = std::collections::HashMap::<PathBuf, Option<Vec<CueItem>>>::new();
     for track in snapshot {
         if track.source.contains("|SACD|") || track.source.contains("|CUE|") {
             continue;
         }
         let audio = Path::new(&track.source);
         let Some(dir) = audio.parent() else { continue };
-        let cue_path = cue_by_dir.entry(dir.to_path_buf()).or_insert_with(|| find_cue(audio)).clone();
-        let Some(cue_path) = cue_path else { continue };
-        let Ok(sheet) = parse_cue_file(&cue_path) else { continue };
-        let matched: Vec<_> = sheet.into_iter().filter(|item| same_file(&item.audio, audio)).collect();
+        let cues = cues_by_dir.entry(dir.to_path_buf()).or_insert_with(|| cue_files(dir));
+        let Some(cue_path) = pick_cue(audio, cues) else { continue };
+        let sheet = sheets.entry(cue_path.clone()).or_insert_with(|| parse_cue_file(&cue_path).ok());
+        let Some(sheet) = sheet else { continue };
+        let matched: Vec<_> = sheet.iter().filter(|item| same_file(&item.audio, audio)).cloned().collect();
         if matched.len() < 2 {
             continue;
         }
@@ -3395,6 +3397,7 @@ fn expanded_cues(snapshot: &[Track]) -> Option<Vec<Track>> {
     Some(tracks)
 }
 
+#[derive(Clone)]
 struct CueItem {
     number: u32,
     audio: PathBuf,
@@ -3405,21 +3408,26 @@ struct CueItem {
     end: Option<f64>,
 }
 
-fn find_cue(audio: &Path) -> Option<PathBuf> {
-    let dir = audio.parent()?;
+fn cue_files(dir: &Path) -> Vec<PathBuf> {
+    let mut cues: Vec<PathBuf> = fs::read_dir(dir).map(|entries| entries.flatten().map(|e| e.path()).filter(|p| {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cue"))
+    }).collect()).unwrap_or_default();
+    cues.sort();
+    cues
+}
+
+/// Prefers the cue sheet named after the audio file, falling back to the
+/// first cue sheet in the folder.
+fn pick_cue(audio: &Path, cues: &[PathBuf]) -> Option<PathBuf> {
     let stem = audio.file_stem()?.to_string_lossy().to_ascii_lowercase();
     let mut fallback = None;
-    let mut cues: Vec<PathBuf> = fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| {
-        p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cue"))
-    }).collect();
-    cues.sort();
     for path in cues {
         let same = path.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&stem));
         if same {
-            return Some(path);
+            return Some(path.clone());
         }
         if fallback.is_none() {
-            fallback = Some(path);
+            fallback = Some(path.clone());
         }
     }
     fallback
