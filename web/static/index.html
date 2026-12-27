@@ -385,6 +385,7 @@
       }
     };
     const lyricSources = ["local","lrclib","netease","qq","kugou","kuwo","lyrics.ovh"];
+    const COVER_PLACEHOLDER = "data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 240'><rect width='240' height='240' rx='24' fill='#24272d'/><text x='120' y='158' text-anchor='middle' font-family='sans-serif' font-size='120' fill='#8fa3b8' opacity='.55'>♪</text></svg>");
     let view = "folders", libraryView = "folders", path = "", queue = [], playQueue = [], index = -1;
     let shuffle = false, repeat = 0, gains = presets.flat.slice(), eqOn = true, rgMode = "off", eqPreset = "";
     let lyricLines = [], lyricOffset = 0, sleepTimer = 0, stopAfterTrack = false;
@@ -704,6 +705,17 @@
       } else {
         clearAlbumContext();
       }
+      const desktop = window.matchMedia("(min-width: 901px)").matches;
+      if (desktop && data.tracks.length) {
+        // On wide screens the folder list stops at album folders; the tracks
+        // of the opened folder are shown in the right-hand queue pane.
+        if (audio.paused) {
+          playQueue = data.tracks.slice();
+          index = 0;
+          selectTrack(0);
+        }
+        return;
+      }
       data.tracks.forEach((track, i) => list.appendChild(trackButton(track, i)));
     }
     async function openList(params) {
@@ -714,6 +726,14 @@
       if (params.album) {
         const first = queue.find((track) => track.album === params.album) || queue[0];
         setAlbumContext({ artist: params.artist || (first && first.artist) || "", album: params.album, coverId: first ? first.id : "" });
+        if (window.matchMedia("(min-width: 901px)").matches) {
+          if (audio.paused && queue.length) {
+            playQueue = queue.slice();
+            index = 0;
+            selectTrack(0);
+          }
+          return;
+        }
       } else {
         clearAlbumContext();
       }
@@ -775,17 +795,21 @@
     function renderAlbumInfo() {
       if (!albumContext) return;
       const art = document.getElementById("albumArt");
-      if (art && !art.dataset.fallback) {
-        art.dataset.fallback = "1";
+      if (art && !art.dataset.bound) {
+        art.dataset.bound = "1";
         art.addEventListener("error", () => {
-          if (!art.src.endsWith("/logo.png")) art.src = "/logo.png";
+          if (!art.src.startsWith("data:image/svg+xml")) art.src = COVER_PLACEHOLDER;
         });
       }
       if (albumContext.coverId) {
         const src = "/api/cover/" + albumContext.coverId;
-        if (art.getAttribute("src") !== src) art.src = src;
-      } else if (!art.getAttribute("src")) {
-        art.src = "/logo.png";
+        if (art.dataset.cover !== src) {
+          art.dataset.cover = src;
+          art.src = src;
+        }
+      } else {
+        delete art.dataset.cover;
+        if (art.src !== COVER_PLACEHOLDER) art.src = COVER_PLACEHOLDER;
       }
       const data = albumInfo || {};
       document.getElementById("albumName").textContent = data.album || albumContext.album;
@@ -815,11 +839,17 @@
     function trackButton(track, i) {
       const btn = document.createElement("button");
       btn.className = "track" + (current && current.id === track.id ? " on" : "");
+      btn.dataset.track = track.id;
       const star = track.rating ? " " + "★".repeat(Math.min(5, track.rating)) : "";
       btn.innerHTML = "<span><div>" + escapeHtml(track.title) + star + "</div><div class='meta'>" + escapeHtml([track.artist, track.album].filter(Boolean).join(" · ")) + "</div></span><span class='badge'>" + escapeHtml(formatBadge(track)) + "</span>";
       btn.onclick = () => selectTrack(i);
       btn.oncontextmenu = (event) => { event.preventDefault(); addNext(track); };
       return btn;
+    }
+    function markSelectedTrack() {
+      document.querySelectorAll("#list .track").forEach((btn) => {
+        btn.classList.toggle("on", !!current && btn.dataset.track === current.id);
+      });
     }
     function selectTrack(i) {
       if (!queue.length && playQueue.length) queue = playQueue;
@@ -850,14 +880,16 @@
       document.getElementById("elapsed").textContent = "0:00";
       document.getElementById("dur").textContent = "0:00";
       document.getElementById("seek").value = 0;
-      pickedTrack = true;
+      pickedTrack = false;
       paintStars();
-      const scroll = list.scrollTop;
-      paintTracks(queue);
-      list.scrollTop = scroll;
+      markSelectedTrack();
       paintQueue();
+      if (track.album && track.album.trim()) {
+        setAlbumContext({ artist: track.artist || "", album: track.album, coverId: track.id });
+      } else {
+        clearAlbumContext();
+      }
       updateCenterMode();
-      loadLyrics(track.id);
       saveSession();
     }
     function formatBadge(track) {
@@ -879,7 +911,7 @@
         const btn = document.createElement("button");
         btn.className = "track" + (i === index ? " on" : "");
         btn.innerHTML = "<span>" + escapeHtml(track.title) + "<div class='meta'>" + escapeHtml(track.artist || "") + "</div></span><span class='badge'>" + escapeHtml(track.format) + "</span>";
-        btn.onclick = () => { queue = playQueue; playAt(i); };
+        btn.onclick = () => { queue = playQueue; selectTrack(i); };
         btn.oncontextmenu = (event) => { event.preventDefault(); playQueue.splice(i, 1); if (index > i) index--; paintQueue(); saveSession(); };
         box.appendChild(btn);
       });
@@ -1096,6 +1128,7 @@
       const track = queue[index];
       current = track;
       pickedTrack = true;
+      markSelectedTrack();
       if (!playQueue.some(item => item.id === track.id)) playQueue = queue.slice();
       else {
         const found = playQueue.findIndex(item => item.id === track.id);
@@ -1542,6 +1575,10 @@
       }
       return points[points.length - 1][1];
     }
+    document.getElementById("cover").addEventListener("error", () => {
+      const img = document.getElementById("cover");
+      if (!img.src.startsWith("data:image/svg+xml")) img.src = COVER_PLACEHOLDER;
+    });
     drawEq();
     paintPresets();
     paintLyricSources();

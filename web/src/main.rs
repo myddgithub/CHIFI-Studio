@@ -1322,13 +1322,52 @@ fn set_rating(app: &App, id: &str, rating: u8) {
 
 fn serve_cover(request: Request, app: &App, id: &str) -> Result<()> {
     let track = find_track(app, id)?;
-    let path = extracted_cover(app, &track).ok_or_else(|| anyhow!("no cover"))?;
+    let path = extracted_cover(app, &track)
+        .or_else(|| fetch_online_cover(app, &track))
+        .ok_or_else(|| anyhow!("no cover"))?;
     let mime = match extension(&path).as_deref() {
         Some("png") => "image/png",
         Some("webp") => "image/webp",
         _ => "image/jpeg",
     };
     serve_file(request, &path, mime)
+}
+
+fn find_cover_in_dir(folder: &Path) -> Option<PathBuf> {
+    for name in [
+        "cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "folder.jpg", "folder.jpeg",
+        "folder.png", "folder.webp", "front.jpg", "front.jpeg", "front.png", "album.jpg",
+        "albumart.jpg", "artwork.jpg",
+    ] {
+        let path = folder.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let entries = fs::read_dir(folder).ok()?;
+    let mut loose: Vec<(u8, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = extension(&path).unwrap_or_default().to_lowercase();
+        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+            continue;
+        }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+        let rank = if matches!(stem, "cover" | "folder" | "front" | "album" | "albumart" | "artwork") {
+            0
+        } else if stem.contains("cover") || stem.contains("front") || stem.contains("folder") || stem.contains("artwork") || stem.contains("album") {
+            1
+        } else {
+            continue;
+        };
+        loose.push((rank, path));
+    }
+    loose.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    loose.into_iter().next().map(|(_, path)| path)
 }
 
 fn cover_path(track: &Track) -> Option<PathBuf> {
@@ -1339,12 +1378,43 @@ fn cover_path(track: &Track) -> Option<PathBuf> {
         }
     }
     let file = source_file(&track.source);
-    let folder = Path::new(file).parent()?;
-    for name in [
-        "cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "folder.jpg", "folder.png",
-        "front.jpg", "Cover.jpg", "Folder.jpg", "Front.jpg", "album.jpg",
-    ] {
-        let path = folder.join(name);
+    let source_folder = Path::new(file).parent();
+    if let Some(folder) = source_folder {
+        if let Some(path) = find_cover_in_dir(folder) {
+            return Some(path);
+        }
+    }
+    if !track.folder.is_empty() {
+        let folder = Path::new(&track.folder);
+        if folder.is_dir() {
+            if let Some(path) = find_cover_in_dir(folder) {
+                return Some(path);
+            }
+        }
+    }
+    if let Some(parent) = source_folder.and_then(|folder| folder.parent()) {
+        if let Some(path) = find_cover_in_dir(parent) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn cover_cache_key(track: &Track) -> String {
+    let artist = track.artist.trim().to_lowercase();
+    let album = track.album.trim().to_lowercase();
+    if album.is_empty() {
+        track_id(&format!("onlinecover|track|{}", track.id))
+    } else {
+        track_id(&format!("onlinecover|{}|{}", artist, album))
+    }
+}
+
+fn online_cover_cached(app: &App, track: &Track) -> Option<PathBuf> {
+    let key = cover_cache_key(track);
+    let dir = app.data.join("covers");
+    for ext in ["jpg", "jpeg", "png", "webp"] {
+        let path = dir.join(format!("{key}.online.{ext}"));
         if path.is_file() {
             return Some(path);
         }
@@ -1360,8 +1430,14 @@ fn extracted_cover(app: &App, track: &Track) -> Option<PathBuf> {
     if cached.is_file() {
         return Some(cached);
     }
+    if let Some(path) = online_cover_cached(app, track) {
+        return Some(path);
+    }
     let input = source_file(&track.source);
     if !Path::new(input).is_file() {
+        return None;
+    }
+    if track.format.starts_with("iso") || track.source.contains("|SACD|") || extension(Path::new(input)).map(|e| e.eq_ignore_ascii_case("iso")).unwrap_or(false) {
         return None;
     }
     let _ = fs::create_dir_all(app.data.join("covers"));
@@ -1376,6 +1452,195 @@ fn extracted_cover(app: &App, track: &Track) -> Option<PathBuf> {
         let _ = fs::remove_file(&cached);
         None
     }
+}
+
+fn download_cover_bytes(url: &str) -> Option<Vec<u8>> {
+    let response = ureq::get(url)
+        .set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36")
+        .set("Referer", "https://y.qq.com/")
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+        .ok()?;
+    let mut bytes = Vec::new();
+    response.into_reader().take(8 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn is_image_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xd8]) || bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+        || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+fn cover_ext(bytes: &[u8], _url: &str) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return "png";
+    }
+    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "webp";
+    }
+    "jpg"
+}
+
+fn fetch_online_cover(app: &App, track: &Track) -> Option<PathBuf> {
+    if let Some(path) = online_cover_cached(app, track) {
+        return Some(path);
+    }
+    let key = cover_cache_key(track);
+    let dir = app.data.join("covers");
+    let miss = dir.join(format!("{key}.online.miss"));
+    if miss.is_file() {
+        return None;
+    }
+    let artist = track.artist.trim();
+    let album = track.album.trim();
+    let fetchers: [fn(&str, &str) -> Option<String>; 4] = [
+        itunes_cover_url,
+        deezer_cover_url,
+        qq_cover_url,
+        netease_cover_url,
+    ];
+    for fetcher in fetchers {
+        let Some(url) = fetcher(artist, album) else { continue; };
+        let Some(bytes) = download_cover_bytes(&url) else { continue; };
+        if bytes.len() < 256 || !is_image_bytes(&bytes) {
+            continue;
+        }
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join(format!("{key}.online.{}", cover_ext(&bytes, &url)));
+        if fs::write(&path, &bytes).is_ok() {
+            let _ = fs::remove_file(&miss);
+            return Some(path);
+        }
+    }
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(&miss, b"0");
+    None
+}
+
+fn cover_search_queries(artist: &str, album: &str) -> Vec<String> {
+    let mut queries = album_search_queries(artist, album);
+    if queries.is_empty() {
+        let fallback = if album.is_empty() { artist } else { album };
+        if !fallback.trim().is_empty() {
+            queries.push(fallback.trim().to_string());
+        }
+    }
+    queries.truncate(2);
+    queries
+}
+
+fn itunes_cover_url(artist: &str, album: &str) -> Option<String> {
+    for term in cover_search_queries(artist, album) {
+        let url = format!(
+            "https://itunes.apple.com/search?term={}&entity=album&limit=8",
+            urlencoding_lite(&term)
+        );
+        let Ok(value) = get_json_timeout(&url, "https://itunes.apple.com/", 5) else { continue; };
+        let Some(results) = value.get("results").and_then(|v| v.as_array()) else { continue; };
+        let mut best: Option<(i32, String)> = None;
+        for item in results {
+            let Some(art) = item.get("artworkUrl100").and_then(|v| v.as_str()) else { continue; };
+            let name = item.get("collectionName").and_then(|v| v.as_str()).unwrap_or("");
+            let singer = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
+            let score = album_match_score(singer, name, artist, album);
+            if score < 70 || best.as_ref().map_or(false, |(best_score, _)| score <= *best_score) {
+                continue;
+            }
+            let hi = art.replace("100x100bb", "600x600bb").replace("100x100", "600x600");
+            best = Some((score, hi));
+        }
+        if let Some((_, url)) = best {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn deezer_cover_url(artist: &str, album: &str) -> Option<String> {
+    for term in cover_search_queries(artist, album) {
+        let url = format!(
+            "https://api.deezer.com/search/album?q={}&limit=8",
+            urlencoding_lite(&term)
+        );
+        let Ok(value) = get_json_timeout(&url, "https://www.deezer.com/", 5) else { continue; };
+        let Some(list) = value.get("data").and_then(|v| v.as_array()) else { continue; };
+        let mut best: Option<(i32, String)> = None;
+        for item in list {
+            let art = ["cover_xl", "cover_big", "cover_medium"]
+                .iter()
+                .find_map(|key| item.get(*key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()));
+            let Some(art) = art else { continue; };
+            let name = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let singer = item.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("");
+            let score = album_match_score(singer, name, artist, album);
+            if score < 70 || best.as_ref().map_or(false, |(best_score, _)| score <= *best_score) {
+                continue;
+            }
+            best = Some((score, art.to_string()));
+        }
+        if let Some((_, url)) = best {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn qq_cover_url(artist: &str, album: &str) -> Option<String> {
+    for query in cover_search_queries(artist, album) {
+        let url = format!(
+            "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={}&t=8&format=json&p=1&n=8&cr=1&new_json=1",
+            urlencoding_lite(&query)
+        );
+        let Ok(search) = get_json_timeout(&url, "https://y.qq.com/", 5) else { continue; };
+        let Some(list) = search.pointer("/data/album/list").and_then(|v| v.as_array()) else { continue; };
+        let mut best: Option<(i32, String)> = None;
+        for item in list {
+            let mid = item.get("albumMID").and_then(|v| v.as_str()).unwrap_or("");
+            let name = item.get("albumName").and_then(|v| v.as_str()).unwrap_or("");
+            let singer = item.get("singerName").and_then(|v| v.as_str()).unwrap_or("");
+            if mid.is_empty() {
+                continue;
+            }
+            let score = album_match_score(singer, name, artist, album);
+            if score < 70 || best.as_ref().map_or(false, |(best_score, _)| score <= *best_score) {
+                continue;
+            }
+            best = Some((score, mid.to_string()));
+        }
+        if let Some((_, mid)) = best {
+            return Some(format!("https://y.gtimg.cn/music/photo_new/T002R800x800M000{mid}.jpg"));
+        }
+    }
+    None
+}
+
+fn netease_cover_url(artist: &str, album: &str) -> Option<String> {
+    for query in cover_search_queries(artist, album).into_iter().take(2) {
+        let url = format!(
+            "https://music.163.com/api/search/get/web?s={}&type=10&offset=0&total=true&limit=8",
+            urlencoding_lite(&query)
+        );
+        let Ok(search) = get_json_timeout(&url, "https://music.163.com/", 5) else { continue; };
+        let Some(list) = search.pointer("/result/albums").and_then(|v| v.as_array()) else { continue; };
+        let mut best: Option<(i32, i64)> = None;
+        for item in list {
+            let Some(id) = item.get("id").and_then(|v| v.as_i64()) else { continue; };
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let singer = item.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("");
+            let score = album_match_score(singer, name, artist, album);
+            if score < 70 || best.as_ref().map_or(false, |(best_score, _)| score <= *best_score) {
+                continue;
+            }
+            best = Some((score, id));
+        }
+        if let Some((_, id)) = best {
+            let Ok(detail) = get_json_timeout(&format!("https://music.163.com/api/v1/album/{id}"), "https://music.163.com/", 5) else { continue; };
+            if let Some(pic) = detail.pointer("/album/picUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                return Some(pic.replace("http://", "https://"));
+            }
+        }
+    }
+    None
 }
 
 fn lyrics_for(app: &App, id: &str, provider: Option<&str>, refresh: bool) -> Result<serde_json::Value> {
@@ -1468,15 +1733,19 @@ fn album_info_for(app: &App, artist: &str, album: &str) -> Result<serde_json::Va
     Err(anyhow!("album info not found: {}", errors.join("; ")))
 }
 
-fn get_json(url: &str, referer: &str) -> Result<serde_json::Value> {
+fn get_json_timeout(url: &str, referer: &str, secs: u64) -> Result<serde_json::Value> {
     let value = ureq::get(url)
         .set("Referer", referer)
         .set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(secs))
         .call()
         .map_err(|e| anyhow!("album info request: {e}"))?
         .into_json()?;
     Ok(value)
+}
+
+fn get_json(url: &str, referer: &str) -> Result<serde_json::Value> {
+    get_json_timeout(url, referer, 10)
 }
 
 fn collapse_spaces(text: &str) -> String {
@@ -1534,7 +1803,7 @@ fn qq_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
             "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={}&t=8&format=json&p=1&n=8&cr=1&new_json=1",
             urlencoding_lite(&query)
         );
-        let Ok(search) = get_json(&url, "https://y.qq.com/") else { continue; };
+        let Ok(search) = get_json_timeout(&url, "https://y.qq.com/", 5) else { continue; };
         let list = search.pointer("/data/album/list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let candidates: Vec<(String, String)> = list
             .iter()
@@ -1592,7 +1861,7 @@ fn netease_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
             "https://music.163.com/api/search/get/web?s={}&type=10&offset=0&total=true&limit=8",
             urlencoding_lite(&query)
         );
-        let Ok(search) = get_json(&url, "https://music.163.com/") else { continue; };
+        let Ok(search) = get_json_timeout(&url, "https://music.163.com/", 5) else { continue; };
         let list = search.pointer("/result/albums").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let candidates: Vec<(String, String)> = list
             .iter()
@@ -1614,7 +1883,7 @@ fn netease_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
                 continue;
             }
             tried.push(id);
-            let Ok(detail) = get_json(&format!("https://music.163.com/api/v1/album/{id}"), "https://music.163.com/") else { continue; };
+            let Ok(detail) = get_json_timeout(&format!("https://music.163.com/api/v1/album/{id}"), "https://music.163.com/", 5) else { continue; };
             let Some(data) = detail.get("album") else { continue; };
             let name = data.get("name").and_then(|v| v.as_str()).unwrap_or(&candidates[idx].1);
             let singer = data.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or(&candidates[idx].0);
