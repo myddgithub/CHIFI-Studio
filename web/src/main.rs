@@ -1493,9 +1493,8 @@ fn fetch_online_cover(app: &App, track: &Track) -> Option<PathBuf> {
     }
     let artist = track.artist.trim();
     let album = track.album.trim();
-    let fetchers: [fn(&str, &str) -> Option<String>; 4] = [
+    let fetchers: [fn(&str, &str) -> Option<String>; 3] = [
         itunes_cover_url,
-        deezer_cover_url,
         qq_cover_url,
         netease_cover_url,
     ];
@@ -1535,7 +1534,7 @@ fn itunes_cover_url(artist: &str, album: &str) -> Option<String> {
             "https://itunes.apple.com/search?term={}&entity=album&limit=8",
             urlencoding_lite(&term)
         );
-        let Ok(value) = get_json_timeout(&url, "https://itunes.apple.com/", 5) else { continue; };
+        let Ok(value) = get_json_timeout(&url, "https://itunes.apple.com/", 3) else { continue; };
         let Some(results) = value.get("results").and_then(|v| v.as_array()) else { continue; };
         let mut best: Option<(i32, String)> = None;
         for item in results {
@@ -1556,42 +1555,13 @@ fn itunes_cover_url(artist: &str, album: &str) -> Option<String> {
     None
 }
 
-fn deezer_cover_url(artist: &str, album: &str) -> Option<String> {
-    for term in cover_search_queries(artist, album) {
-        let url = format!(
-            "https://api.deezer.com/search/album?q={}&limit=8",
-            urlencoding_lite(&term)
-        );
-        let Ok(value) = get_json_timeout(&url, "https://www.deezer.com/", 5) else { continue; };
-        let Some(list) = value.get("data").and_then(|v| v.as_array()) else { continue; };
-        let mut best: Option<(i32, String)> = None;
-        for item in list {
-            let art = ["cover_xl", "cover_big", "cover_medium"]
-                .iter()
-                .find_map(|key| item.get(*key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()));
-            let Some(art) = art else { continue; };
-            let name = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            let singer = item.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("");
-            let score = album_match_score(singer, name, artist, album);
-            if score < 70 || best.as_ref().map_or(false, |(best_score, _)| score <= *best_score) {
-                continue;
-            }
-            best = Some((score, art.to_string()));
-        }
-        if let Some((_, url)) = best {
-            return Some(url);
-        }
-    }
-    None
-}
-
 fn qq_cover_url(artist: &str, album: &str) -> Option<String> {
     for query in cover_search_queries(artist, album) {
         let url = format!(
             "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={}&t=8&format=json&p=1&n=8&cr=1&new_json=1",
             urlencoding_lite(&query)
         );
-        let Ok(search) = get_json_timeout(&url, "https://y.qq.com/", 5) else { continue; };
+        let Ok(search) = get_json_timeout(&url, "https://y.qq.com/", 3) else { continue; };
         let Some(list) = search.pointer("/data/album/list").and_then(|v| v.as_array()) else { continue; };
         let mut best: Option<(i32, String)> = None;
         for item in list {
@@ -1620,7 +1590,7 @@ fn netease_cover_url(artist: &str, album: &str) -> Option<String> {
             "https://music.163.com/api/search/get/web?s={}&type=10&offset=0&total=true&limit=8",
             urlencoding_lite(&query)
         );
-        let Ok(search) = get_json_timeout(&url, "https://music.163.com/", 5) else { continue; };
+        let Ok(search) = get_json_timeout(&url, "https://music.163.com/", 3) else { continue; };
         let Some(list) = search.pointer("/result/albums").and_then(|v| v.as_array()) else { continue; };
         let mut best: Option<(i32, i64)> = None;
         for item in list {
@@ -1634,7 +1604,7 @@ fn netease_cover_url(artist: &str, album: &str) -> Option<String> {
             best = Some((score, id));
         }
         if let Some((_, id)) = best {
-            let Ok(detail) = get_json_timeout(&format!("https://music.163.com/api/v1/album/{id}"), "https://music.163.com/", 5) else { continue; };
+            let Ok(detail) = get_json_timeout(&format!("https://music.163.com/api/v1/album/{id}"), "https://music.163.com/", 3) else { continue; };
             if let Some(pic) = detail.pointer("/album/picUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 return Some(pic.replace("http://", "https://"));
             }
@@ -1803,7 +1773,7 @@ fn qq_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
             "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={}&t=8&format=json&p=1&n=8&cr=1&new_json=1",
             urlencoding_lite(&query)
         );
-        let Ok(search) = get_json_timeout(&url, "https://y.qq.com/", 5) else { continue; };
+        let Ok(search) = get_json_timeout(&url, "https://y.qq.com/", 3) else { continue; };
         let list = search.pointer("/data/album/list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let candidates: Vec<(String, String)> = list
             .iter()
@@ -1861,7 +1831,7 @@ fn netease_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
             "https://music.163.com/api/search/get/web?s={}&type=10&offset=0&total=true&limit=8",
             urlencoding_lite(&query)
         );
-        let Ok(search) = get_json_timeout(&url, "https://music.163.com/", 5) else { continue; };
+        let Ok(search) = get_json_timeout(&url, "https://music.163.com/", 3) else { continue; };
         let list = search.pointer("/result/albums").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let candidates: Vec<(String, String)> = list
             .iter()
@@ -1883,7 +1853,7 @@ fn netease_album_info(artist: &str, album: &str) -> Result<serde_json::Value> {
                 continue;
             }
             tried.push(id);
-            let Ok(detail) = get_json_timeout(&format!("https://music.163.com/api/v1/album/{id}"), "https://music.163.com/", 5) else { continue; };
+            let Ok(detail) = get_json_timeout(&format!("https://music.163.com/api/v1/album/{id}"), "https://music.163.com/", 3) else { continue; };
             let Some(data) = detail.get("album") else { continue; };
             let name = data.get("name").and_then(|v| v.as_str()).unwrap_or(&candidates[idx].1);
             let singer = data.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or(&candidates[idx].0);
