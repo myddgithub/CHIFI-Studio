@@ -100,14 +100,6 @@ struct HistoryItem {
     at: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct BrowseItem {
-    name: String,
-    path: String,
-    kind: String,
-    count: usize,
-}
-
 struct App {
     music: PathBuf,
     sacd: PathBuf,
@@ -383,11 +375,6 @@ fn handle(mut request: Request, app: Arc<App>) -> Result<()> {
             start_scan(Arc::clone(&app));
             respond_json(request, &serde_json::json!({"ok": true}))
         }
-        (Method::Get, "/api/browse") => {
-            let folder = query_value(query, "path").unwrap_or_default();
-            let tracks = app.tracks.read().unwrap();
-            respond_json(request, &browse(&tracks, &folder))
-        }
         (Method::Get, "/api/foldertree") => {
             let tracks = app.tracks.read().unwrap();
             respond_json(request, &folder_tree(&tracks))
@@ -499,61 +486,6 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     ac.len().cmp(&bc.len()).then_with(|| a.cmp(b))
-}
-
-fn browse(tracks: &[Track], folder: &str) -> serde_json::Value {
-    let prefix = if folder.is_empty() {
-        String::new()
-    } else {
-        format!("{folder}/")
-    };
-    let mut folders = std::collections::BTreeMap::<String, usize>::new();
-    let mut here = Vec::new();
-    for track in tracks {
-        if track.folder == folder {
-            here.push(track);
-            continue;
-        }
-        let Some(rest) = track.folder.strip_prefix(&prefix) else {
-            if folder.is_empty() {
-                if let Some(name) = track.folder.split('/').next() {
-                    *folders.entry(name.to_string()).or_default() += 1;
-                }
-            }
-            continue;
-        };
-        if folder.is_empty() {
-            if let Some(name) = track.folder.split('/').next() {
-                *folders.entry(name.to_string()).or_default() += 1;
-            }
-            continue;
-        }
-        if let Some(name) = rest.split('/').next() {
-            if !name.is_empty() {
-                *folders.entry(name.to_string()).or_default() += 1;
-            }
-        }
-    }
-    let mut items: Vec<BrowseItem> = folders
-        .into_iter()
-        .map(|(name, count)| BrowseItem {
-            path: if folder.is_empty() {
-                name.clone()
-            } else {
-                format!("{folder}/{name}")
-            },
-            name,
-            kind: "folder".into(),
-            count,
-        })
-        .collect();
-    items.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-    here.sort_by(|a, b| natural_cmp(&a.title, &b.title));
-    serde_json::json!({
-        "path": folder,
-        "folders": items,
-        "tracks": here,
-    })
 }
 
 #[derive(Default)]

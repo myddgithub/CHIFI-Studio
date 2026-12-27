@@ -353,15 +353,15 @@
         backlib:"曲库", queue:"队列", eq:"均衡", eqon:"启用均衡", autoeq:"导入 AutoEQ", rg:"重放增益", off:"关闭", rgtrack:"曲目", rgalbum:"专辑",
         preamp:"前级", balance:"平衡", crossfeed:"交叉馈送", xfmix:"交叉馈送量", surround:"环绕", suramt:"环绕量", compressor:"压缩", alc:"自动响度",
         mono:"单声道", phase:"反相", swap:"左右对调", subsonic:"次声滤波", ultrasonic:"超声滤波", showlyrics:"显示歌词", offset:"歌词偏移", font:"歌词字号",
-        sleep15:"15 分钟", sleep30:"30 分钟", sleepend:"本曲后停", sleep0:"取消定时", prev:"上一首", play:"播放", pause:"暂停", next:"下一首", volume:"音量",
-        shuffle:"随机", shuffleon:"随机开", repeat:"循环", repeatall:"全部循环", repeatone:"单曲循环", star:"加星", starred:"已加星",
+        sleep15:"15 分钟", sleep30:"30 分钟", sleepend:"本曲后停", sleep0:"取消定时", prev:"上一首", play:"播放", pause:"暂停", next:"下一首",
+        shuffle:"随机", shuffleon:"随机开", repeat:"循环", repeatall:"全部循环", repeatone:"单曲循环",
         now:"正在播放", search:"搜索", reading:"读取曲库…", scanning:"扫描中 ", tracks:" 首",
         album:"专辑", albuminfo:"专辑介绍", loadingAlbum:"正在获取专辑介绍…", noAlbumInfo:"暂无这张专辑的介绍。",
-        up:"上一级", recent:"最近播放", savepl:"存为歌单", plname:"歌单名称", idle:"未播放", resume:"上次听到这里",
-        preparing:"准备中 ", finding:"查找歌词…", nolyrics:"暂无歌词", theme:"主题", language:"语言", uifont:"界面字号", size:"字号",
+        recent:"最近播放", savepl:"存为歌单", plname:"歌单名称", resume:"上次听到这里",
+        preparing:"准备中 ", finding:"查找歌词…", nolyrics:"暂无歌词", theme:"主题", language:"语言", size:"字号",
         uisize:"界面", lyricsize:"歌词", small:"小", mid:"中", large:"大", xlarge:"特大", lookup:"自动联网查歌词",
         providers:"歌词来源", cache:"缓存", cachelimit:"缓存上限 GB（0 不限）", clearconv:"清空转换", clearcovers:"清空封面",
-        clearlyrics:"清空歌词", rescan:"重新扫描", profiles:"听音配置", saveprof:"保存配置", apply:"应用", del:"删除",
+        clearlyrics:"清空歌词", rescan:"重新扫描", profiles:"听音配置", saveprof:"保存配置", apply:"应用",
         about:"关于", shortcuts:"快捷键：空格播放，←/→ 5 秒，N 下一首，P 上一首",
         aboutnote:"网页版播放 NAS 曲库。DSD、WMA、AIFF、SACD ISO 会转成 88.2 kHz FLAC。浏览器不支持独占输出、DoP、输出设备、投放、拾韵、人声分离和乐谱，也不能写回音乐目录。",
         folders:"曲库", searchcrumb:"搜索", uncat:"未分类", local:"本地", refreshlyr:"重新查找",
@@ -374,15 +374,15 @@
         backlib:"Library", queue:"Queue", eq:"EQ", eqon:"Enable EQ", autoeq:"Import AutoEQ", rg:"ReplayGain", off:"Off", rgtrack:"Track", rgalbum:"Album",
         preamp:"Preamp", balance:"Balance", crossfeed:"Crossfeed", xfmix:"Crossfeed amount", surround:"Surround", suramt:"Surround amount", compressor:"Compressor", alc:"Auto loudness",
         mono:"Mono", phase:"Invert phase", swap:"Swap L/R", subsonic:"Subsonic filter", ultrasonic:"Ultrasonic filter", showlyrics:"Show lyrics", offset:"Lyric offset", font:"Lyric size",
-        sleep15:"15 min", sleep30:"30 min", sleepend:"Stop after track", sleep0:"Cancel timer", prev:"Prev", play:"Play", pause:"Pause", next:"Next", volume:"Volume",
-        shuffle:"Shuffle", shuffleon:"Shuffle on", repeat:"Repeat", repeatall:"Repeat all", repeatone:"Repeat one", star:"Star", starred:"Starred",
+        sleep15:"15 min", sleep30:"30 min", sleepend:"Stop after track", sleep0:"Cancel timer", prev:"Prev", play:"Play", pause:"Pause", next:"Next",
+        shuffle:"Shuffle", shuffleon:"Shuffle on", repeat:"Repeat", repeatall:"Repeat all", repeatone:"Repeat one",
         now:"Now playing", search:"Search", reading:"Loading library…", scanning:"Scanning ", tracks:" tracks",
         album:"Album", albuminfo:"About this album", loadingAlbum:"Loading album info…", noAlbumInfo:"No album description found.",
-        up:"Up", recent:"Recently played", savepl:"Save as playlist", plname:"Playlist name", idle:"Not playing", resume:"Paused here",
-        preparing:"Preparing ", finding:"Looking up lyrics…", nolyrics:"No lyrics", theme:"Theme", language:"Language", uifont:"Interface size", size:"Text size",
+        recent:"Recently played", savepl:"Save as playlist", plname:"Playlist name", resume:"Paused here",
+        preparing:"Preparing ", finding:"Looking up lyrics…", nolyrics:"No lyrics", theme:"Theme", language:"Language", size:"Text size",
         uisize:"UI", lyricsize:"Lyrics", small:"S", mid:"M", large:"L", xlarge:"XL", lookup:"Look up lyrics online automatically",
         providers:"Lyric sources", cache:"Cache", cachelimit:"Cache limit GB (0 = unlimited)", clearconv:"Clear conversion", clearcovers:"Clear covers",
-        clearlyrics:"Clear lyrics", rescan:"Rescan", profiles:"Listening profiles", saveprof:"Save setup", apply:"Apply", del:"Delete",
+        clearlyrics:"Clear lyrics", rescan:"Rescan", profiles:"Listening profiles", saveprof:"Save setup", apply:"Apply",
         about:"About", shortcuts:"Space: play/pause  ←/→: seek 5s  N/P: next/prev",
         aboutnote:"The web player serves the NAS library. DSD, WMA, AIFF and SACD ISO are converted on the NAS to 88.2 kHz FLAC. The browser cannot do exclusive output, DoP, output selection, casting, pitch study, vocal separation or scores, and cannot write back to the music folders.",
         folders:"Library", searchcrumb:"Search", uncat:"Uncategorized", local:"Local", refreshlyr:"Look up again",
@@ -393,7 +393,7 @@
     };
     const lyricSources = ["local","lrclib","netease","qq","kugou","kuwo","lyrics.ovh"];
     const COVER_PLACEHOLDER = "data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 240'><rect width='240' height='240' rx='24' fill='#24272d'/><text x='120' y='158' text-anchor='middle' font-family='sans-serif' font-size='120' fill='#8fa3b8' opacity='.55'>♪</text></svg>");
-    let view = "folders", libraryView = "folders", path = "", queue = [], playQueue = [], index = -1;
+    let view = "folders", libraryView = "folders", queue = [], playQueue = [], index = -1;
     let folderTree = null, folderTreeLoading = false, selectedFolder = "", folderSelectToken = 0;
     let shuffle = false, repeat = 0, gains = presets.flat.slice(), eqOn = true, rgMode = "off", eqPreset = "";
     let lyricLines = [], lyricOffset = 0, sleepTimer = 0, stopAfterTrack = false;
@@ -771,44 +771,6 @@
       playQueue = tracks.slice();
       index = 0;
       selectTrack(0);
-    }
-    async function browse() {
-      list.innerHTML = "";
-      crumb.textContent = path || t("folders");
-      if (path) {
-        const back = document.createElement("button");
-        back.className = "row";
-        back.textContent = t("up");
-        back.onclick = () => { path = path.split("/").slice(0, -1).join("/"); browse(); };
-        list.appendChild(back);
-      }
-      const data = await (await fetch("/api/browse?path=" + encodeURIComponent(path))).json();
-      data.folders.forEach((folder) => {
-        const btn = document.createElement("button");
-        btn.className = "row";
-        btn.innerHTML = "<span>" + escapeHtml(folder.name) + "</span><span class='badge'>" + folder.count + "</span>";
-        btn.onclick = () => { path = folder.path; browse(); };
-        list.appendChild(btn);
-      });
-      queue = data.tracks;
-      const first = data.tracks[0];
-      if (first && first.album && first.album.trim()) {
-        setAlbumContext({ artist: first.artist || "", album: first.album, coverId: first.id });
-      } else {
-        clearAlbumContext();
-      }
-      const desktop = window.matchMedia("(min-width: 901px)").matches;
-      if (desktop && data.tracks.length) {
-        // On wide screens the folder list stops at album folders; the tracks
-        // of the opened folder are shown in the right-hand queue pane.
-        if (audio.paused) {
-          playQueue = data.tracks.slice();
-          index = 0;
-          selectTrack(0);
-        }
-        return;
-      }
-      data.tracks.forEach((track, i) => list.appendChild(trackButton(track, i)));
     }
     async function openList(params) {
       const q = new URLSearchParams(params).toString();
@@ -1463,7 +1425,6 @@
     function openSettings() {
       if (view !== "settings") libraryView = view;
       view = "settings";
-      document.querySelectorAll("nav button[data-view]").forEach((b) => b.classList.toggle("on", b.dataset.view === "settings"));
       showLibrary();
       document.body.classList.add("show-settings");
       document.getElementById("showsettings").textContent = t("backlib");
