@@ -20,7 +20,8 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use walkdir::WalkDir;
 
 const AUDIO_EXT: &[&str] = &[
-    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wma", "dsf", "dff", "dsdiff",
+    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wma", "ape", "wv", "dsf", "dff",
+    "dsdiff",
 ];
 /// Formats Safari and Chrome can both play without conversion.
 const DIRECT_EXT: &[&str] = &["mp3", "flac", "wav", "m4a", "aac"];
@@ -60,6 +61,12 @@ struct Track {
     cue_start: Option<f64>,
     #[serde(default)]
     cue_end: Option<f64>,
+    /// Modification time (Unix seconds) and size of the source file, used by
+    /// the incremental library update to detect added, changed and removed files.
+    #[serde(default)]
+    mtime: u64,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -114,6 +121,7 @@ struct App {
     history: Mutex<Vec<HistoryItem>>,
     settings: Mutex<serde_json::Value>,
     profiles: Mutex<Vec<serde_json::Value>>,
+    last_update: Mutex<serde_json::Value>,
 }
 
 fn main() {
@@ -144,6 +152,7 @@ fn run() -> Result<()> {
         history: Mutex::new(load_json(&data.join("history.json")).unwrap_or_default()),
         settings: Mutex::new(load_json(&data.join("settings.json")).unwrap_or_else(|_| desktop_web_settings())),
         profiles: Mutex::new(load_json(&data.join("profiles.json")).unwrap_or_default()),
+        last_update: Mutex::new(serde_json::json!({})),
     });
     if let Ok(saved) = load_library(&app.data) {
         eprintln!("loaded {} tracks from cache", saved.len());
@@ -190,6 +199,7 @@ fn start_scan(app: Arc<App>) {
     }
     thread::spawn(move || {
         app.scanned_files.store(0, Ordering::SeqCst);
+        let old_ratings = rating_map(&app.tracks.read().unwrap());
         match scan_library(&app) {
             Ok(tracks) => {
                 eprintln!("scan finished: {} tracks", tracks.len());
@@ -198,11 +208,42 @@ fn start_scan(app: Arc<App>) {
                 }
                 *app.tracks.write().unwrap() = tracks;
                 expand_cues(&app);
+                let restored = restore_ratings(&mut app.tracks.write().unwrap(), &old_ratings);
+                if restored {
+                    let snapshot = app.tracks.read().unwrap().clone();
+                    let _ = save_library(&app.data, &snapshot);
+                }
                 *app.scan_error.lock().unwrap() = String::new();
+                let total = app.tracks.read().unwrap().len();
+                *app.last_update.lock().unwrap() = serde_json::json!({"at": now_secs(), "kind": "rescan", "tracks": total});
             }
             Err(err) => {
                 eprintln!("scan failed: {err:#}");
                 *app.scan_error.lock().unwrap() = format!("{err:#}");
+            }
+        }
+        app.scanning.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Incremental update: keep the existing library and only apply files that
+/// were added, removed or changed since the last scan.
+fn start_update(app: Arc<App>) {
+    if app.scanning.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(move || {
+        app.scanned_files.store(0, Ordering::SeqCst);
+        match update_library(&app) {
+            Ok(summary) => {
+                eprintln!("library update: {summary}");
+                *app.last_update.lock().unwrap() = summary;
+                *app.scan_error.lock().unwrap() = String::new();
+            }
+            Err(err) => {
+                eprintln!("library update failed: {err:#}");
+                *app.scan_error.lock().unwrap() = format!("{err:#}");
+                *app.last_update.lock().unwrap() = serde_json::json!({"at": now_secs(), "error": format!("{err:#}")});
             }
         }
         app.scanning.store(false, Ordering::SeqCst);
@@ -227,6 +268,7 @@ fn handle(mut request: Request, app: Arc<App>) -> Result<()> {
                 "scanned": app.scanned_files.load(Ordering::SeqCst),
                 "error": app.scan_error.lock().unwrap().clone(),
                 "session": app.session.lock().unwrap().clone(),
+                "last_update": app.last_update.lock().unwrap().clone(),
             });
             respond_json(request, &body)
         }
@@ -373,6 +415,10 @@ fn handle(mut request: Request, app: Arc<App>) -> Result<()> {
         }
         (Method::Post, "/api/rescan") => {
             start_scan(Arc::clone(&app));
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Post, "/api/update") => {
+            start_update(Arc::clone(&app));
             respond_json(request, &serde_json::json!({"ok": true}))
         }
         (Method::Get, "/api/foldertree") => {
@@ -541,18 +587,23 @@ fn track_matches(track: &Track, query: &str) -> bool {
 
 fn scan_library(app: &App) -> Result<Vec<Track>> {
     let mut tracks = Vec::new();
-    if app.music.is_dir() {
-        scan_files(app, &app.music, "Music", &mut tracks)?;
+    for (root, label) in [(&app.music, "Music"), (&app.sacd, "SACD")] {
+        if !root.is_dir() {
+            continue;
+        }
+        scan_files(app, root, label, &mut tracks)?;
+        scan_isos(app, root, label, &mut tracks)?;
     }
-    if app.sacd.is_dir() {
-        scan_isos(app, &app.sacd, "SACD", &mut tracks)?;
-    }
+    sort_tracks(&mut tracks);
+    Ok(tracks)
+}
+
+fn sort_tracks(tracks: &mut [Track]) {
     tracks.sort_by(|a, b| {
         natural_cmp(&a.folder, &b.folder)
             .then_with(|| natural_cmp(&a.album, &b.album))
             .then_with(|| natural_cmp(&a.title, &b.title))
     });
-    Ok(tracks)
 }
 
 fn scan_files(app: &App, root: &Path, label: &str, tracks: &mut Vec<Track>) -> Result<()> {
@@ -572,41 +623,48 @@ fn scan_files(app: &App, root: &Path, label: &str, tracks: &mut Vec<Track>) -> R
             continue;
         }
         app.scanned_files.fetch_add(1, Ordering::Relaxed);
-        let rel = path.strip_prefix(root).unwrap_or(path);
-        let folder = folder_of(label, rel);
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未命名".into());
-        let (artist, title) = split_artist_title(&stem);
-        tracks.push(Track {
-            id: track_id(&path.to_string_lossy()),
-            title,
-            artist,
-            album: path
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            folder,
-            format: ext,
-            duration_secs: 0.0,
-            source: path.to_string_lossy().into_owned(),
-            rating: 0,
-            cover: String::new(),
-            genre: String::new(),
-            sample_rate_hz: 0,
-            channels: 0,
-            bit_depth: 0,
-            rg_track_gain_db: None,
-            rg_album_gain_db: None,
-            rg_track_peak: None,
-            rg_album_peak: None,
-            cue_start: None,
-            cue_end: None,
-        });
+        tracks.push(audio_track(root, label, path, &ext));
     }
     Ok(())
+}
+
+fn audio_track(root: &Path, label: &str, path: &Path, ext: &str) -> Track {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let folder = folder_of(label, rel);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "未命名".into());
+    let (artist, title) = split_artist_title(&stem);
+    let (mtime, size) = file_stamp(path);
+    Track {
+        id: track_id(&path.to_string_lossy()),
+        title,
+        artist,
+        album: path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        folder,
+        format: ext.to_string(),
+        duration_secs: 0.0,
+        source: path.to_string_lossy().into_owned(),
+        rating: 0,
+        cover: String::new(),
+        genre: String::new(),
+        sample_rate_hz: 0,
+        channels: 0,
+        bit_depth: 0,
+        rg_track_gain_db: None,
+        rg_album_gain_db: None,
+        rg_track_peak: None,
+        rg_album_peak: None,
+        cue_start: None,
+        cue_end: None,
+        mtime,
+        size,
+    }
 }
 
 fn scan_isos(app: &App, root: &Path, label: &str, tracks: &mut Vec<Track>) -> Result<()> {
@@ -619,45 +677,252 @@ fn scan_isos(app: &App, root: &Path, label: &str, tracks: &mut Vec<Track>) -> Re
             continue;
         }
         app.scanned_files.fetch_add(1, Ordering::Relaxed);
-        let path = entry.path();
-        let rel = path.strip_prefix(root).unwrap_or(path);
-        let folder = format!("{label}/{}", rel.to_string_lossy().replace('\\', "/"));
-        match list_sacd_tracks(path) {
-            Ok(found) => {
-                for item in found {
-                    let source = format!("{}|SACD|{}|{}", path.display(), item.area_slot, item.track);
-                    tracks.push(Track {
-                        id: track_id(&source),
-                        title: item.title,
-                        artist: item.artist,
-                        album: item.album,
-                        folder: folder.clone(),
-                        format: if item.area_slot == 1 {
-                            "iso-mch".into()
-                        } else {
-                            "iso".into()
-                        },
-                        duration_secs: item.duration_secs,
-                        source,
-                        rating: 0,
-                        cover: String::new(),
-                        genre: "SACD".into(),
-                        sample_rate_hz: 2_822_400,
-                        channels: if item.area_slot == 1 { 6 } else { 2 },
-                        bit_depth: 1,
-                        rg_track_gain_db: None,
-                        rg_album_gain_db: None,
-                        rg_track_peak: None,
-                        rg_album_peak: None,
-                        cue_start: None,
-                        cue_end: None,
-                    });
-                }
-            }
-            Err(err) => eprintln!("skip ISO {}: {err:#}", path.display()),
-        }
+        tracks.extend(iso_tracks(root, label, entry.path()));
     }
     Ok(())
+}
+
+fn iso_tracks(root: &Path, label: &str, path: &Path) -> Vec<Track> {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let folder = format!("{label}/{}", rel.to_string_lossy().replace('\\', "/"));
+    let (mtime, size) = file_stamp(path);
+    match list_sacd_tracks(path) {
+        Ok(found) => found
+            .into_iter()
+            .map(|item| {
+                let source = format!("{}|SACD|{}|{}", path.display(), item.area_slot, item.track);
+                Track {
+                    id: track_id(&source),
+                    title: item.title,
+                    artist: item.artist,
+                    album: item.album,
+                    folder: folder.clone(),
+                    format: if item.area_slot == 1 {
+                        "iso-mch".into()
+                    } else {
+                        "iso".into()
+                    },
+                    duration_secs: item.duration_secs,
+                    source,
+                    rating: 0,
+                    cover: String::new(),
+                    genre: "SACD".into(),
+                    sample_rate_hz: 2_822_400,
+                    channels: if item.area_slot == 1 { 6 } else { 2 },
+                    bit_depth: 1,
+                    rg_track_gain_db: None,
+                    rg_album_gain_db: None,
+                    rg_track_peak: None,
+                    rg_album_peak: None,
+                    cue_start: None,
+                    cue_end: None,
+                    mtime,
+                    size,
+                }
+            })
+            .collect(),
+        Err(err) => {
+            eprintln!("skip ISO {}: {err:#}", path.display());
+            Vec::new()
+        }
+    }
+}
+
+struct DiskFile {
+    key: String,
+    path: PathBuf,
+    root: PathBuf,
+    label: String,
+    mtime: u64,
+    size: u64,
+}
+
+/// Unicode-normalized path key. The desktop library stored macOS-style
+/// decomposed names (NFD) while the NAS filesystem uses composed names (NFC),
+/// so both sides are compared in NFC form.
+fn nfc_key(text: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfc().normalize(text).into_owned()
+}
+
+fn file_stamp(path: &Path) -> (u64, u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (mtime, meta.len())
+}
+
+fn base_source_path(source: &str) -> &str {
+    let base = source.split("|CUE|").next().unwrap_or(source);
+    base.split("|SACD|").next().unwrap_or(base)
+}
+
+fn with_base_path(source: &str, new_base: &str) -> String {
+    let old_base = base_source_path(source);
+    if old_base == source {
+        new_base.to_string()
+    } else {
+        format!("{new_base}{}", &source[old_base.len()..])
+    }
+}
+
+fn list_disk_files(app: &App) -> Vec<DiskFile> {
+    let mut files = Vec::new();
+    for (root, label) in [(&app.music, "Music"), (&app.sacd, "SACD")] {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(root).into_iter().filter_entry(|e| !skip_entry(e)) {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(ext) = extension(path) else {
+                continue;
+            };
+            if !AUDIO_EXT.contains(&ext.as_str()) && ext != "iso" {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let path_text = path.to_string_lossy().into_owned();
+            files.push(DiskFile {
+                key: nfc_key(&path_text),
+                path: path.to_path_buf(),
+                root: root.to_path_buf(),
+                label: label.to_string(),
+                mtime,
+                size: meta.len(),
+            });
+        }
+    }
+    files
+}
+
+fn scan_disk_file(file: &DiskFile) -> Vec<Track> {
+    let is_iso = extension(&file.path).as_deref() == Some("iso");
+    if is_iso {
+        return iso_tracks(&file.root, &file.label, &file.path);
+    }
+    let Some(ext) = extension(&file.path) else {
+        return Vec::new();
+    };
+    vec![audio_track(&file.root, &file.label, &file.path, &ext)]
+}
+
+fn rating_map(tracks: &[Track]) -> std::collections::HashMap<String, u8> {
+    tracks
+        .iter()
+        .filter(|track| track.rating > 0)
+        .map(|track| (track.id.clone(), track.rating))
+        .collect()
+}
+
+fn restore_ratings(tracks: &mut [Track], ratings: &std::collections::HashMap<String, u8>) -> bool {
+    let mut changed = false;
+    for track in tracks.iter_mut() {
+        if track.rating == 0 {
+            if let Some(rating) = ratings.get(&track.id) {
+                track.rating = *rating;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn update_library(app: &App) -> Result<serde_json::Value> {
+    let existing: Vec<Track> = app.tracks.read().unwrap().clone();
+    let old_ids: std::collections::HashSet<String> = existing.iter().map(|track| track.id.clone()).collect();
+    let old_ratings = rating_map(&existing);
+    let mut by_key: std::collections::HashMap<String, Vec<Track>> = std::collections::HashMap::new();
+    for track in &existing {
+        by_key.entry(nfc_key(base_source_path(&track.source))).or_default().push(track.clone());
+    }
+    drop(existing);
+
+    let disk = list_disk_files(app);
+    let mut disk_keys = std::collections::HashSet::with_capacity(disk.len());
+    let mut kept: Vec<Track> = Vec::with_capacity(by_key.values().map(Vec::len).sum());
+    let mut fresh: Vec<Track> = Vec::new();
+    let mut changed_files = 0usize;
+    let mut fixed_files = 0usize;
+
+    for file in &disk {
+        app.scanned_files.fetch_add(1, Ordering::Relaxed);
+        if !disk_keys.insert(file.key.clone()) {
+            continue;
+        }
+        let path_text = file.path.to_string_lossy().into_owned();
+        let Some(group) = by_key.get(&file.key) else {
+            fresh.extend(scan_disk_file(file));
+            continue;
+        };
+        let old_base = base_source_path(&group[0].source);
+        let path_changed = old_base != path_text;
+        let stamp_changed = group[0].mtime != 0
+            && (group[0].mtime != file.mtime || group[0].size != file.size);
+        if stamp_changed {
+            changed_files += 1;
+            fresh.extend(scan_disk_file(file));
+            continue;
+        }
+        if path_changed {
+            fixed_files += 1;
+        }
+        let fixed_folder = if path_changed {
+            let sample = &group[0].source;
+            if sample.contains("|SACD|") {
+                folder_from_source(&format!("{path_text}|SACD|"), &app.music, &app.sacd)
+            } else {
+                folder_from_source(&path_text, &app.music, &app.sacd)
+            }
+        } else {
+            String::new()
+        };
+        for mut track in group.iter().cloned() {
+            track.mtime = file.mtime;
+            track.size = file.size;
+            if path_changed {
+                track.source = with_base_path(&track.source, &path_text);
+                track.folder = fixed_folder.clone();
+            }
+            kept.push(track);
+        }
+    }
+
+    let mut tracks = kept;
+    tracks.extend(fresh);
+    if let Some(expanded) = expanded_cues(&tracks) {
+        tracks = expanded;
+    }
+    restore_ratings(&mut tracks, &old_ratings);
+    sort_tracks(&mut tracks);
+    let new_ids: std::collections::HashSet<&str> = tracks.iter().map(|track| track.id.as_str()).collect();
+    let added = new_ids.iter().filter(|id| !old_ids.contains(**id)).count();
+    let removed = old_ids.iter().filter(|id| !new_ids.contains(id.as_str())).count();
+    save_library(&app.data, &tracks)?;
+    *app.tracks.write().unwrap() = tracks.clone();
+    Ok(serde_json::json!({
+        "at": now_secs(),
+        "kind": "update",
+        "tracks": tracks.len(),
+        "added": added,
+        "removed": removed,
+        "changed": changed_files,
+        "fixed_paths": fixed_files,
+    }))
 }
 
 fn skip_entry(entry: &walkdir::DirEntry) -> bool {
@@ -1185,6 +1450,8 @@ fn import_desktop_library(app: &App) -> Result<Vec<Track>> {
             rg_album_peak: item.rg_album_peak,
             cue_start: None,
             cue_end: None,
+            mtime: 0,
+            size: 0,
         });
     }
     if tracks.is_empty() {
@@ -3063,10 +3330,20 @@ fn expand_cues(app: &App) {
     if snapshot.iter().any(|track| track.source.contains("|CUE|")) {
         return;
     }
+    let Some(expanded) = expanded_cues(&snapshot) else {
+        return;
+    };
+    *app.tracks.write().unwrap() = expanded.clone();
+    let _ = save_library(&app.data, &expanded);
+}
+
+/// Replaces audio files that have a CUE sheet (2+ tracks) with one track per
+/// CUE entry. Returns the expanded list, or `None` when nothing was expanded.
+fn expanded_cues(snapshot: &[Track]) -> Option<Vec<Track>> {
     let mut extra = Vec::new();
     let mut hide = std::collections::HashSet::new();
     let mut cue_by_dir = std::collections::HashMap::<PathBuf, Option<PathBuf>>::new();
-    for track in &snapshot {
+    for track in snapshot {
         if track.source.contains("|SACD|") || track.source.contains("|CUE|") {
             continue;
         }
@@ -3099,15 +3376,12 @@ fn expand_cues(app: &App) {
         }
     }
     if extra.is_empty() {
-        return;
+        return None;
     }
     eprintln!("expanded {} cue tracks", extra.len());
-    let mut tracks = app.tracks.write().unwrap();
-    tracks.retain(|track| !hide.contains(&track.id));
+    let mut tracks: Vec<Track> = snapshot.iter().filter(|track| !hide.contains(&track.id)).cloned().collect();
     tracks.extend(extra);
-    let snapshot = tracks.clone();
-    drop(tracks);
-    let _ = save_library(&app.data, &snapshot);
+    Some(tracks)
 }
 
 struct CueItem {

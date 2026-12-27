@@ -42,6 +42,7 @@ version = "0.6.12"
 dependencies = [
  "anyhow",
  "dsd2pcm",
+ "icu_normalizer",
  "scarletbook",
  "serde",
  "serde_json",

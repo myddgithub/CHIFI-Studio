@@ -361,7 +361,12 @@
         preparing:"准备中 ", finding:"查找歌词…", nolyrics:"暂无歌词", theme:"主题", language:"语言", size:"字号",
         uisize:"界面", lyricsize:"歌词", small:"小", mid:"中", large:"大", xlarge:"特大", lookup:"自动联网查歌词",
         providers:"歌词来源", cache:"缓存", cachelimit:"缓存上限 GB（0 不限）", clearconv:"清空转换", clearcovers:"清空封面",
-        clearlyrics:"清空歌词", rescan:"重新扫描", profiles:"听音配置", saveprof:"保存配置", apply:"应用",
+        clearlyrics:"清空歌词", rescan:"重新扫描", update:"更新资料库", updating:"正在更新资料库…", rescanning:"正在重新扫描…",
+        rescanConfirm:"重新扫描会从零重建曲库，从桌面曲库导入的流派、时长、ReplayGain 等信息会丢失（评分会保留）。确定继续？",
+        libhint:"更新资料库只处理新增、移除和变化的文件；重新扫描会从零重建。",
+        updateDone:"更新完成：新增 {added} 首，移除 {removed} 首，更新 {changed} 个文件", updateFixed:"，修正路径 {fixed} 个文件",
+        rescanDone:"重新扫描完成：共 {tracks} 首", updateFailed:"更新失败：",
+        profiles:"听音配置", saveprof:"保存配置", apply:"应用",
         about:"关于", shortcuts:"快捷键：空格播放，←/→ 5 秒，N 下一首，P 上一首",
         aboutnote:"网页版播放 NAS 曲库。DSD、WMA、AIFF、SACD ISO 会转成 88.2 kHz FLAC。浏览器不支持独占输出、DoP、输出设备、投放、拾韵、人声分离和乐谱，也不能写回音乐目录。",
         folders:"曲库", searchcrumb:"搜索", uncat:"未分类", local:"本地", refreshlyr:"重新查找",
@@ -382,7 +387,12 @@
         preparing:"Preparing ", finding:"Looking up lyrics…", nolyrics:"No lyrics", theme:"Theme", language:"Language", size:"Text size",
         uisize:"UI", lyricsize:"Lyrics", small:"S", mid:"M", large:"L", xlarge:"XL", lookup:"Look up lyrics online automatically",
         providers:"Lyric sources", cache:"Cache", cachelimit:"Cache limit GB (0 = unlimited)", clearconv:"Clear conversion", clearcovers:"Clear covers",
-        clearlyrics:"Clear lyrics", rescan:"Rescan", profiles:"Listening profiles", saveprof:"Save setup", apply:"Apply",
+        clearlyrics:"Clear lyrics", rescan:"Rescan", update:"Update library", updating:"Updating library…", rescanning:"Rescanning…",
+        rescanConfirm:"Rescanning rebuilds the library from scratch and loses imported info such as genre, duration and ReplayGain (ratings are kept). Continue?",
+        libhint:"Update library only processes added, removed and changed files; rescan rebuilds from scratch.",
+        updateDone:"Update finished: {added} added, {removed} removed, {changed} files changed", updateFixed:", {fixed} paths fixed",
+        rescanDone:"Rescan finished: {tracks} tracks", updateFailed:"Update failed: ",
+        profiles:"Listening profiles", saveprof:"Save setup", apply:"Apply",
         about:"About", shortcuts:"Space: play/pause  ←/→: seek 5s  N/P: next/prev",
         aboutnote:"The web player serves the NAS library. DSD, WMA, AIFF and SACD ISO are converted on the NAS to 88.2 kHz FLAC. The browser cannot do exclusive output, DoP, output selection, casting, pitch study, vocal separation or scores, and cannot write back to the music folders.",
         folders:"Library", searchcrumb:"Search", uncat:"Uncategorized", local:"Local", refreshlyr:"Look up again",
@@ -1002,10 +1012,45 @@
       });
     }
     function mb(bytes) { return Math.round((bytes || 0) / 1048576); }
+    function describeLastUpdate(info) {
+      if (!info || !info.at) return "";
+      if (info.error) return t("updateFailed") + info.error;
+      if (info.kind === "rescan") return t("rescanDone").replace("{tracks}", info.tracks ?? 0);
+      let text = t("updateDone").replace("{added}", info.added ?? 0).replace("{removed}", info.removed ?? 0).replace("{changed}", info.changed ?? 0);
+      if (info.fixed_paths) text += t("updateFixed").replace("{fixed}", info.fixed_paths);
+      return text;
+    }
+    async function pollLibraryTask() {
+      let data;
+      for (;;) {
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        data = await (await fetch("/api/status")).json();
+        const box = document.getElementById("libStatus");
+        if (data.scanning) {
+          if (box) box.textContent = t("scanning") + data.scanned;
+          continue;
+        }
+        break;
+      }
+      folderTree = null;
+      statusEl.textContent = data.tracks + t("tracks");
+      const box = document.getElementById("libStatus");
+      if (box) box.textContent = describeLastUpdate(data.last_update);
+      document.querySelectorAll("#settingsPane .row").forEach((btn) => { btn.disabled = false; });
+      return data;
+    }
+    async function runLibraryTask(url, busyKey) {
+      document.querySelectorAll("#settingsPane .row").forEach((btn) => { btn.disabled = true; });
+      const box = document.getElementById("libStatus");
+      if (box) box.textContent = t(busyKey);
+      await fetch(url, { method: "POST" });
+      return pollLibraryTask();
+    }
     async function showSettings() {
       document.body.classList.add("show-settings");
       const cache = await (await fetch("/api/cache")).json();
       const profiles = await (await fetch("/api/profiles")).json();
+      const status = await (await fetch("/api/status")).json();
       const pane = document.getElementById("settingsPane");
       pane.innerHTML = "<div class='settings-head'><h1>" + escapeHtml(t("settings")) + "</h1></div>";
       const inner = document.createElement("div");
@@ -1106,16 +1151,25 @@
       });
       cacheBox.appendChild(cacheActions);
       const libBox = block(t("library"));
+      libBox.insertAdjacentHTML("beforeend", "<div class='hint'>" + escapeHtml(t("libhint")) + "</div>");
+      const updateBtn = document.createElement("button");
+      updateBtn.className = "row"; updateBtn.type = "button"; updateBtn.id = "libUpdateBtn"; updateBtn.textContent = t("update");
+      updateBtn.onclick = () => runLibraryTask("/api/update", "updating");
       const rescan = document.createElement("button");
-      rescan.className = "row"; rescan.textContent = t("rescan");
-      rescan.onclick = async () => { await fetch("/api/rescan", { method: "POST" }); };
+      rescan.className = "row"; rescan.type = "button"; rescan.id = "libRescanBtn"; rescan.textContent = t("rescan");
+      rescan.onclick = () => { if (confirm(t("rescanConfirm"))) runLibraryTask("/api/rescan", "rescanning"); };
+      const libStatus = document.createElement("div");
+      libStatus.className = "hint"; libStatus.id = "libStatus";
+      libStatus.textContent = status.scanning ? (t("scanning") + status.scanned) : describeLastUpdate(status.last_update);
+      libBox.appendChild(updateBtn);
       libBox.appendChild(rescan);
+      libBox.appendChild(libStatus);
+      const profBox = block(t("profiles"));
       const eqBtn = document.createElement("button");
-      eqBtn.className = "row";
+      eqBtn.className = "row"; eqBtn.type = "button";
       eqBtn.textContent = t("eq");
       eqBtn.onclick = () => openEq();
-      libBox.appendChild(eqBtn);
-      const profBox = block(t("profiles"));
+      profBox.appendChild(eqBtn);
       const saveProf = document.createElement("button");
       saveProf.className = "row"; saveProf.textContent = t("saveprof");
       saveProf.onclick = async () => {
@@ -1139,6 +1193,10 @@
       });
       const about = block(t("about"), "wide");
       about.insertAdjacentHTML("beforeend", "<div class='hint'>" + t("aboutnote") + "<br><br>" + t("shortcuts") + "</div>");
+      if (status.scanning) {
+        document.querySelectorAll("#settingsPane .row").forEach((btn) => { btn.disabled = true; });
+        pollLibraryTask();
+      }
     }
     function currentProfile(name) {
       return {
