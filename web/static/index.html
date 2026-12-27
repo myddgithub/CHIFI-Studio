@@ -126,10 +126,10 @@
     .cachestats { line-height: 1.7; margin-bottom: 8px; }
     #cachelimit { width: 86px; padding: 6px 8px; text-align: center; }
     @media (min-width: 901px) {
-      .dock { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px; }
-      .dock .tleft { grid-column: 1; grid-row: 1; justify-content: flex-start; }
-      .dock .tmain { grid-column: 2; grid-row: 1; justify-content: center; gap: 8px; }
-      .dock .tright { grid-column: 3; grid-row: 1; justify-content: flex-end; }
+      .dock { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; }
+      .dock .tleft { order: 1; justify-content: center; gap: 8px; }
+      .dock .tmain { order: 2; justify-content: center; gap: 8px; margin: 0 6px; }
+      .dock .tright { order: 3; justify-content: center; gap: 8px; }
       #shownow, #showqueue, #showeq { display: none; }
     }
     @media (min-width: 901px) and (max-width: 1120px) {
@@ -390,7 +390,7 @@
     let lyricLines = [], lyricOffset = 0, sleepTimer = 0, stopAfterTrack = false;
     let audioCtx, filters, sourceNode, analyser, specData, ab = null, cueEnd = null, seeking = false;
     let current = null, volume = 1, sessionPosition = 0;
-    let albumContext = null, albumInfo = null, albumInfoToken = 0;
+    let albumContext = null, albumInfo = null, albumInfoToken = 0, pickedTrack = false;
     let hpf, lpf, splitter, merger, delayL, delayR, surDelayL, surDelayR, compressor, preampNode;
     let gainLL, gainLR, gainRL, gainRR, phaseNode, dryL, dryR, xfL, xfR, surL, surR, surInvL, surInvR;
     let settings = {
@@ -729,6 +729,7 @@
         return;
       }
       albumContext = { artist, album, coverId: (ctx && ctx.coverId) || "" };
+      pickedTrack = false;
       albumInfo = null;
       albumInfoToken++;
       const token = albumInfoToken;
@@ -738,6 +739,7 @@
     }
     function clearAlbumContext() {
       albumContext = null;
+      pickedTrack = false;
       albumInfo = null;
       albumInfoToken++;
       updateCenterMode();
@@ -759,6 +761,7 @@
     function albumPreviewActive() {
       if (!albumContext) return false;
       if (!audio.paused) return false;
+      if (pickedTrack && current) return false;
       if (!audio.src) return true;
       return !(current && current.album === albumContext.album);
     }
@@ -814,9 +817,48 @@
       btn.className = "track" + (current && current.id === track.id ? " on" : "");
       const star = track.rating ? " " + "★".repeat(Math.min(5, track.rating)) : "";
       btn.innerHTML = "<span><div>" + escapeHtml(track.title) + star + "</div><div class='meta'>" + escapeHtml([track.artist, track.album].filter(Boolean).join(" · ")) + "</div></span><span class='badge'>" + escapeHtml(formatBadge(track)) + "</span>";
-      btn.onclick = () => playAt(i);
+      btn.onclick = () => selectTrack(i);
       btn.oncontextmenu = (event) => { event.preventDefault(); addNext(track); };
       return btn;
+    }
+    function selectTrack(i) {
+      if (!queue.length && playQueue.length) queue = playQueue;
+      if (!queue.length) return;
+      const track = queue[i];
+      if (!track) return;
+      if (!audio.paused) audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      current = track;
+      if (!playQueue.some((item) => item.id === track.id)) {
+        playQueue = queue.slice();
+        index = i;
+      } else {
+        index = playQueue.findIndex((item) => item.id === track.id);
+      }
+      sessionPosition = 0;
+      cueEnd = null;
+      ab = null;
+      document.getElementById("ab").textContent = "A-B";
+      lyricLines = [];
+      lyricsEl.textContent = "";
+      document.getElementById("now").textContent = track.title;
+      document.getElementById("sub").textContent = [track.artist, track.album].filter(Boolean).join(" · ");
+      document.getElementById("tech").textContent = formatBadge(track);
+      document.getElementById("cover").src = "/api/cover/" + track.id;
+      document.getElementById("play").textContent = t("play");
+      document.getElementById("elapsed").textContent = "0:00";
+      document.getElementById("dur").textContent = "0:00";
+      document.getElementById("seek").value = 0;
+      pickedTrack = true;
+      paintStars();
+      const scroll = list.scrollTop;
+      paintTracks(queue);
+      list.scrollTop = scroll;
+      paintQueue();
+      updateCenterMode();
+      loadLyrics(track.id);
+      saveSession();
     }
     function formatBadge(track) {
       const bits = [track.format];
@@ -1053,6 +1095,7 @@
       index = i;
       const track = queue[index];
       current = track;
+      pickedTrack = true;
       if (!playQueue.some(item => item.id === track.id)) playQueue = queue.slice();
       else {
         const found = playQueue.findIndex(item => item.id === track.id);
@@ -1186,6 +1229,7 @@
       queue = playQueue;
       index = Math.min(session.index || 0, Math.max(0, playQueue.length - 1));
       current = playQueue[index] || playQueue.find(t => t.id === session.last_id) || null;
+      pickedTrack = false;
       paintQueue();
       if (current) {
         document.getElementById("now").textContent = current.title;
