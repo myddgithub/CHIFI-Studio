@@ -1,0 +1,20 @@
+services:
+  chifi-web:
+    build: .
+    image: chifi-web:local
+    container_name: chifi-web
+    restart: unless-stopped
+    ports:
+      - "8788:8788"
+    environment:
+      TZ: Asia/Shanghai
+      CHIFI_MUSIC: /music
+      CHIFI_SACD: /sacd
+      CHIFI_DATA: /data
+      CHIFI_BIND: 0.0.0.0:8788
+      CHIFI_DESKTOP_LIBRARY: /desktop-library.json
+    volumes:
+      - /volume1/Music:/music:ro
+      - /volume3/SACD:/sacd:ro
+      - ./data:/data
+      - ./desktop-library.json:/desktop-library.json:ro

@@ -1,0 +1,9 @@
+# Build outputs
+/target/
+
+# Local offline dependency cache (regenerate with `cargo vendor` when needed)
+/vendor/
+/.cargo/
+
+# OS files
+.DS_Store

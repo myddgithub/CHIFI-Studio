@@ -1,0 +1,2299 @@
+//! CHIFI web player. Serves the NAS music library to a browser and converts
+//! DSD and SACD ISO to FLAC, which Jellyfin on this NAS cannot open.
+
+use anyhow::{anyhow, Context, Result};
+use dsd2pcm::frames::{Converter, PcmConfig, PcmOut, Run};
+use dsd2pcm::{Cutoff, Filter, PcmRate};
+use scarletbook::{Disc, Slot};
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use walkdir::WalkDir;
+
+const AUDIO_EXT: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wma", "dsf", "dff", "dsdiff",
+];
+/// Formats Safari and Chrome can both play without conversion.
+const DIRECT_EXT: &[&str] = &["mp3", "flac", "wav", "m4a", "aac"];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Track {
+    id: String,
+    title: String,
+    artist: String,
+    album: String,
+    folder: String,
+    format: String,
+    duration_secs: f64,
+    /// Filesystem path, `iso|SACD|slot|track`, or `audio|CUE|number`.
+    source: String,
+    #[serde(default)]
+    rating: u8,
+    #[serde(default)]
+    cover: String,
+    #[serde(default)]
+    genre: String,
+    #[serde(default)]
+    sample_rate_hz: u32,
+    #[serde(default)]
+    channels: u8,
+    #[serde(default)]
+    bit_depth: u8,
+    #[serde(default)]
+    rg_track_gain_db: Option<f32>,
+    #[serde(default)]
+    rg_album_gain_db: Option<f32>,
+    #[serde(default)]
+    rg_track_peak: Option<f32>,
+    #[serde(default)]
+    rg_album_peak: Option<f32>,
+    #[serde(default)]
+    cue_start: Option<f64>,
+    #[serde(default)]
+    cue_end: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct Playlist {
+    name: String,
+    ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct Session {
+    #[serde(default)]
+    queue: Vec<String>,
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    position: f64,
+    #[serde(default)]
+    volume: f32,
+    #[serde(default)]
+    eq_on: bool,
+    #[serde(default)]
+    eq_gains: Vec<f32>,
+    #[serde(default)]
+    eq_preset: String,
+    #[serde(default)]
+    replaygain: String,
+    #[serde(default)]
+    shuffle: bool,
+    #[serde(default)]
+    repeat: u8,
+    #[serde(default)]
+    last_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HistoryItem {
+    id: String,
+    at: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct BrowseItem {
+    name: String,
+    path: String,
+    kind: String,
+    count: usize,
+}
+
+struct App {
+    music: PathBuf,
+    sacd: PathBuf,
+    data: PathBuf,
+    tracks: RwLock<Vec<Track>>,
+    scanning: AtomicBool,
+    scanned_files: AtomicUsize,
+    scan_error: Mutex<String>,
+    convert_lock: Mutex<()>,
+    playlists: Mutex<Vec<Playlist>>,
+    session: Mutex<Session>,
+    history: Mutex<Vec<HistoryItem>>,
+    settings: Mutex<serde_json::Value>,
+    profiles: Mutex<Vec<serde_json::Value>>,
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("chifi-web: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let music = PathBuf::from(std::env::var("CHIFI_MUSIC").unwrap_or_else(|_| "/music".into()));
+    let sacd = PathBuf::from(std::env::var("CHIFI_SACD").unwrap_or_else(|_| "/sacd".into()));
+    let data = PathBuf::from(std::env::var("CHIFI_DATA").unwrap_or_else(|_| "/data".into()));
+    let bind = std::env::var("CHIFI_BIND").unwrap_or_else(|_| "0.0.0.0:8788".into());
+    fs::create_dir_all(data.join("cache"))?;
+
+    let app = Arc::new(App {
+        music,
+        sacd,
+        data: data.clone(),
+        tracks: RwLock::new(Vec::new()),
+        scanning: AtomicBool::new(false),
+        scanned_files: AtomicUsize::new(0),
+        scan_error: Mutex::new(String::new()),
+        convert_lock: Mutex::new(()),
+        playlists: Mutex::new(load_json(&data.join("playlists.json")).unwrap_or_default()),
+        session: Mutex::new(load_json(&data.join("session.json")).unwrap_or_else(|_| desktop_session())),
+        history: Mutex::new(load_json(&data.join("history.json")).unwrap_or_default()),
+        settings: Mutex::new(load_json(&data.join("settings.json")).unwrap_or_else(|_| desktop_web_settings())),
+        profiles: Mutex::new(load_json(&data.join("profiles.json")).unwrap_or_default()),
+    });
+    if let Ok(saved) = load_library(&app.data) {
+        eprintln!("loaded {} tracks from cache", saved.len());
+        *app.tracks.write().unwrap() = saved;
+    } else if let Ok(imported) = import_desktop_library(&app) {
+        eprintln!("imported {} tracks from the desktop library", imported.len());
+        let _ = save_library(&app.data, &imported);
+        *app.tracks.write().unwrap() = imported;
+    } else {
+        start_scan(Arc::clone(&app));
+    }
+    expand_cues_later(Arc::clone(&app));
+    resolve_session_track(&app);
+    if !app.data.join("settings.json").is_file() {
+        let settings = app.settings.lock().unwrap().clone();
+        let _ = save_json(&app.data.join("settings.json"), &settings);
+    }
+    if app.profiles.lock().unwrap().is_empty() {
+        let imported = desktop_profiles();
+        if !imported.is_empty() {
+            *app.profiles.lock().unwrap() = imported.clone();
+            let _ = save_json(&app.data.join("profiles.json"), &imported);
+        }
+    }
+    trim_cache(&app);
+
+    let addr: SocketAddr = bind.parse().context("CHIFI_BIND")?;
+    let server = Server::http(addr).map_err(|e| anyhow!("listen {addr}: {e}"))?;
+    eprintln!("CHIFI web listening on http://{addr}");
+    for request in server.incoming_requests() {
+        let app = Arc::clone(&app);
+        thread::spawn(move || {
+            if let Err(err) = handle(request, app) {
+                eprintln!("request failed: {err:#}");
+            }
+        });
+    }
+    Ok(())
+}
+
+fn start_scan(app: Arc<App>) {
+    if app.scanning.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(move || {
+        app.scanned_files.store(0, Ordering::SeqCst);
+        match scan_library(&app) {
+            Ok(tracks) => {
+                eprintln!("scan finished: {} tracks", tracks.len());
+                if let Err(err) = save_library(&app.data, &tracks) {
+                    eprintln!("save library: {err:#}");
+                }
+                *app.tracks.write().unwrap() = tracks;
+                expand_cues(&app);
+                *app.scan_error.lock().unwrap() = String::new();
+            }
+            Err(err) => {
+                eprintln!("scan failed: {err:#}");
+                *app.scan_error.lock().unwrap() = format!("{err:#}");
+            }
+        }
+        app.scanning.store(false, Ordering::SeqCst);
+    });
+}
+
+fn handle(mut request: Request, app: Arc<App>) -> Result<()> {
+    let url = request.url().to_string();
+    let (path, query) = split_query(&url);
+    match (request.method(), path) {
+        (Method::Get, "/") | (Method::Get, "/index.html") => {
+            respond_bytes(request, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes())
+        }
+        (Method::Get, "/logo.png") => respond_bytes(request, 200, "image/png", LOGO_PNG),
+        (Method::Get, "/api/status") => {
+            let tracks = app.tracks.read().unwrap();
+            let favorites = tracks.iter().filter(|track| track.rating >= 1).count();
+            let body = serde_json::json!({
+                "tracks": tracks.len(),
+                "favorites": favorites,
+                "scanning": app.scanning.load(Ordering::SeqCst),
+                "scanned": app.scanned_files.load(Ordering::SeqCst),
+                "error": app.scan_error.lock().unwrap().clone(),
+                "session": app.session.lock().unwrap().clone(),
+            });
+            respond_json(request, &body)
+        }
+        (Method::Get, "/api/settings") => {
+            respond_json(request, &serde_json::to_value(app.session.lock().unwrap().clone()).unwrap())
+        }
+        (Method::Get, "/api/websettings") => {
+            respond_json(request, &app.settings.lock().unwrap().clone())
+        }
+        (Method::Post, "/api/websettings") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                *app.settings.lock().unwrap() = value.clone();
+                let _ = save_json(&app.data.join("settings.json"), &value);
+                trim_cache(&app);
+            }
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Get, "/api/profiles") => {
+            respond_json(request, &serde_json::to_value(app.profiles.lock().unwrap().clone()).unwrap())
+        }
+        (Method::Post, "/api/profiles") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            if let Ok(profile) = serde_json::from_str::<serde_json::Value>(&body) {
+                let name = profile.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if !name.is_empty() {
+                    let mut profiles = app.profiles.lock().unwrap();
+                    if let Some(existing) = profiles.iter_mut().find(|item| item.get("name").and_then(|v| v.as_str()) == Some(name.as_str())) {
+                        *existing = profile;
+                    } else {
+                        profiles.push(profile);
+                    }
+                    let snapshot = profiles.clone();
+                    drop(profiles);
+                    let _ = save_json(&app.data.join("profiles.json"), &snapshot);
+                }
+            }
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Post, "/api/profiles/delete") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let name = body.trim().to_string();
+            let mut profiles = app.profiles.lock().unwrap();
+            profiles.retain(|item| item.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
+            let snapshot = profiles.clone();
+            drop(profiles);
+            let _ = save_json(&app.data.join("profiles.json"), &snapshot);
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Post, "/api/session") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            if let Ok(session) = serde_json::from_str::<Session>(&body) {
+                *app.session.lock().unwrap() = session.clone();
+                let _ = save_json(&app.data.join("session.json"), &session);
+            }
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Get, "/api/playlists") => {
+            respond_json(request, &serde_json::to_value(app.playlists.lock().unwrap().clone()).unwrap())
+        }
+        (Method::Post, "/api/playlists") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            if let Ok(list) = serde_json::from_str::<Playlist>(&body) {
+                let mut playlists = app.playlists.lock().unwrap();
+                if let Some(existing) = playlists.iter_mut().find(|item| item.name == list.name) {
+                    *existing = list;
+                } else if !list.name.trim().is_empty() {
+                    playlists.push(list);
+                }
+                let snapshot = playlists.clone();
+                drop(playlists);
+                let _ = save_json(&app.data.join("playlists.json"), &snapshot);
+            }
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Get, "/api/playlist") => {
+            let name = query_value(query, "name").unwrap_or_default();
+            let ids = app
+                .playlists
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|item| item.name == name)
+                .map(|item| item.ids.clone())
+                .unwrap_or_default();
+            let tracks = app.tracks.read().unwrap();
+            let hits: Vec<&Track> = ids.iter().filter_map(|id| tracks.iter().find(|track| track.id == *id)).collect();
+            respond_json(request, &serde_json::to_value(hits).unwrap())
+        }
+        (Method::Get, "/api/history") => {
+            let history = app.history.lock().unwrap().clone();
+            let tracks = app.tracks.read().unwrap();
+            let hits: Vec<&Track> = history.iter().filter_map(|item| tracks.iter().find(|track| track.id == item.id)).collect();
+            respond_json(request, &serde_json::to_value(hits).unwrap())
+        }
+        (Method::Post, "/api/history") => {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let id = body.trim().to_string();
+            if !id.is_empty() {
+                let mut history = app.history.lock().unwrap();
+                history.retain(|item| item.id != id);
+                history.insert(0, HistoryItem { id, at: now_secs() });
+                history.truncate(200);
+                let snapshot = history.clone();
+                drop(history);
+                let _ = save_json(&app.data.join("history.json"), &snapshot);
+            }
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Get, "/api/genres") => {
+            let tracks = app.tracks.read().unwrap();
+            respond_json(request, &group_counts(tracks.iter().map(|track| {
+                if track.genre.trim().is_empty() { "未分类" } else { track.genre.as_str() }
+            })))
+        }
+        (Method::Get, "/api/cache") => {
+            respond_json(request, &cache_stats(&app))
+        }
+        (Method::Post, "/api/cache/clear") => {
+            let kind = query_value(query, "kind").unwrap_or_else(|| "cache".into());
+            let dir = match kind.as_str() {
+                "covers" => app.data.join("covers"),
+                "lyrics" => app.data.join("lyrics"),
+                _ => app.data.join("cache"),
+            };
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::create_dir_all(&dir);
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Post, path) if path.starts_with("/api/playlists/delete/") => {
+            let name = url_decode(path.trim_start_matches("/api/playlists/delete/"));
+            let mut playlists = app.playlists.lock().unwrap();
+            playlists.retain(|item| item.name != name);
+            let snapshot = playlists.clone();
+            drop(playlists);
+            let _ = save_json(&app.data.join("playlists.json"), &snapshot);
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Post, "/api/rescan") => {
+            start_scan(Arc::clone(&app));
+            respond_json(request, &serde_json::json!({"ok": true}))
+        }
+        (Method::Get, "/api/browse") => {
+            let folder = query_value(query, "path").unwrap_or_default();
+            let tracks = app.tracks.read().unwrap();
+            respond_json(request, &browse(&tracks, &folder))
+        }
+        (Method::Get, "/api/artists") => {
+            let tracks = app.tracks.read().unwrap();
+            respond_json(request, &group_counts(tracks.iter().map(|t| t.artist.as_str())))
+        }
+        (Method::Get, "/api/albums") => {
+            let tracks = app.tracks.read().unwrap();
+            respond_json(request, &album_groups(&tracks))
+        }
+        (Method::Get, "/api/list") => {
+            let tracks = app.tracks.read().unwrap();
+            respond_json(request, &filter_tracks(&tracks, query))
+        }
+        (Method::Get, path) if path.starts_with("/api/cover/") => {
+            let id = path.trim_start_matches("/api/cover/");
+            serve_cover(request, &app, id)
+        }
+        (Method::Get, path) if path.starts_with("/api/lyrics/") => {
+            let id = path.trim_start_matches("/api/lyrics/");
+            let provider = query_value(query, "provider");
+            let refresh = query_value(query, "refresh").is_some();
+            match lyrics_for(&app, id, provider.as_deref(), refresh) {
+                Ok(value) => respond_json(request, &value),
+                Err(err) => respond_text(request, 404, &format!("{err:#}")),
+            }
+        }
+        (Method::Post, path) if path.starts_with("/api/rating/") => {
+            let id = path.trim_start_matches("/api/rating/").to_string();
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            let rating = body.trim().parse::<u8>().unwrap_or(0).min(5);
+            set_rating(&app, &id, rating);
+            respond_json(request, &serde_json::json!({"ok": true, "rating": rating}))
+        }
+        (Method::Get, "/api/tracks") => {
+            let ids = query_value(query, "ids").unwrap_or_default();
+            let tracks = app.tracks.read().unwrap();
+            let hits: Vec<&Track> = ids
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .filter_map(|id| tracks.iter().find(|track| track.id == id))
+                .collect();
+            respond_json(request, &serde_json::to_value(hits).unwrap())
+        }
+        (Method::Get, "/api/search") => {
+            let q = query_value(query, "q").unwrap_or_default();
+            let tracks = app.tracks.read().unwrap();
+            let hits: Vec<&Track> = tracks
+                .iter()
+                .filter(|track| track_matches(track, &q))
+                .take(200)
+                .collect();
+            respond_json(request, &serde_json::to_value(hits).unwrap_or(serde_json::Value::Null))
+        }
+        (Method::Get, path) if path.starts_with("/api/prepare/") => {
+            let id = path.trim_start_matches("/api/prepare/");
+            match prepare_track(&app, id) {
+                Ok(info) => respond_json(request, &info),
+                Err(err) => respond_text(request, 500, &format!("{err:#}")),
+            }
+        }
+        (Method::Get, path) | (Method::Head, path) if path.starts_with("/stream/") => {
+            let id = path.trim_start_matches("/stream/");
+            stream_track(request, &app, id)
+        }
+        _ => respond_text(request, 404, "not found"),
+    }
+}
+
+fn browse(tracks: &[Track], folder: &str) -> serde_json::Value {
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    let mut folders = std::collections::BTreeMap::<String, usize>::new();
+    let mut here = Vec::new();
+    for track in tracks {
+        if track.folder == folder {
+            here.push(track);
+            continue;
+        }
+        let Some(rest) = track.folder.strip_prefix(&prefix) else {
+            if folder.is_empty() {
+                if let Some(name) = track.folder.split('/').next() {
+                    *folders.entry(name.to_string()).or_default() += 1;
+                }
+            }
+            continue;
+        };
+        if folder.is_empty() {
+            if let Some(name) = track.folder.split('/').next() {
+                *folders.entry(name.to_string()).or_default() += 1;
+            }
+            continue;
+        }
+        if let Some(name) = rest.split('/').next() {
+            if !name.is_empty() {
+                *folders.entry(name.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let items: Vec<BrowseItem> = folders
+        .into_iter()
+        .map(|(name, count)| BrowseItem {
+            path: if folder.is_empty() {
+                name.clone()
+            } else {
+                format!("{folder}/{name}")
+            },
+            name,
+            kind: "folder".into(),
+            count,
+        })
+        .collect();
+    serde_json::json!({
+        "path": folder,
+        "folders": items,
+        "tracks": here,
+    })
+}
+
+fn track_matches(track: &Track, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    track.title.to_lowercase().contains(&q)
+        || track.artist.to_lowercase().contains(&q)
+        || track.album.to_lowercase().contains(&q)
+}
+
+fn scan_library(app: &App) -> Result<Vec<Track>> {
+    let mut tracks = Vec::new();
+    if app.music.is_dir() {
+        scan_files(app, &app.music, "Music", &mut tracks)?;
+    }
+    if app.sacd.is_dir() {
+        scan_isos(app, &app.sacd, "SACD", &mut tracks)?;
+    }
+    tracks.sort_by(|a, b| {
+        a.folder
+            .cmp(&b.folder)
+            .then(a.album.cmp(&b.album))
+            .then(a.title.cmp(&b.title))
+    });
+    Ok(tracks)
+}
+
+fn scan_files(app: &App, root: &Path, label: &str, tracks: &mut Vec<Track>) -> Result<()> {
+    for entry in WalkDir::new(root).into_iter().filter_entry(|e| !skip_entry(e)) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(ext) = extension(path) else {
+            continue;
+        };
+        if !AUDIO_EXT.contains(&ext.as_str()) {
+            continue;
+        }
+        app.scanned_files.fetch_add(1, Ordering::Relaxed);
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let folder = folder_of(label, rel);
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未命名".into());
+        let (artist, title) = split_artist_title(&stem);
+        tracks.push(Track {
+            id: track_id(&path.to_string_lossy()),
+            title,
+            artist,
+            album: path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            folder,
+            format: ext,
+            duration_secs: 0.0,
+            source: path.to_string_lossy().into_owned(),
+            rating: 0,
+            cover: String::new(),
+            genre: String::new(),
+            sample_rate_hz: 0,
+            channels: 0,
+            bit_depth: 0,
+            rg_track_gain_db: None,
+            rg_album_gain_db: None,
+            rg_track_peak: None,
+            rg_album_peak: None,
+            cue_start: None,
+            cue_end: None,
+        });
+    }
+    Ok(())
+}
+
+fn scan_isos(app: &App, root: &Path, label: &str, tracks: &mut Vec<Track>) -> Result<()> {
+    for entry in WalkDir::new(root).into_iter().filter_entry(|e| !skip_entry(e)) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        if !entry.file_type().is_file() || extension(entry.path()).as_deref() != Some("iso") {
+            continue;
+        }
+        app.scanned_files.fetch_add(1, Ordering::Relaxed);
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let folder = format!("{label}/{}", rel.to_string_lossy().replace('\\', "/"));
+        match list_sacd_tracks(path) {
+            Ok(found) => {
+                for item in found {
+                    let source = format!("{}|SACD|{}|{}", path.display(), item.area_slot, item.track);
+                    tracks.push(Track {
+                        id: track_id(&source),
+                        title: item.title,
+                        artist: item.artist,
+                        album: item.album,
+                        folder: folder.clone(),
+                        format: if item.area_slot == 1 {
+                            "iso-mch".into()
+                        } else {
+                            "iso".into()
+                        },
+                        duration_secs: item.duration_secs,
+                        source,
+                        rating: 0,
+                        cover: String::new(),
+                        genre: "SACD".into(),
+                        sample_rate_hz: 2_822_400,
+                        channels: if item.area_slot == 1 { 6 } else { 2 },
+                        bit_depth: 1,
+                        rg_track_gain_db: None,
+                        rg_album_gain_db: None,
+                        rg_track_peak: None,
+                        rg_album_peak: None,
+                        cue_start: None,
+                        cue_end: None,
+                    });
+                }
+            }
+            Err(err) => eprintln!("skip ISO {}: {err:#}", path.display()),
+        }
+    }
+    Ok(())
+}
+
+fn skip_entry(entry: &walkdir::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    name == "#recycle"
+        || name == "@eaDir"
+        || name == "cache"
+        || name.starts_with('.')
+        || name == "@Recycle"
+}
+
+fn folder_of(label: &str, rel: &Path) -> String {
+    let parent = rel.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    if parent.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}/{parent}")
+    }
+}
+
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+}
+
+fn split_artist_title(stem: &str) -> (String, String) {
+    if let Some((artist, title)) = stem.split_once(" - ") {
+        (artist.trim().to_string(), title.trim().to_string())
+    } else {
+        (String::new(), stem.to_string())
+    }
+}
+
+fn track_id(source: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+struct SacdItem {
+    area_slot: u8,
+    track: u8,
+    title: String,
+    artist: String,
+    album: String,
+    duration_secs: f64,
+}
+
+fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdItem>> {
+    let file = File::open(iso).with_context(|| format!("open {}", iso.display()))?;
+    let disc = Disc::open(BufReader::with_capacity(1 << 20, file)).map_err(|e| anyhow!("SACD open: {e}"))?;
+    let toc = disc.toc().clone();
+    let album = toc
+        .master
+        .text
+        .album_title
+        .clone()
+        .or_else(|| toc.master.text.disc_title.clone())
+        .unwrap_or_else(|| {
+            iso.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "SACD".into())
+        });
+    let disc_artist = toc.master.text.disc_artist.clone().unwrap_or_default();
+    let album_artist = toc.master.text.album_artist.clone().unwrap_or_default();
+    let mut areas: Vec<_> = toc.areas.iter().collect();
+    areas.sort_by_key(|area| match area.slot {
+        Slot::TwoChannel => 0u8,
+        Slot::Multichannel => 1u8,
+    });
+    let mut out = Vec::new();
+    for area in areas {
+        let area_slot = match area.slot {
+            Slot::TwoChannel => 0,
+            Slot::Multichannel => 1,
+        };
+        let area_album = if area_slot == 1 {
+            format!("{album}（多声道 {} 声道）", area.channel_count)
+        } else {
+            album.clone()
+        };
+        for track in &area.tracks {
+            let title = track
+                .text
+                .title
+                .clone()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| format!("Track {}", track.number));
+            let artist = track
+                .text
+                .performer
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    if disc_artist.trim().is_empty() {
+                        None
+                    } else {
+                        Some(disc_artist.clone())
+                    }
+                })
+                .unwrap_or_else(|| album_artist.clone());
+            out.push(SacdItem {
+                area_slot,
+                track: track.number,
+                title,
+                artist,
+                album: area_album.clone(),
+                duration_secs: track.duration_frames as f64 / 75.0,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err(anyhow!("SACD ISO has no tracks"));
+    }
+    Ok(out)
+}
+
+fn prepare_track(app: &App, id: &str) -> Result<serde_json::Value> {
+    let track = find_track(app, id)?;
+    let path = playable_path(app, &track)?;
+    let mime = mime_for(&path);
+    Ok(serde_json::json!({
+        "id": track.id,
+        "title": track.title,
+        "artist": track.artist,
+        "album": track.album,
+        "format": track.format,
+        "mime": mime,
+        "url": format!("/stream/{}", track.id),
+        "cue_start": track.cue_start,
+        "cue_end": track.cue_end,
+        "sample_rate_hz": track.sample_rate_hz,
+        "bit_depth": track.bit_depth,
+        "channels": track.channels,
+        "rg_track_gain_db": track.rg_track_gain_db,
+        "rg_album_gain_db": track.rg_album_gain_db,
+        "rg_track_peak": track.rg_track_peak,
+        "rg_album_peak": track.rg_album_peak,
+    }))
+}
+
+fn find_track(app: &App, id: &str) -> Result<Track> {
+    app.tracks
+        .read()
+        .unwrap()
+        .iter()
+        .find(|track| track.id == id)
+        .cloned()
+        .ok_or_else(|| anyhow!("track not found"))
+}
+
+fn playable_path(app: &App, track: &Track) -> Result<PathBuf> {
+    let source_file = source_file(&track.source);
+    if track.cue_start.is_some() && DIRECT_EXT.contains(&track.format.as_str()) {
+        return Ok(PathBuf::from(source_file));
+    }
+    if track.cue_start.is_none() && DIRECT_EXT.contains(&track.format.as_str()) {
+        return Ok(PathBuf::from(&track.source));
+    }
+    let cache_key = if track.format.starts_with("iso") {
+        track.id.clone()
+    } else {
+        track_id(source_file)
+    };
+    let cached = app.data.join("cache").join(format!("{cache_key}.flac"));
+    if cached.is_file() {
+        return Ok(cached);
+    }
+    let _guard = app.convert_lock.lock().unwrap();
+    if cached.is_file() {
+        return Ok(cached);
+    }
+    fs::create_dir_all(cached.parent().unwrap())?;
+    let tmp = cached.with_extension("part.flac");
+    if track.format.starts_with("iso") {
+        let wav = app.data.join("cache").join(format!("{cache_key}.wav"));
+        decode_sacd_to_wav(&track.source, &wav)?;
+        ffmpeg_to_flac(&wav, &tmp)?;
+        let _ = fs::remove_file(&wav);
+    } else {
+        ffmpeg_to_flac(Path::new(source_file), &tmp)?;
+    }
+    fs::rename(&tmp, &cached)?;
+    trim_cache(&app);
+    Ok(cached)
+}
+
+fn ffmpeg_to_flac(input: &Path, output: &Path) -> Result<()> {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            &input.to_string_lossy(),
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "88200",
+            "-c:a",
+            "flac",
+            "-f",
+            "flac",
+        ])
+        .arg(output)
+        .status()
+        .context("start ffmpeg")?;
+    if !status.success() {
+        return Err(anyhow!("ffmpeg failed for {}", input.display()));
+    }
+    Ok(())
+}
+
+fn decode_sacd_to_wav(source: &str, wav: &Path) -> Result<()> {
+    let (iso, area_slot, track) = parse_sacd_source(source)?;
+    let file = File::open(&iso).with_context(|| format!("open {}", iso.display()))?;
+    let mut disc = Disc::open(BufReader::with_capacity(1 << 20, file)).map_err(|e| anyhow!("SACD open: {e}"))?;
+    let slot = if area_slot == 1 {
+        Slot::Multichannel
+    } else {
+        Slot::TwoChannel
+    };
+    let channels = disc
+        .toc()
+        .area(slot)
+        .map(|area| area.channel_count.clamp(1, 6))
+        .ok_or_else(|| anyhow!("SACD area missing"))?;
+    let mut conv = Converter::new(
+        PcmConfig::new(PcmRate::Hz88200, Cutoff::Standard, channels).with_filter(Filter::Fast),
+    )
+    .map_err(|e| anyhow!("PCM converter: {e}"))?;
+    let spf = conv.samples_per_frame();
+    let ch_usize = usize::from(channels);
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut iter = disc
+        .track_audio(slot, u32::from(track))
+        .map_err(|e| anyhow!("SACD track: {e}"))?;
+    let mut prev: Option<Vec<u8>> = None;
+    let mut cur = match iter.next() {
+        Some(Ok(frame)) => Some(frame.data),
+        Some(Err(err)) => return Err(anyhow!("SACD frame: {err}")),
+        None => None,
+    };
+    let mut next = match iter.next() {
+        Some(Ok(frame)) => Some(frame.data),
+        Some(Err(err)) => return Err(anyhow!("SACD frame: {err}")),
+        None => None,
+    };
+    let mut frame_no = 0u64;
+    while let Some(current) = cur.take() {
+        let one = [current.as_slice()];
+        let run = Run::new(&one[..])
+            .with_before(prev.as_deref())
+            .with_after(next.as_deref())
+            .at_frame(frame_no);
+        let mut chunk = vec![0u8; spf * ch_usize * 3];
+        conv.convert(run, PcmOut::S24le(&mut chunk), None)
+            .map_err(|e| anyhow!("frame PCM: {e}"))?;
+        let mut chans: Vec<Vec<f32>> = (0..ch_usize).map(|_| Vec::with_capacity(spf)).collect();
+        for i in 0..spf {
+            for (c, out) in chans.iter_mut().enumerate() {
+                let at = (i * ch_usize + c) * 3;
+                out.push(s24_sample(&chunk[at..at + 3]));
+            }
+        }
+        let (l, r) = downmix_to_stereo(&chans);
+        left.extend_from_slice(&l);
+        right.extend_from_slice(&r);
+        prev = Some(current);
+        cur = next.take();
+        next = match iter.next() {
+            Some(Ok(frame)) => Some(frame.data),
+            Some(Err(err)) => return Err(anyhow!("SACD frame: {err}")),
+            None => None,
+        };
+        frame_no += 1;
+    }
+    if left.is_empty() {
+        return Err(anyhow!("SACD track produced no audio"));
+    }
+    write_wav_f32_stereo(wav, 88_200, &left, &right)
+}
+
+fn s24_sample(bytes: &[u8]) -> f32 {
+    let value = i32::from(bytes[0]) | (i32::from(bytes[1]) << 8) | (i32::from(bytes[2]) << 16);
+    let value = if value & 0x80_0000 != 0 {
+        value | !0xFF_FFFF
+    } else {
+        value
+    };
+    value as f32 / 8_388_608.0
+}
+
+fn downmix_to_stereo(chans: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
+    if chans.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let frames = chans[0].len();
+    if chans.len() == 1 {
+        return (chans[0].clone(), chans[0].clone());
+    }
+    if chans.len() == 2 {
+        return (chans[0].clone(), chans[1].clone());
+    }
+    const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let fl = chans[0][i];
+        let fr = chans[1][i];
+        let c = chans.get(2).map(|ch| ch[i]).unwrap_or(0.0);
+        let sl = if chans.len() >= 6 {
+            chans[4][i]
+        } else {
+            chans.get(2).map(|ch| ch[i]).unwrap_or(0.0)
+        };
+        let sr = if chans.len() >= 6 {
+            chans[5][i]
+        } else {
+            chans.get(3).map(|ch| ch[i]).unwrap_or(0.0)
+        };
+        left.push((fl + SIDE * c + SIDE * sl).clamp(-1.0, 1.0));
+        right.push((fr + SIDE * c + SIDE * sr).clamp(-1.0, 1.0));
+    }
+    (left, right)
+}
+
+fn write_wav_f32_stereo(path: &Path, sample_rate: u32, left: &[f32], right: &[f32]) -> Result<()> {
+    let frames = left.len().min(right.len());
+    let data_bytes = frames * 2 * 4;
+    let mut out = Vec::with_capacity(44 + data_bytes);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2 * 4).to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    for i in 0..frames {
+        out.extend_from_slice(&left[i].to_le_bytes());
+        out.extend_from_slice(&right[i].to_le_bytes());
+    }
+    fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+fn stream_track(request: Request, app: &App, id: &str) -> Result<()> {
+    let track = find_track(app, id)?;
+    let path = playable_path(app, &track)?;
+    let mime = mime_for(&path);
+    serve_file(request, &path, mime)
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match extension(path).as_deref() {
+        Some("flac") => "audio/flac",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a") | Some("aac") => "audio/mp4",
+        Some("aiff") | Some("aif") => "audio/aiff",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_file(request: Request, path: &Path, mime: &str) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let range = request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Range"))
+        .map(|header| header.value.as_str().to_string());
+    let (status, start, end) = parse_range(range.as_deref(), len);
+    let count = end.saturating_sub(start).saturating_add(1);
+    file.seek(SeekFrom::Start(start))?;
+    let mut headers = vec![
+        Header::from_bytes("Content-Type", mime).unwrap(),
+        Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+        Header::from_bytes("Content-Length", count.to_string()).unwrap(),
+    ];
+    if status == 206 {
+        headers.push(Header::from_bytes("Content-Range", format!("bytes {start}-{end}/{len}")).unwrap());
+    }
+    if request.method() == &Method::Head {
+        let response = Response::new(StatusCode(status), headers, std::io::empty(), Some(0), None);
+        request.respond(response)?;
+        return Ok(());
+    }
+    let response = Response::new(
+        StatusCode(status),
+        headers,
+        file.take(count),
+        Some(count as usize),
+        None,
+    );
+    request.respond(response)?;
+    Ok(())
+}
+
+fn parse_range(range: Option<&str>, len: u64) -> (u16, u64, u64) {
+    let Some(range) = range.and_then(|value| value.strip_prefix("bytes=")) else {
+        return (200, 0, len.saturating_sub(1));
+    };
+    let (start_text, end_text) = range.split_once('-').unwrap_or((range, ""));
+    let start = start_text.parse::<u64>().unwrap_or(0).min(len.saturating_sub(1));
+    let end = if end_text.is_empty() {
+        len.saturating_sub(1)
+    } else {
+        end_text.parse::<u64>().unwrap_or(len.saturating_sub(1)).min(len.saturating_sub(1))
+    };
+    if start > end {
+        (200, 0, len.saturating_sub(1))
+    } else {
+        (206, start, end)
+    }
+}
+
+fn parse_sacd_source(source: &str) -> Result<(PathBuf, u8, u8)> {
+    if let Some((iso, rest)) = source.split_once("|SACD|") {
+        let mut parts = rest.split('|');
+        let area: u8 = parts.next().ok_or_else(|| anyhow!("bad SACD source"))?.parse()?;
+        let track: u8 = parts.next().ok_or_else(|| anyhow!("bad SACD source"))?.parse()?;
+        return Ok((PathBuf::from(iso), area, track));
+    }
+    let mut parts = source.rsplitn(3, '|');
+    let track: u8 = parts.next().ok_or_else(|| anyhow!("bad SACD source"))?.parse()?;
+    let area: u8 = parts.next().ok_or_else(|| anyhow!("bad SACD source"))?.parse()?;
+    let iso = PathBuf::from(parts.next().ok_or_else(|| anyhow!("bad SACD source"))?);
+    Ok((iso, area, track))
+}
+
+#[derive(Deserialize)]
+struct DesktopLibraryFile {
+    library: DesktopLibrary,
+}
+
+#[derive(Deserialize)]
+struct DesktopLibrary {
+    tracks: Vec<DesktopTrack>,
+}
+
+#[derive(Deserialize)]
+struct DesktopTrack {
+    path: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    album: String,
+    #[serde(default)]
+    duration_secs: f64,
+    #[serde(default)]
+    rating: u8,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    genre: String,
+    #[serde(default)]
+    sample_rate_hz: u32,
+    #[serde(default)]
+    channels: u8,
+    #[serde(default)]
+    bit_depth: u8,
+    #[serde(default)]
+    rg_track_gain_db: Option<f32>,
+    #[serde(default)]
+    rg_album_gain_db: Option<f32>,
+    #[serde(default)]
+    rg_track_peak: Option<f32>,
+    #[serde(default)]
+    rg_album_peak: Option<f32>,
+}
+
+fn import_desktop_library(app: &App) -> Result<Vec<Track>> {
+    let path = std::env::var("CHIFI_DESKTOP_LIBRARY").unwrap_or_default();
+    if path.is_empty() {
+        return Err(anyhow!("no desktop library"));
+    }
+    let text = fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
+    let file: DesktopLibraryFile = serde_json::from_str(&text)?;
+    let mut tracks = Vec::with_capacity(file.library.tracks.len());
+    for item in file.library.tracks {
+        let source = remap_desktop_path(&item.path, &app.music, &app.sacd);
+        let format = if source.contains("|SACD|") {
+            if source.ends_with("|1") || source.contains("|SACD|1|") {
+                "iso-mch".into()
+            } else {
+                "iso".into()
+            }
+        } else {
+            extension(Path::new(&source)).unwrap_or_else(|| "audio".into())
+        };
+        let folder = folder_from_source(&source, &app.music, &app.sacd);
+        tracks.push(Track {
+            id: track_id(&source),
+            title: if item.title.is_empty() { "未命名".into() } else { item.title },
+            artist: item.artist,
+            album: item.album,
+            folder,
+            format,
+            duration_secs: item.duration_secs,
+            source,
+            rating: item.rating.min(5),
+            cover: item
+                .cover
+                .map(|cover| remap_fs(&cover, &app.music, &app.sacd))
+                .unwrap_or_default(),
+            genre: item.genre,
+            sample_rate_hz: item.sample_rate_hz,
+            channels: item.channels,
+            bit_depth: item.bit_depth,
+            rg_track_gain_db: item.rg_track_gain_db,
+            rg_album_gain_db: item.rg_album_gain_db,
+            rg_track_peak: item.rg_track_peak,
+            rg_album_peak: item.rg_album_peak,
+            cue_start: None,
+            cue_end: None,
+        });
+    }
+    if tracks.is_empty() {
+        return Err(anyhow!("desktop library is empty"));
+    }
+    Ok(tracks)
+}
+
+fn remap_desktop_path(path: &str, music: &Path, sacd: &Path) -> String {
+    if let Some((iso, rest)) = path.split_once("|SACD|") {
+        return format!("{}|SACD|{rest}", remap_fs(iso, music, sacd));
+    }
+    remap_fs(path, music, sacd)
+}
+
+fn remap_fs(path: &str, music: &Path, sacd: &Path) -> String {
+    if let Some(rest) = path.strip_prefix("/Volumes/Music/") {
+        return music.join(rest).to_string_lossy().into_owned();
+    }
+    if let Some(rest) = path.strip_prefix("/Volumes/SACD/") {
+        return sacd.join(rest).to_string_lossy().into_owned();
+    }
+    path.to_string()
+}
+
+fn folder_from_source(source: &str, music: &Path, sacd: &Path) -> String {
+    let file = source.split("|SACD|").next().unwrap_or(source);
+    let path = Path::new(file);
+    if source.contains("|SACD|") {
+        let rel = path
+            .strip_prefix(sacd)
+            .or_else(|_| path.strip_prefix(music))
+            .unwrap_or(path);
+        let label = if path.starts_with(sacd) { "SACD" } else { "Music" };
+        return format!("{label}/{}", rel.to_string_lossy().replace('\\', "/"));
+    }
+    let (label, root) = if path.starts_with(sacd) {
+        ("SACD", sacd)
+    } else {
+        ("Music", music)
+    };
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    folder_of(label, rel)
+}
+
+fn group_counts<'a>(names: impl Iterator<Item = &'a str>) -> serde_json::Value {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for name in names {
+        let key = if name.trim().is_empty() { "未知艺人" } else { name };
+        *counts.entry(key.to_string()).or_default() += 1;
+    }
+    let items: Vec<_> = counts
+        .into_iter()
+        .map(|(name, count)| serde_json::json!({"name": name, "count": count}))
+        .collect();
+    serde_json::Value::Array(items)
+}
+
+fn album_groups(tracks: &[Track]) -> serde_json::Value {
+    let mut counts = std::collections::BTreeMap::<(String, String), usize>::new();
+    for track in tracks {
+        let artist = if track.artist.trim().is_empty() {
+            "未知艺人".to_string()
+        } else {
+            track.artist.clone()
+        };
+        let album = if track.album.trim().is_empty() {
+            "未知专辑".to_string()
+        } else {
+            track.album.clone()
+        };
+        *counts.entry((artist, album)).or_default() += 1;
+    }
+    let items: Vec<_> = counts
+        .into_iter()
+        .map(|((artist, album), count)| serde_json::json!({"artist": artist, "album": album, "count": count}))
+        .collect();
+    serde_json::Value::Array(items)
+}
+
+fn filter_tracks(tracks: &[Track], query: &str) -> serde_json::Value {
+    let artist = query_value(query, "artist");
+    let album = query_value(query, "album");
+    let genre = query_value(query, "genre");
+    let format = query_value(query, "format");
+    let favorites = query_value(query, "favorites").as_deref() == Some("1");
+    let offset = query_value(query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let limit = query_value(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(400).min(2000);
+    let mut hits: Vec<&Track> = tracks
+        .iter()
+        .filter(|track| {
+            if favorites && track.rating < 1 {
+                return false;
+            }
+            if let Some(artist) = artist.as_deref() {
+                let name = if track.artist.trim().is_empty() { "未知艺人" } else { track.artist.as_str() };
+                if name != artist {
+                    return false;
+                }
+            }
+            if let Some(album) = album.as_deref() {
+                let name = if track.album.trim().is_empty() { "未知专辑" } else { track.album.as_str() };
+                if name != album {
+                    return false;
+                }
+            }
+            if let Some(genre) = genre.as_deref() {
+                let name = if track.genre.trim().is_empty() { "未分类" } else { track.genre.as_str() };
+                if name != genre {
+                    return false;
+                }
+            }
+            if let Some(format) = format.as_deref() {
+                if !track.format.eq_ignore_ascii_case(format) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    match query_value(query, "sort").as_deref() {
+        Some("artist") => hits.sort_by(|a, b| a.artist.cmp(&b.artist).then(a.title.cmp(&b.title))),
+        Some("album") => hits.sort_by(|a, b| a.album.cmp(&b.album).then(a.title.cmp(&b.title))),
+        Some("duration") => hits.sort_by(|a, b| a.duration_secs.partial_cmp(&b.duration_secs).unwrap_or(std::cmp::Ordering::Equal)),
+        Some("title") => hits.sort_by(|a, b| a.title.cmp(&b.title)),
+        _ => {}
+    }
+    let total = hits.len();
+    let page: Vec<&Track> = hits.into_iter().skip(offset).take(limit).collect();
+    serde_json::json!({"total": total, "tracks": page})
+}
+
+fn set_rating(app: &App, id: &str, rating: u8) {
+    let mut tracks = app.tracks.write().unwrap();
+    if let Some(track) = tracks.iter_mut().find(|track| track.id == id) {
+        track.rating = rating;
+    }
+    let snapshot = tracks.clone();
+    drop(tracks);
+    let _ = save_library(&app.data, &snapshot);
+}
+
+fn serve_cover(request: Request, app: &App, id: &str) -> Result<()> {
+    let track = find_track(app, id)?;
+    let path = extracted_cover(app, &track).ok_or_else(|| anyhow!("no cover"))?;
+    let mime = match extension(&path).as_deref() {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
+    serve_file(request, &path, mime)
+}
+
+fn cover_path(track: &Track) -> Option<PathBuf> {
+    if !track.cover.is_empty() {
+        let mapped = PathBuf::from(&track.cover);
+        if mapped.is_file() {
+            return Some(mapped);
+        }
+    }
+    let file = source_file(&track.source);
+    let folder = Path::new(file).parent()?;
+    for name in [
+        "cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "folder.jpg", "folder.png",
+        "front.jpg", "Cover.jpg", "Folder.jpg", "Front.jpg", "album.jpg",
+    ] {
+        let path = folder.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn extracted_cover(app: &App, track: &Track) -> Option<PathBuf> {
+    if let Some(path) = cover_path(track) {
+        return Some(path);
+    }
+    let cached = app.data.join("covers").join(format!("{}.jpg", track_id(source_file(&track.source))));
+    if cached.is_file() {
+        return Some(cached);
+    }
+    let input = source_file(&track.source);
+    if !Path::new(input).is_file() {
+        return None;
+    }
+    let _ = fs::create_dir_all(app.data.join("covers"));
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i", input, "-an", "-vcodec", "copy"])
+        .arg(&cached)
+        .status()
+        .ok()?;
+    if status.success() && cached.is_file() {
+        Some(cached)
+    } else {
+        let _ = fs::remove_file(&cached);
+        None
+    }
+}
+
+fn lyrics_for(app: &App, id: &str, provider: Option<&str>, refresh: bool) -> Result<serde_json::Value> {
+    let track = find_track(app, id)?;
+    let cache = app.data.join("lyrics").join(format!("{id}.json"));
+    if !refresh && provider.is_none() {
+        if let Ok(text) = fs::read_to_string(&cache) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                return Ok(value);
+            }
+        }
+    }
+    if provider.is_none() {
+        if let Some(text) = local_lyrics(&track) {
+            let value = serde_json::json!({"source": "local", "lines": parse_lrc(&text)});
+            let _ = fs::create_dir_all(app.data.join("lyrics"));
+            let _ = fs::write(&cache, value.to_string());
+            return Ok(value);
+        }
+    }
+    let settings = app.settings.lock().unwrap().clone();
+    let lookup = settings.get("lookup").and_then(|v| v.as_bool()).unwrap_or(true);
+    if provider.is_none() && !lookup {
+        return Err(anyhow!("no lyrics"));
+    }
+    let enabled = settings
+        .get("lyrics_providers")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect::<Vec<_>>())
+        .unwrap_or_else(|| vec!["lrclib".into(), "netease".into(), "qq".into(), "kugou".into(), "kuwo".into(), "lyrics.ovh".into()]);
+    let order = ["lrclib", "netease", "qq", "kugou", "kuwo", "lyrics.ovh"];
+    for source in order {
+        if let Some(want) = provider {
+            if want != source {
+                continue;
+            }
+        } else if !enabled.iter().any(|item| item == source) {
+            continue;
+        }
+        if let Ok(text) = fetch_lyric_source(source, &track) {
+            let lines = parse_lrc(&text);
+            if lines.is_empty() {
+                continue;
+            }
+            let value = serde_json::json!({"source": source, "lines": lines});
+            let _ = fs::create_dir_all(app.data.join("lyrics"));
+            let _ = fs::write(&cache, value.to_string());
+            return Ok(value);
+        }
+    }
+    Err(anyhow!("no lyrics"))
+}
+
+fn fetch_lyric_source(source: &str, track: &Track) -> Result<String> {
+    match source {
+        "lrclib" => fetch_lrclib(&track.title, &track.artist),
+        "netease" => fetch_netease(&track.title, &track.artist),
+        "qq" => fetch_qq(&track.title, &track.artist),
+        "kugou" => fetch_kugou(&track.title, &track.artist, track.duration_secs),
+        "kuwo" => fetch_kuwo(&track.title, &track.artist),
+        "lyrics.ovh" => fetch_lyrics_ovh(&track.title, &track.artist),
+        _ => Err(anyhow!("unknown lyric source")),
+    }
+}
+
+fn local_lyrics(track: &Track) -> Option<String> {
+    let file = source_file(&track.source);
+    let path = Path::new(file);
+    let parent = path.parent()?;
+    let stem = path.file_stem()?.to_string_lossy();
+    let mut names = vec![
+        format!("{stem}.lrc"),
+        format!("{stem}.LRC"),
+        format!("{}.lrc", track.title),
+    ];
+    if let Some((_, number)) = track.source.split_once("|CUE|") {
+        if let Ok(n) = number.parse::<u32>() {
+            names.insert(0, format!("{stem}.{n:02}.lrc"));
+        }
+    }
+    if let Some((_, rest)) = track.source.split_once("|SACD|") {
+        let mut parts = rest.split('|');
+        let area = parts.next().unwrap_or("0");
+        let number = parts.next().unwrap_or("1");
+        if let Ok(n) = number.parse::<u32>() {
+            let area_no = if area == "1" { 2 } else { 1 };
+            names.insert(0, format!("{stem}.SACD{area_no}.{n:02}.lrc"));
+        }
+    }
+    for name in names {
+        let candidate = parent.join(name);
+        if let Ok(text) = fs::read_to_string(candidate) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn fetch_netease(title: &str, artist: &str) -> Result<String> {
+    let query = if artist.is_empty() { title.to_string() } else { format!("{artist} {title}") };
+    let url = format!(
+        "https://music.163.com/api/cloudsearch/pc?s={}&type=1&limit=5&offset=0",
+        urlencoding_lite(&query)
+    );
+    let value: serde_json::Value = ureq::get(&url)
+        .set("Referer", "https://music.163.com/")
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .map_err(|e| anyhow!("netease search: {e}"))?
+        .into_json()?;
+    let id = value
+        .pointer("/result/songs/0/id")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow!("netease miss"))?;
+    let lyric: serde_json::Value = ureq::get(&format!(
+        "https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1"
+    ))
+    .set("Referer", "https://music.163.com/")
+    .timeout(std::time::Duration::from_secs(8))
+    .call()
+    .map_err(|e| anyhow!("netease lyric: {e}"))?
+    .into_json()?;
+    lyric
+        .pointer("/lrc/lyric")
+        .and_then(|v| v.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.to_string())
+        .ok_or_else(|| anyhow!("netease empty"))
+}
+
+fn fetch_qq(title: &str, artist: &str) -> Result<String> {
+    let query = if artist.is_empty() { title.to_string() } else { format!("{artist} {title}") };
+    let url = format!(
+        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={}&format=json&p=1&n=5&cr=1",
+        urlencoding_lite(&query)
+    );
+    let value: serde_json::Value = ureq::get(&url)
+        .set("Referer", "https://y.qq.com/")
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .map_err(|e| anyhow!("qq search: {e}"))?
+        .into_json()?;
+    let mid = value
+        .pointer("/data/song/list/0/songmid")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("qq miss"))?;
+    let lyric: serde_json::Value = ureq::get(&format!(
+        "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={mid}&g_tk=5381&format=json&inCharset=utf8&outCharset=utf-8&nobase64=1"
+    ))
+    .set("Referer", "https://y.qq.com/")
+    .timeout(std::time::Duration::from_secs(8))
+    .call()
+    .map_err(|e| anyhow!("qq lyric: {e}"))?
+    .into_json()?;
+    lyric
+        .get("lyric")
+        .and_then(|v| v.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.to_string())
+        .ok_or_else(|| anyhow!("qq empty"))
+}
+
+fn fetch_kugou(title: &str, artist: &str, duration: f64) -> Result<String> {
+    let query = if artist.is_empty() { title.to_string() } else { format!("{artist} {title}") };
+    let url = format!(
+        "https://songsearch.kugou.com/song_search_v2?keyword={}&page=1&pagesize=8&userid=-1&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0",
+        urlencoding_lite(&query)
+    );
+    let value: serde_json::Value = ureq::get(&url)
+        .set("Referer", "https://www.kugou.com/")
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .map_err(|e| anyhow!("kugou search: {e}"))?
+        .into_json()?;
+    let songs = value.pointer("/data/lists").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("kugou miss"))?;
+    for song in songs.iter().take(4) {
+        let hash = song.get("FileHash").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+            .or_else(|| song.get("HQFileHash").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let song_duration = song.get("Duration").and_then(|v| v.as_f64()).unwrap_or(duration);
+        let keyword = if artist.is_empty() { title.to_string() } else { format!("{artist} - {title}") };
+        let mut search = format!(
+            "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword={}&duration={}",
+            urlencoding_lite(&keyword),
+            (song_duration * 1000.0).round() as i64
+        );
+        if !hash.is_empty() {
+            search.push_str(&format!("&hash={}", urlencoding_lite(hash)));
+        }
+        let found: serde_json::Value = match ureq::get(&search)
+            .set("Referer", "https://www.kugou.com/")
+            .timeout(std::time::Duration::from_secs(8))
+            .call()
+        {
+            Ok(resp) => resp.into_json().unwrap_or(serde_json::Value::Null),
+            Err(_) => continue,
+        };
+        let Some(candidate) = found.get("candidates").and_then(|v| v.as_array()).and_then(|items| items.first()) else {
+            continue;
+        };
+        let id = candidate.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let accesskey = candidate.get("accesskey").and_then(|v| v.as_str()).unwrap_or("");
+        if id.is_empty() || accesskey.is_empty() {
+            continue;
+        }
+        let download = format!(
+            "https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8",
+            urlencoding_lite(id),
+            urlencoding_lite(accesskey)
+        );
+        let lyric: serde_json::Value = match ureq::get(&download)
+            .set("Referer", "https://www.kugou.com/")
+            .timeout(std::time::Duration::from_secs(8))
+            .call()
+        {
+            Ok(resp) => resp.into_json().unwrap_or(serde_json::Value::Null),
+            Err(_) => continue,
+        };
+        if lyric.get("contenttype").and_then(|v| v.as_i64()) == Some(0) {
+            continue;
+        }
+        let Some(content) = lyric.get("content").and_then(|v| v.as_str()).filter(|text| !text.trim().is_empty()) else {
+            continue;
+        };
+        if let Ok(bytes) = decode_base64(content.trim()) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                if !text.trim().is_empty() {
+                    return Ok(text);
+                }
+            }
+        }
+    }
+    Err(anyhow!("kugou empty"))
+}
+
+fn fetch_kuwo(title: &str, artist: &str) -> Result<String> {
+    let query = if artist.is_empty() { title.to_string() } else { format!("{artist} {title}") };
+    let url = format!(
+        "https://search.kuwo.cn/r.s?client=kt&all={}&pn=0&rn=8&uid=0&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1",
+        urlencoding_lite(&query)
+    );
+    let body = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .map_err(|e| anyhow!("kuwo search: {e}"))?
+        .into_string()
+        .map_err(|e| anyhow!("kuwo body: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .or_else(|_| serde_json::from_str(&single_quoted_js_to_json(&body)))
+        .map_err(|e| anyhow!("kuwo json: {e}"))?;
+    let songs = value.get("abslist").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("kuwo miss"))?;
+    for song in songs.iter().take(4) {
+        let rid = song.get("DC_TARGETID").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if rid.is_empty() {
+            continue;
+        }
+        let lyric: serde_json::Value = match ureq::get(&format!("https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={rid}"))
+            .set("Referer", "https://m.kuwo.cn/")
+            .timeout(std::time::Duration::from_secs(8))
+            .call()
+        {
+            Ok(resp) => resp.into_json().unwrap_or(serde_json::Value::Null),
+            Err(_) => continue,
+        };
+        let Some(data) = lyric.get("data") else { continue };
+        if let Some(lines) = data.get("lrclist").and_then(|v| v.as_array()) {
+            let mut text = String::new();
+            for line in lines {
+                let stamp = line.get("time").and_then(|v| v.as_str()).unwrap_or("0");
+                let lyric_line = line.get("lineLyric").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if lyric_line.is_empty() {
+                    continue;
+                }
+                let secs: f64 = stamp.parse().unwrap_or(0.0);
+                let min = (secs / 60.0).floor() as i64;
+                let rem = secs - (min as f64) * 60.0;
+                text.push_str(&format!("[{min:02}:{rem:05.2}]{lyric_line}\n"));
+            }
+            if !text.trim().is_empty() {
+                return Ok(text);
+            }
+        }
+        if let Some(plain) = data.get("lyric").and_then(|v| v.as_str()).filter(|text| !text.trim().is_empty()) {
+            return Ok(plain.to_string());
+        }
+    }
+    Err(anyhow!("kuwo empty"))
+}
+
+fn fetch_lyrics_ovh(title: &str, artist: &str) -> Result<String> {
+    if artist.trim().is_empty() {
+        return Err(anyhow!("artist required"));
+    }
+    let url = format!(
+        "https://api.lyrics.ovh/v1/{}/{}",
+        urlencoding_lite(artist),
+        urlencoding_lite(title)
+    );
+    let value: serde_json::Value = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .map_err(|e| anyhow!("lyrics.ovh: {e}"))?
+        .into_json()?;
+    value
+        .get("lyrics")
+        .and_then(|v| v.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.to_string())
+        .ok_or_else(|| anyhow!("lyrics.ovh empty"))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    fn val(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < clean.len() {
+        let a = val(clean[i]).ok_or_else(|| anyhow!("base64"))?;
+        let b = if i + 1 < clean.len() { val(clean[i + 1]).unwrap_or(0) } else { 0 };
+        let c = if i + 2 < clean.len() && clean[i + 2] != b'=' { val(clean[i + 2]).unwrap_or(0) } else { 0 };
+        let d = if i + 3 < clean.len() && clean[i + 3] != b'=' { val(clean[i + 3]).unwrap_or(0) } else { 0 };
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < clean.len() && clean[i + 2] != b'=' {
+            out.push((b << 4) | (c >> 2));
+        }
+        if i + 3 < clean.len() && clean[i + 3] != b'=' {
+            out.push((c << 6) | d);
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+fn single_quoted_js_to_json(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if !in_string {
+            if c == '\'' {
+                in_string = true;
+                out.push('"');
+            } else {
+                out.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '\'' {
+                out.push('\'');
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+            i += 2;
+        } else if c == '\'' {
+            let mut next = i + 1;
+            while next < chars.len() && chars[next].is_whitespace() {
+                next += 1;
+            }
+            let closes = next >= chars.len() || matches!(chars[next], ',' | '}' | ']' | ':');
+            if closes {
+                in_string = false;
+                out.push('"');
+            } else {
+                out.push('\'');
+            }
+            i += 1;
+        } else if c == '"' {
+            out.push('\\');
+            out.push('"');
+            i += 1;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn fetch_lrclib(title: &str, artist: &str) -> Result<String> {
+    let url = format!(
+        "https://lrclib.net/api/get?track_name={}&artist_name={}",
+        urlencoding_lite(title),
+        urlencoding_lite(artist)
+    );
+    let value: serde_json::Value = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .map_err(|e| anyhow!("lyrics: {e}"))?
+        .into_json()?;
+    value
+        .get("syncedLyrics")
+        .and_then(|v| v.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| value.get("plainLyrics").and_then(|v| v.as_str()))
+        .map(|text| text.to_string())
+        .ok_or_else(|| anyhow!("no lyrics"))
+}
+
+fn parse_lrc(text: &str) -> Vec<serde_json::Value> {
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let raw = raw.trim().trim_start_matches('\u{feff}');
+        if !raw.starts_with('[') {
+            if !raw.is_empty() {
+                lines.push(serde_json::json!({"time": 0.0, "text": raw}));
+            }
+            continue;
+        }
+        let Some(end) = raw.find(']') else { continue };
+        let stamp = &raw[1..end];
+        let lyric = raw[end + 1..].trim();
+        if lyric.is_empty() {
+            continue;
+        }
+        if let Some(time) = parse_stamp(stamp) {
+            lines.push(serde_json::json!({"time": time, "text": lyric}));
+        }
+    }
+    lines
+}
+
+fn parse_stamp(stamp: &str) -> Option<f64> {
+    let (min, rest) = stamp.split_once(':')?;
+    let minutes: f64 = min.parse().ok()?;
+    let seconds: f64 = rest.parse().ok()?;
+    Some(minutes * 60.0 + seconds)
+}
+
+fn urlencoding_lite(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn load_library(data: &Path) -> Result<Vec<Track>> {
+    let text = fs::read_to_string(data.join("library.json"))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn save_library(data: &Path, tracks: &[Track]) -> Result<()> {
+    let tmp = data.join("library.json.part");
+    fs::write(&tmp, serde_json::to_vec(tracks)?)?;
+    fs::rename(tmp, data.join("library.json"))?;
+    Ok(())
+}
+
+fn split_query(url: &str) -> (&str, &str) {
+    url.split_once('?').unwrap_or((url, ""))
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name == key {
+            return Some(url_decode(value));
+        }
+    }
+    None
+}
+
+fn url_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = &value[i + 1..i + 3];
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn respond_json(request: Request, value: &serde_json::Value) -> Result<()> {
+    let body = serde_json::to_vec(value)?;
+    respond_bytes(request, 200, "application/json; charset=utf-8", &body)
+}
+
+fn respond_text(request: Request, status: u16, text: &str) -> Result<()> {
+    respond_bytes(request, status, "text/plain; charset=utf-8", text.as_bytes())
+}
+
+fn respond_bytes(request: Request, status: u16, mime: &str, body: &[u8]) -> Result<()> {
+    let mut response = Response::from_data(body.to_vec()).with_status_code(StatusCode(status));
+    response.add_header(Header::from_bytes("Content-Type", mime).unwrap());
+    response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    request.respond(response)?;
+    Ok(())
+}
+
+fn source_file(source: &str) -> &str {
+    source.split("|SACD|").next().unwrap_or(source).split("|CUE|").next().unwrap_or(source)
+}
+
+fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let text = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let tmp = path.with_extension("part");
+    fs::write(&tmp, serde_json::to_vec(value)?)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn desktop_library_json() -> Option<serde_json::Value> {
+    let path = std::env::var("CHIFI_DESKTOP_LIBRARY").unwrap_or_default();
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn desktop_web_settings() -> serde_json::Value {
+    let mut settings = serde_json::json!({
+        "lang": "zh",
+        "theme": "black",
+        "show_lyrics": true,
+        "lyrics_font": 15,
+        "lyric_offset": 0,
+        "lookup": true,
+        "lyrics_providers": ["lrclib", "netease", "qq", "kugou", "kuwo", "lyrics.ovh"],
+        "cache_limit_gb": 20,
+        "preamp_db": 0.0,
+        "balance": 0.0,
+        "crossfeed": false,
+        "crossfeed_mix": 0.35,
+        "surround": false,
+        "surround_amount": 0.35,
+        "compressor": false,
+        "alc": false,
+        "mono": false,
+        "phase_invert": false,
+        "swap_lr": false,
+        "subsonic": true,
+        "ultrasonic": true
+    });
+    let Some(value) = desktop_library_json() else { return settings };
+    if let Some(lang) = value.get("lang") {
+        let name = lang.as_str().or_else(|| lang.get("id").and_then(|v| v.as_str())).unwrap_or("zh");
+        settings["lang"] = serde_json::json!(if name.starts_with("en") { "en" } else { "zh" });
+    }
+    if let Some(theme) = value.get("theme") {
+        let name = theme.as_str().or_else(|| theme.get("id").and_then(|v| v.as_str())).unwrap_or("black");
+        settings["theme"] = serde_json::json!(name);
+    }
+    if let Some(show) = value.get("show_lyrics") {
+        settings["show_lyrics"] = show.clone();
+    }
+    if let Some(font) = value.get("lyrics_font_size") {
+        settings["lyrics_font"] = font.clone();
+    }
+    if let Some(limit) = value.get("cache_limit_gb") {
+        settings["cache_limit_gb"] = limit.clone();
+    }
+    if let Some(online) = value.get("online") {
+        if let Some(lookup) = online.get("lookup") {
+            settings["lookup"] = lookup.clone();
+        }
+        if let Some(providers) = online.get("lyrics_providers") {
+            settings["lyrics_providers"] = providers.clone();
+        }
+    }
+    if let Some(dsp) = value.get("dsp") {
+        for key in [
+            "preamp_db", "balance", "crossfeed", "crossfeed_mix", "surround", "surround_amount",
+            "compressor", "alc", "mono", "phase_invert", "swap_lr", "subsonic", "ultrasonic",
+        ] {
+            if let Some(item) = dsp.get(key) {
+                settings[key] = item.clone();
+            }
+        }
+    }
+    settings
+}
+
+fn desktop_profiles() -> Vec<serde_json::Value> {
+    desktop_library_json()
+        .and_then(|value| value.get("profiles").cloned())
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+fn desktop_session() -> Session {
+    let path = std::env::var("CHIFI_DESKTOP_LIBRARY").unwrap_or_default();
+    let Ok(text) = fs::read_to_string(path) else {
+        return Session {
+            volume: 0.8,
+            eq_on: true,
+            replaygain: "off".into(),
+            ..Session::default()
+        };
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Session::default();
+    };
+    let dsp = value.get("dsp").cloned().unwrap_or(serde_json::Value::Null);
+    Session {
+        volume: dsp.get("volume").and_then(|v| v.as_f64()).unwrap_or(0.8) as f32,
+        eq_on: dsp.get("eq_on").and_then(|v| v.as_bool()).unwrap_or(true),
+        eq_gains: dsp
+            .get("eq_gains_db")
+            .and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|v| v.as_f64().map(|n| n as f32)).collect())
+            .unwrap_or_default(),
+        eq_preset: value.get("eq_preset").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        replaygain: dsp
+            .get("replaygain_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("off")
+            .to_string(),
+        last_id: value
+            .get("last_track_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        position: value.get("last_position_secs").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ..Session::default()
+    }
+}
+
+fn resolve_session_track(app: &App) {
+    let mut session = app.session.lock().unwrap();
+    if session.last_id.is_empty() || session.last_id.len() == 16 && session.last_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return;
+    }
+    let music = std::env::var("CHIFI_MUSIC").unwrap_or_else(|_| "/music".into());
+    let sacd = std::env::var("CHIFI_SACD").unwrap_or_else(|_| "/sacd".into());
+    let remapped = remap_desktop_path(&session.last_id, Path::new(&music), Path::new(&sacd));
+    let id = track_id(&remapped);
+    if app.tracks.read().unwrap().iter().any(|track| track.id == id) {
+        session.last_id = id;
+    }
+}
+
+fn expand_cues_later(app: Arc<App>) {
+    thread::spawn(move || {
+        for _ in 0..120 {
+            if !app.tracks.read().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_secs(1));
+        }
+        expand_cues(&app);
+    });
+}
+
+fn expand_cues(app: &App) {
+    let snapshot = app.tracks.read().unwrap().clone();
+    if snapshot.iter().any(|track| track.source.contains("|CUE|")) {
+        return;
+    }
+    let mut extra = Vec::new();
+    let mut hide = std::collections::HashSet::new();
+    let mut cue_by_dir = std::collections::HashMap::<PathBuf, Option<PathBuf>>::new();
+    for track in &snapshot {
+        if track.source.contains("|SACD|") || track.source.contains("|CUE|") {
+            continue;
+        }
+        let audio = Path::new(&track.source);
+        let Some(dir) = audio.parent() else { continue };
+        let cue_path = cue_by_dir.entry(dir.to_path_buf()).or_insert_with(|| find_cue(audio)).clone();
+        let Some(cue_path) = cue_path else { continue };
+        let Ok(sheet) = parse_cue_file(&cue_path) else { continue };
+        let matched: Vec<_> = sheet.into_iter().filter(|item| same_file(&item.audio, audio)).collect();
+        if matched.len() < 2 {
+            continue;
+        }
+        hide.insert(track.id.clone());
+        for item in matched {
+            let source = format!("{}|CUE|{}", track.source, item.number);
+            let mut cue_track = track.clone();
+            cue_track.id = track_id(&source);
+            cue_track.title = item.title;
+            if !item.performer.is_empty() {
+                cue_track.artist = item.performer;
+            }
+            if !item.album.is_empty() {
+                cue_track.album = item.album;
+            }
+            cue_track.source = source;
+            cue_track.cue_start = Some(item.start);
+            cue_track.cue_end = item.end;
+            cue_track.duration_secs = item.end.map(|end| (end - item.start).max(0.0)).unwrap_or(track.duration_secs);
+            extra.push(cue_track);
+        }
+    }
+    if extra.is_empty() {
+        return;
+    }
+    eprintln!("expanded {} cue tracks", extra.len());
+    let mut tracks = app.tracks.write().unwrap();
+    tracks.retain(|track| !hide.contains(&track.id));
+    tracks.extend(extra);
+    let snapshot = tracks.clone();
+    drop(tracks);
+    let _ = save_library(&app.data, &snapshot);
+}
+
+struct CueItem {
+    number: u32,
+    audio: PathBuf,
+    title: String,
+    performer: String,
+    album: String,
+    start: f64,
+    end: Option<f64>,
+}
+
+fn find_cue(audio: &Path) -> Option<PathBuf> {
+    let dir = audio.parent()?;
+    let stem = audio.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    let mut fallback = None;
+    let mut cues: Vec<PathBuf> = fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cue"))
+    }).collect();
+    cues.sort();
+    for path in cues {
+        let same = path.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&stem));
+        if same {
+            return Some(path);
+        }
+        if fallback.is_none() {
+            fallback = Some(path);
+        }
+    }
+    fallback
+}
+
+fn parse_cue_file(path: &Path) -> Result<Vec<CueItem>> {
+    let text = fs::read_to_string(path).or_else(|_| {
+        fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    })?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut album = String::new();
+    let mut album_performer = String::new();
+    let mut file: Option<PathBuf> = None;
+    let mut raw: Vec<(u32, PathBuf, String, String, Option<f64>)> = Vec::new();
+    let mut current: Option<(u32, PathBuf, String, String, Option<f64>)> = None;
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        let Some((cmd, rest)) = line.split_once(char::is_whitespace) else { continue };
+        let rest = rest.trim();
+        match cmd.to_ascii_uppercase().as_str() {
+            "TITLE" => {
+                let value = unquote(rest);
+                if let Some(track) = current.as_mut() {
+                    if track.2.is_empty() { track.2 = value; }
+                } else if album.is_empty() {
+                    album = value;
+                }
+            }
+            "PERFORMER" => {
+                let value = unquote(rest);
+                if let Some(track) = current.as_mut() {
+                    if track.3.is_empty() { track.3 = value; }
+                } else if album_performer.is_empty() {
+                    album_performer = value;
+                }
+            }
+            "FILE" => {
+                if let Some(track) = current.take() { raw.push(track); }
+                let name = unquote(rest.split(" WAVE").next().unwrap_or(rest).split(" MP3").next().unwrap_or(rest));
+                let path = PathBuf::from(&name);
+                file = Some(if path.is_absolute() { path } else { base.join(path) });
+            }
+            "TRACK" => {
+                if let Some(track) = current.take() { raw.push(track); }
+                let Some(audio) = file.clone() else { continue };
+                let number = rest.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(raw.len() as u32 + 1);
+                current = Some((number, audio, String::new(), String::new(), None));
+            }
+            "INDEX" => {
+                let Some(track) = current.as_mut() else { continue };
+                let mut parts = rest.split_whitespace();
+                let which = parts.next().unwrap_or("");
+                let when = parts.next().unwrap_or("");
+                if which == "01" || (which == "00" && track.4.is_none()) {
+                    track.4 = parse_cue_time(when);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(track) = current.take() { raw.push(track); }
+    let mut out = Vec::new();
+    for (i, track) in raw.iter().enumerate() {
+        let Some(start) = track.4 else { continue };
+        let end = raw[i + 1..].iter().find_map(|next| {
+            if same_file(&next.1, &track.1) { next.4.filter(|secs| *secs > start + 0.001) } else { None }
+        });
+        out.push(CueItem {
+            number: track.0,
+            audio: track.1.clone(),
+            title: if track.2.trim().is_empty() { format!("Track {:02}", track.0) } else { track.2.clone() },
+            performer: if track.3.trim().is_empty() { album_performer.clone() } else { track.3.clone() },
+            album: album.clone(),
+            start,
+            end,
+        });
+    }
+    if out.is_empty() { Err(anyhow!("empty cue")) } else { Ok(out) }
+}
+
+fn unquote(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(body) = raw.strip_prefix('"') {
+        body.split('"').next().unwrap_or(body).to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn parse_cue_time(raw: &str) -> Option<f64> {
+    let mut parts = raw.split(':');
+    let mm: f64 = parts.next()?.parse().ok()?;
+    let ss: f64 = parts.next()?.parse().ok()?;
+    let ff: f64 = parts.next().unwrap_or("0").parse().ok()?;
+    Some(mm * 60.0 + ss + ff / 75.0)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || a.file_name() == b.file_name()
+}
+
+fn dir_stats(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    files += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+    }
+    (files, bytes)
+}
+
+fn cache_stats(app: &App) -> serde_json::Value {
+    let (files, bytes) = dir_stats(&app.data.join("cache"));
+    let (cover_files, cover_bytes) = dir_stats(&app.data.join("covers"));
+    let (lyric_files, lyric_bytes) = dir_stats(&app.data.join("lyrics"));
+    let limit = app.settings.lock().unwrap().get("cache_limit_gb").and_then(|v| v.as_u64()).unwrap_or(20);
+    serde_json::json!({
+        "files": files,
+        "bytes": bytes,
+        "covers": {"files": cover_files, "bytes": cover_bytes},
+        "lyrics": {"files": lyric_files, "bytes": lyric_bytes},
+        "limit_gb": limit
+    })
+}
+
+fn trim_cache(app: &App) {
+    let limit_gb = app.settings.lock().unwrap().get("cache_limit_gb").and_then(|v| v.as_u64()).unwrap_or(20);
+    if limit_gb == 0 {
+        return;
+    }
+    let limit = limit_gb.saturating_mul(1024 * 1024 * 1024);
+    let dir = app.data.join("cache");
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    total += meta.len();
+                    files.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), path));
+                }
+            }
+        }
+    }
+    if total <= limit {
+        return;
+    }
+    files.sort_by_key(|item| item.0);
+    for (_, size, path) in files {
+        if total <= limit {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+const LOGO_PNG: &[u8] = include_bytes!("../static/logo.png");
+const INDEX_HTML: &str = include_str!("../static/index.html");
