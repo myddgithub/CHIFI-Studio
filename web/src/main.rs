@@ -927,11 +927,22 @@ fn update_library(app: &App) -> Result<serde_json::Value> {
 
 fn skip_entry(entry: &walkdir::DirEntry) -> bool {
     let name = entry.file_name().to_string_lossy();
-    name == "#recycle"
-        || name == "@eaDir"
-        || name == "cache"
-        || name.starts_with('.')
-        || name == "@Recycle"
+    if name == "#recycle" || name == "@eaDir" || name == "cache" || name == "@Recycle" || name.starts_with("._") {
+        return true;
+    }
+    if name.starts_with('.') {
+        // Some albums live in dot-named folders (for example ". 1", ". 2") or
+        // start with a dot themselves. Walk folders, and keep hidden files only
+        // when they are audio or ISO files.
+        if entry.file_type().is_dir() {
+            return false;
+        }
+        return match extension(entry.path()) {
+            Some(ext) => !AUDIO_EXT.contains(&ext.as_str()) && ext != "iso",
+            None => true,
+        };
+    }
+    false
 }
 
 fn folder_of(label: &str, rel: &Path) -> String {
