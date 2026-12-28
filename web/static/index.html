@@ -239,6 +239,7 @@
       </nav>
       <div id="queue"></div>
       <div id="eqpane" hidden>
+        <div class="hint" id="directNote" hidden></div>
         <div class="transport" id="presets"></div>
         <label class="hint"><input id="eqon" type="checkbox" checked> <span data-i18n="eqon">启用均衡</span></label>
         <div class="eq" id="eq"></div>
@@ -319,13 +320,13 @@
         <button id="showsettings" data-i18n="settings">设置</button>
       </div>
     </div>
-    <audio id="audio" playsinline></audio>
+    <audio id="audio" playsinline preload="auto"></audio>
   </footer>
   <script>
     const list = document.getElementById("list");
     const crumb = document.getElementById("crumb");
     const statusEl = document.getElementById("status");
-    const audio = document.getElementById("audio");
+    let audio = document.getElementById("audio");
     const lyricsEl = document.getElementById("lyrics");
     const freqs = [32,64,125,250,500,1000,2000,4000,8000,16000];
     const presets = {
@@ -367,6 +368,9 @@
         updateDone:"更新完成：新增 {added} 首，移除 {removed} 首，更新 {changed} 个文件", updateFixed:"，修正路径 {fixed} 个文件",
         rescanDone:"重新扫描完成：共 {tracks} 首", updateFailed:"更新失败：",
         profiles:"听音配置", saveprof:"保存配置", apply:"应用",
+        output:"输出通道", outputdirect:"蓝牙稳定模式", outputstatus:"当前输出", outputdirecton:"直通（系统原生输出）", outputdspon:"浏览器处理（均衡 / 音效）",
+        outputdirecthint:"不经过浏览器的均衡和音效处理，直接交给系统播放，蓝牙耳机连接更稳。开启后均衡、交叉馈送等音效和频谱不生效。",
+        directnote:"蓝牙稳定模式已开启，以下均衡和音效暂不生效；调整任何音效会自动切回浏览器处理。",
         about:"关于", shortcuts:"快捷键：空格播放，←/→ 5 秒，N 下一首，P 上一首",
         aboutnote:"网页版播放 NAS 曲库。DSD、WMA、AIFF、SACD ISO 会转成 88.2 kHz FLAC。浏览器不支持独占输出、DoP、输出设备、投放、拾韵、人声分离和乐谱，也不能写回音乐目录。",
         folders:"曲库", searchcrumb:"搜索", uncat:"未分类", local:"本地", refreshlyr:"重新查找",
@@ -393,6 +397,9 @@
         updateDone:"Update finished: {added} added, {removed} removed, {changed} files changed", updateFixed:", {fixed} paths fixed",
         rescanDone:"Rescan finished: {tracks} tracks", updateFailed:"Update failed: ",
         profiles:"Listening profiles", saveprof:"Save setup", apply:"Apply",
+        output:"Output", outputdirect:"Bluetooth stable mode", outputstatus:"Output", outputdirecton:"Direct (system)", outputdspon:"Browser processing (EQ / effects)",
+        outputdirecthint:"Hand playback straight to the system without the browser's EQ or effects so Bluetooth headphones stay connected more reliably. EQ, crossfeed and other effects (and the spectrum) are off while enabled.",
+        directnote:"Bluetooth stable mode is on, so the EQ and effects below are inactive. Adjusting any effect switches back to browser processing automatically.",
         about:"About", shortcuts:"Space: play/pause  ←/→: seek 5s  N/P: next/prev",
         aboutnote:"The web player serves the NAS library. DSD, WMA, AIFF and SACD ISO are converted on the NAS to 88.2 kHz FLAC. The browser cannot do exclusive output, DoP, output selection, casting, pitch study, vocal separation or scores, and cannot write back to the music folders.",
         folders:"Library", searchcrumb:"Search", uncat:"Uncategorized", local:"Local", refreshlyr:"Look up again",
@@ -408,8 +415,12 @@
     let shuffle = false, repeat = 0, gains = presets.flat.slice(), eqOn = true, rgMode = "off", eqPreset = "";
     let lyricLines = [], lyricOffset = 0, sleepTimer = 0, stopAfterTrack = false;
     let audioCtx, filters, sourceNode, analyser, specData, ab = null, cueStart = 0, cueEnd = null, seeking = false;
-    let mediaKey = "", playGen = 0, cueHold = false, cueHoldAt = 0, cueSeeking = false;
+    let mediaKey = "", cueHold = false, cueHoldAt = 0, cueSeeking = false;
     let current = null, volume = 1, sessionPosition = 0;
+    let wantPlaying = false, gestureResumeArmed = false, recovering = false;
+    let streamUrl = "", lastProgressTime = 0, lastProgressAt = 0, recoverAttempts = 0, playSeq = 0;
+    let stallTimer = 0, recoverTimer = 0, recoverFailTimer = 0, outputSyncTimer = 0;
+    let playedWhileHidden = false, keepAliveEl = null, keepAliveReady = false, keepAlivePlayTried = false;
     let albumContext = null, albumInfo = null, albumInfoToken = 0, pickedTrack = false;
     let hpf, lpf, splitter, merger, delayL, delayR, surDelayL, surDelayR, compressor, preampNode;
     let gainLL, gainLR, gainRL, gainRR, phaseNode, dryL, dryR, xfL, xfR, surL, surR, surInvL, surInvR;
@@ -417,7 +428,8 @@
       lang:"zh", theme:"black", ui_font:17, show_lyrics:true, lyrics_font:16, lyric_offset:0, lookup:true,
       lyrics_providers:["lrclib","netease","qq","kugou","kuwo","lyrics.ovh"], cache_limit_gb:20,
       preamp_db:0, balance:0, crossfeed:false, crossfeed_mix:0.35, surround:false, surround_amount:0.35,
-      compressor:false, alc:false, mono:false, phase_invert:false, swap_lr:false, subsonic:true, ultrasonic:true
+      compressor:false, alc:false, mono:false, phase_invert:false, swap_lr:false, subsonic:true, ultrasonic:true,
+      output_direct:false
     };
     const UI_SIZES = [15, 17, 20], LYRIC_SIZES = [14, 16, 19, 23], SIZE_NAMES = ["small", "mid", "large", "xlarge"];
     function nearestSize(options, value) {
@@ -429,7 +441,12 @@
       return best;
     }
 
-    if (navigator.audioSession) navigator.audioSession.type = "playback";
+    if (navigator.audioSession) {
+      try { navigator.audioSession.type = "playback"; } catch (err) {}
+      if (typeof navigator.audioSession.addEventListener === "function") {
+        navigator.audioSession.addEventListener("statechange", onAudioSessionState);
+      }
+    }
     function t(key) { return (i18n[settings.lang] || i18n.zh)[key] || key; }
     function applyLang() {
       document.documentElement.lang = settings.lang === "en" ? "en" : "zh-Hans";
@@ -443,6 +460,7 @@
       paintLyricSources();
       paintPaneButtons();
       paintLangSwitch();
+      paintDirectNote();
       if (albumContext) renderAlbumInfo();
     }
     function paintLangSwitch() {
@@ -523,12 +541,21 @@
       lyricOffset = Number(settings.lyric_offset) || 0;
       applyLyricSize();
       lyricsEl.hidden = settings.show_lyrics === false;
-      applyUiFont(); applyTheme(); applyLang(); applyEq(); applyDsp();
+      applyUiFont(); applyTheme(); applyLang(); applyEq(); applyDsp(); paintDirectNote(); renderOutputStatus();
     }
 
     function ensureEq() {
-      if (audioCtx) return;
-      audioCtx = new AudioContext();
+      if (audioCtx) {
+        if (audioCtx.state !== "closed") return;
+        teardownEq();
+      }
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) return;
+      let ctx;
+      try { ctx = new Ctor({ latencyHint: "playback" }); }
+      catch (err) { ctx = new Ctor(); }
+      audioCtx = ctx;
+      ctx.addEventListener("statechange", () => onOutputCtxState(ctx));
       sourceNode = audioCtx.createMediaElementSource(audio);
       hpf = audioCtx.createBiquadFilter(); hpf.type = "highpass"; hpf.frequency.value = 20; hpf.Q.value = 0.707;
       lpf = audioCtx.createBiquadFilter(); lpf.type = "lowpass"; lpf.frequency.value = 20000; lpf.Q.value = 0.707;
@@ -594,6 +621,113 @@
       applyEq(); applyDsp();
       drawSpec();
     }
+    function teardownEq() {
+      const ctx = audioCtx;
+      audioCtx = filters = sourceNode = analyser = specData = null;
+      hpf = lpf = splitter = merger = delayL = delayR = surDelayL = surDelayR = compressor = preampNode = null;
+      gainLL = gainLR = gainRL = gainRR = phaseNode = dryL = dryR = xfL = xfR = surL = surR = surInvL = surInvR = null;
+      if (ctx) { try { ctx.close().catch(() => {}); } catch (err) {} }
+    }
+    // 只有真正需要均衡 / 音效处理时才走浏览器的 Web Audio 管线，其余情况直通系统原生输出（蓝牙更稳）
+    function dspNeedsPipeline() {
+      if (eqOn && gains.some((g) => Math.abs(Number(g) || 0) > 0.01)) return true;
+      if (Math.abs(Number(settings.preamp_db) || 0) > 0.01) return true;
+      if (Math.abs(Number(settings.balance) || 0) > 0.001) return true;
+      if (settings.crossfeed && Number(settings.crossfeed_mix) > 0) return true;
+      if (settings.surround && Number(settings.surround_amount) > 0) return true;
+      return !!(settings.compressor || settings.alc || settings.mono || settings.phase_invert || settings.swap_lr);
+    }
+    function pipelineWanted() {
+      return !settings.output_direct && dspNeedsPipeline();
+    }
+    function renderOutputStatus() {
+      const el = document.getElementById("outputStatus");
+      if (!el) return;
+      const active = !!audioCtx && audioCtx.state !== "closed";
+      let text = t("outputstatus") + " · " + (active ? t("outputdspon") : t("outputdirecton"));
+      if (active) {
+        const parts = [];
+        if (audioCtx.sampleRate) parts.push((Math.round(audioCtx.sampleRate / 100) / 10) + " kHz");
+        if (typeof audioCtx.outputLatency === "number" && audioCtx.outputLatency > 0) parts.push(Math.round(audioCtx.outputLatency * 1000) + " ms");
+        if (audioCtx.state !== "running") parts.push(audioCtx.state);
+        if (parts.length) text += " · " + parts.join(" · ");
+      }
+      el.textContent = text;
+    }
+    function paintDirectNote() {
+      const note = document.getElementById("directNote");
+      if (!note) return;
+      note.hidden = !settings.output_direct;
+      note.textContent = settings.output_direct ? t("directnote") : "";
+    }
+    function noteUserDspEdit() {
+      if (settings.output_direct && dspNeedsPipeline()) {
+        settings.output_direct = false;
+        saveSettings();
+        const box = document.getElementById("outputdirect");
+        if (box) box.checked = false;
+      }
+      paintDirectNote();
+      syncOutput();
+    }
+    function syncOutput(immediate) {
+      if (pipelineWanted()) {
+        clearTimeout(outputSyncTimer); outputSyncTimer = 0;
+        if (!audioCtx) ensureEq();
+        if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => { gestureResumeArmed = true; });
+      } else if (audioCtx) {
+        if (immediate) {
+          clearTimeout(outputSyncTimer); outputSyncTimer = 0;
+          switchToDirect();
+        } else if (!outputSyncTimer) {
+          outputSyncTimer = setTimeout(() => {
+            outputSyncTimer = 0;
+            if (!pipelineWanted() && audioCtx) switchToDirect();
+          }, 450);
+        }
+      }
+      renderOutputStatus();
+    }
+    // MediaElementSource 一旦绑定到 audio 元素就无法解除，回到直通只能换一个新元素并接回播放位置
+    function switchToDirect() {
+      if (!audioCtx) return;
+      rebuildAudio();
+      teardownEq();
+      renderOutputStatus();
+    }
+    function rebuildAudio() {
+      const old = audio;
+      const at = old.currentTime || 0;
+      const wasPlaying = !old.paused && !old.ended;
+      const src = old.currentSrc || old.src || "";
+      const rate = old.playbackRate || 1;
+      const vol = old.volume;
+      const fresh = document.createElement("audio");
+      fresh.id = "audio";
+      fresh.setAttribute("playsinline", "");
+      fresh.preload = "auto";
+      fresh.playbackRate = rate;
+      fresh.volume = vol;
+      old.replaceWith(fresh);
+      audio = fresh;
+      bindAudio(fresh);
+      try { old.pause(); } catch (err) {}
+      old.removeAttribute("src");
+      try { old.load(); } catch (err) {}
+      if (!src) return;
+      fresh.src = src;
+      const restore = () => {
+        fresh.removeEventListener("loadedmetadata", restore);
+        if (fresh !== audio || fresh.src !== src) return;
+        fresh.playbackRate = rate;
+        const dur = isFinite(fresh.duration) ? fresh.duration : at;
+        const pos = Math.min(at, Math.max(0, dur - 0.1));
+        if (pos > 0) { try { fresh.currentTime = pos; } catch (err) {} }
+        if (wasPlaying && wantPlaying) fresh.play().catch(() => { if (fresh.paused) gestureResumeArmed = true; });
+      };
+      fresh.addEventListener("loadedmetadata", restore);
+      try { fresh.load(); } catch (err) {}
+    }
     function applyEq() {
       if (!filters) return;
       const alc = settings.alc ? Math.max(0, Math.min(6, (0.55 - volume) * 8)) : 0;
@@ -644,7 +778,7 @@
       const canvas = document.getElementById("spec");
       const ctx = canvas.getContext("2d");
       requestAnimationFrame(drawSpec);
-      if (!analyser) return;
+      if (!analyser || !audioCtx) { ctx.clearRect(0, 0, canvas.width, canvas.height); return; }
       analyser.getByteFrequencyData(specData);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       const w = canvas.width / specData.length;
@@ -921,9 +1055,15 @@
       if (!queue.length) return;
       const track = queue[i];
       if (!track) return;
-      if (!audio.paused) audio.pause();
+      userPause();
+      playSeq++;
       audio.removeAttribute("src");
       audio.load();
+      streamUrl = "";
+      lastProgressTime = 0; lastProgressAt = 0; recoverAttempts = 0; recovering = false;
+      clearTimeout(stallTimer); stallTimer = 0;
+      clearTimeout(recoverTimer); recoverTimer = 0;
+      clearTimeout(recoverFailTimer); recoverFailTimer = 0;
       current = track;
       if (!playQueue.some((item) => item.id === track.id)) {
         playQueue = queue.slice();
@@ -936,7 +1076,6 @@
       cueEnd = null;
       cueHold = false;
       mediaKey = "";
-      playGen += 1;
       audio.muted = false;
       ab = null;
       document.getElementById("ab").textContent = "A-B";
@@ -1170,6 +1309,23 @@
       libBox.appendChild(updateBtn);
       libBox.appendChild(rescan);
       libBox.appendChild(libStatus);
+      const outBox = block(t("output"));
+      const directLabel = document.createElement("label");
+      directLabel.className = "hint";
+      directLabel.innerHTML = "<input id='outputdirect' type='checkbox'" + (settings.output_direct ? " checked" : "") + "> " + escapeHtml(t("outputdirect"));
+      directLabel.querySelector("input").onchange = (e) => {
+        settings.output_direct = e.target.checked;
+        saveSettings();
+        paintDirectNote();
+        syncOutput(true);
+      };
+      outBox.appendChild(directLabel);
+      outBox.insertAdjacentHTML("beforeend", "<div class='hint'>" + escapeHtml(t("outputdirecthint")) + "</div>");
+      const outStatus = document.createElement("div");
+      outStatus.className = "hint";
+      outStatus.id = "outputStatus";
+      outBox.appendChild(outStatus);
+      renderOutputStatus();
       const profBox = block(t("profiles"));
       const eqBtn = document.createElement("button");
       eqBtn.className = "row"; eqBtn.type = "button";
@@ -1227,7 +1383,7 @@
       ["preamp_db","balance","crossfeed","crossfeed_mix","surround","surround_amount","compressor","alc","mono","phase_invert","swap_lr","subsonic","ultrasonic"].forEach((key) => {
         if (dsp[key] != null) settings[key] = dsp[key];
       });
-      applySettingsToControls(); drawEq(); saveSettings(); saveSession();
+      applySettingsToControls(); drawEq(); noteUserDspEdit(); saveSettings(); saveSession();
       if (current) applyGain(current);
     }
     function applyGain(track) {
@@ -1239,6 +1395,48 @@
       audio.volume = Math.max(0, Math.min(1, volume * gain));
       applyEq();
     }
+    function mediaPlay() {
+      syncOutput(true);
+      if (audioCtx && audioCtx.state !== "running") audioCtx.resume().catch(() => { gestureResumeArmed = true; });
+      if (!audio.src) return;
+      wantPlaying = true; gestureResumeArmed = false;
+      audio.play().catch(() => { if (audio.paused) gestureResumeArmed = true; });
+    }
+    // 缓存 /api/prepare 结果，并提前准备下一首：曲终时可以在 ended 事件里同步起播，
+    // 不经过 await（iPhone 熄屏后一旦出现 async 空档，页面会被挂起，下一首就不会自己播）。
+    const prepareCache = new Map();
+    const prepareInflight = new Map();
+    let prefetchTimer = 0;
+    function fetchPrepare(track) {
+      if (prepareCache.has(track.id)) return Promise.resolve(prepareCache.get(track.id));
+      if (prepareInflight.has(track.id)) return prepareInflight.get(track.id);
+      const p = (async () => {
+        try {
+          const res = await fetch("/api/prepare/" + track.id);
+          if (!res.ok) return null;
+          const info = await res.json();
+          if (info && info.url) prepareCache.set(track.id, info);
+          return info;
+        } catch (err) { return null; }
+        finally { prepareInflight.delete(track.id); }
+      })();
+      prepareInflight.set(track.id, p);
+      return p;
+    }
+    function prefetchNext() {
+      prefetchTimer = 0;
+      if (!playQueue.length) return;
+      const ni = nextIndex();
+      if (ni < 0 || !playQueue[ni]) return;
+      const track = playQueue[ni];
+      if (prepareCache.has(track.id)) return;
+      fetchPrepare(track);
+    }
+    // 起播时就立刻准备下一首：锁屏时定时器可能被节流，直接发起请求最稳
+    function schedulePrefetch() {
+      clearTimeout(prefetchTimer); prefetchTimer = 0;
+      prefetchNext();
+    }
     async function playAt(i, resumeAt) {
       if (!queue.length && playQueue.length) queue = playQueue;
       if (!queue.length) return;
@@ -1247,20 +1445,23 @@
       current = track;
       pickedTrack = true;
       markSelectedTrack();
-      if (!playQueue.some(item => item.id === track.id)) playQueue = queue.slice();
+      if (!playQueue.some(item => item.id === track.id)) { playQueue = queue.slice(); shuffleNext = -1; }
       else {
         const found = playQueue.findIndex(item => item.id === track.id);
         if (found >= 0) index = found;
       }
-      document.getElementById("now").textContent = t("preparing") + track.title;
-      ensureEq();
-      if (audioCtx.state === "suspended") await audioCtx.resume();
-      const gen = ++playGen;
-      const res = await fetch("/api/prepare/" + track.id);
-      if (gen !== playGen) return;
-      if (!res.ok) { document.getElementById("now").textContent = await res.text(); return; }
-      const info = await res.json();
-      if (gen !== playGen) return;
+      if (shuffle && shuffleNext === index) shuffleNext = -1;
+      const seq = ++playSeq;
+      if (document.visibilityState === "hidden") playedWhileHidden = true;
+      let info = prepareCache.get(track.id) || null;
+      if (!info) document.getElementById("now").textContent = t("preparing") + track.title;
+      syncOutput(true);
+      if (!info) {
+        if (audioCtx && audioCtx.state !== "running") { try { await audioCtx.resume(); } catch (err) {} }
+        info = await fetchPrepare(track);
+        if (seq !== playSeq) return;
+        if (!info) { document.getElementById("now").textContent = t("play"); return; }
+      }
       const cueAt = Number(info.cue_start) || 0;
       const cueStop = info.cue_end == null ? null : Number(info.cue_end);
       const key = info.media_key || track.id;
@@ -1278,9 +1479,19 @@
       cueHold = startAt > 0.05 && !(sameMedia && Math.abs(now - startAt) <= 0.35);
       cueSeeking = false;
       audio.muted = cueHold;
+      wantPlaying = true;
+      gestureResumeArmed = false;
+      recovering = false;
+      recoverAttempts = 0;
+      clearTimeout(stallTimer); stallTimer = 0;
+      clearTimeout(recoverTimer); recoverTimer = 0;
+      clearTimeout(recoverFailTimer); recoverFailTimer = 0;
+      lastProgressTime = startAt;
+      lastProgressAt = Date.now();
       if (!sameMedia) {
         mediaKey = key;
         audio.src = info.url;
+        streamUrl = audio.src;
       }
       updateCenterMode();
       applyGain(track);
@@ -1297,13 +1508,15 @@
         navigator.mediaSession.metadata = new MediaMetadata({ title: track.title, artist: track.artist || "", album: track.album || "", artwork: [{ src: "/api/cover/" + track.id }, { src: "/logo.png" }] });
         navigator.mediaSession.setActionHandler("previoustrack", prev);
         navigator.mediaSession.setActionHandler("nexttrack", next);
-        navigator.mediaSession.setActionHandler("play", () => audio.play());
-        navigator.mediaSession.setActionHandler("pause", () => audio.pause());
+        navigator.mediaSession.setActionHandler("play", mediaPlay);
+        navigator.mediaSession.setActionHandler("pause", userPause);
       }
-      holdCueStart(gen);
-      try { await audio.play(); } catch (err) { document.getElementById("play").textContent = t("play"); }
-      if (gen !== playGen) return;
-      holdCueStart(gen);
+      holdCueStart(seq);
+      schedulePrefetch();
+      try { await audio.play(); }
+      catch (err) { document.getElementById("play").textContent = t("play"); if (wantPlaying && audio.paused) gestureResumeArmed = true; }
+      if (seq !== playSeq) return;
+      holdCueStart(seq);
       saveSession();
     }
     function cueSpan() {
@@ -1311,8 +1524,8 @@
       const end = cueEnd != null ? cueEnd : (audio.duration || 0);
       return { start, end, len: Math.max(0, end - start) };
     }
-    function holdCueStart(gen) {
-      if (gen != null && gen !== playGen) return;
+    function holdCueStart(seq) {
+      if (seq != null && seq !== playSeq) return;
       if (!cueHold) { audio.muted = false; return; }
       if (audio.readyState < 1) return;
       if (Math.abs((audio.currentTime || 0) - cueHoldAt) <= 0.4) {
@@ -1387,11 +1600,26 @@
       if (audio.currentTime - start > 3) { audio.currentTime = start; return; }
       if (index > 0) { queue = playQueue; playAt(index - 1); }
     }
+    // 随机播放也固定下一首的序号：预取的就是真正会播的那一首，曲终时同样能同步起播
+    let shuffleNext = -1;
+    function pickShuffle() {
+      if (shuffleNext < 0 || shuffleNext >= playQueue.length) shuffleNext = Math.floor(Math.random() * playQueue.length);
+      return shuffleNext;
+    }
+    function nextIndex() {
+      if (!playQueue.length) return -1;
+      if (repeat === 2) return Math.min(Math.max(0, index), playQueue.length - 1);
+      if (shuffle) return pickShuffle();
+      if (index + 1 < playQueue.length) return index + 1;
+      if (repeat === 1) return 0;
+      return -1;
+    }
     function next() {
-      if (repeat === 2) { queue = playQueue; playAt(index); return; }
-      if (shuffle && playQueue.length) { queue = playQueue; playAt(Math.floor(Math.random() * playQueue.length)); return; }
-      if (index + 1 < playQueue.length) { queue = playQueue; playAt(index + 1); }
-      else if (repeat === 1 && playQueue.length) { queue = playQueue; playAt(0); }
+      const ni = nextIndex();
+      if (ni < 0) return;
+      if (shuffle && repeat !== 2) shuffleNext = -1;
+      queue = playQueue;
+      playAt(ni);
     }
     function saveSession() {
       const body = {
@@ -1434,14 +1662,17 @@
       }
       updateCenterMode();
     }
-    audio.addEventListener("loadedmetadata", () => { holdCueStart(); paintClock(); });
-    audio.addEventListener("canplay", () => holdCueStart());
-    audio.addEventListener("seeked", () => { cueSeeking = false; holdCueStart(); paintClock(); });
-    audio.addEventListener("durationchange", paintClock);
-    audio.addEventListener("timeupdate", () => {
+    function onAudioTimeUpdate(el) {
+      if (el !== audio) return;
+      const pos = el.currentTime || 0;
+      if (Math.abs(pos - lastProgressTime) > 0.05) {
+        lastProgressTime = pos;
+        lastProgressAt = Date.now();
+        if (!el.paused && el.readyState >= 3) { recovering = false; recoverAttempts = 0; }
+      }
       if (cueHold) { holdCueStart(); paintClock(); return; }
-      paintLyrics(Math.max(0, (audio.currentTime || 0) - cueStart));
-      if (cueStart > 0.05 && audio.currentTime < cueStart - 0.4) {
+      paintLyrics(Math.max(0, pos - cueStart));
+      if (cueStart > 0.05 && pos < cueStart - 0.4) {
         cueHold = true;
         cueHoldAt = cueStart;
         cueSeeking = false;
@@ -1450,36 +1681,308 @@
         paintClock();
         return;
       }
-      if (cueEnd != null && audio.currentTime >= cueEnd - 0.05) { cueEnd = null; next(); return; }
-      if (ab && ab.b != null && audio.currentTime >= ab.b) audio.currentTime = ab.a;
+      if (cueEnd != null && pos >= cueEnd - 0.05) { cueEnd = null; next(); return; }
+      if (ab && ab.b != null && pos >= ab.b) el.currentTime = ab.a;
       if (!seeking) {
         const span = cueSpan();
-        if (span.len > 0) document.getElementById("seek").value = Math.round(Math.max(0, audio.currentTime - span.start) / span.len * 1000);
+        if (span.len > 0) document.getElementById("seek").value = Math.round(Math.max(0, pos - span.start) / span.len * 1000);
       }
       paintClock();
-    });
-    audio.addEventListener("ended", () => {
+    }
+    function onAudioEnded(el) {
+      if (el !== audio) return;
       if (cueHold) return;
-      if (stopAfterTrack) { stopAfterTrack = false; return; }
+      if (stopAfterTrack) { stopAfterTrack = false; wantPlaying = false; syncKeepAlive(); return; }
       next();
+    }
+    function onAudioPlay(el) {
+      if (el !== audio) return;
+      wantPlaying = true;
+      gestureResumeArmed = false;
+      if (document.visibilityState === "hidden") playedWhileHidden = true;
+      document.getElementById("play").textContent = t("pause");
+      updateCenterMode();
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
+      syncKeepAlive();
+    }
+    function onAudioPause(el) {
+      if (el !== audio) return;
+      document.getElementById("play").textContent = t("play");
+      updateCenterMode();
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "paused";
+      if (wantPlaying && el.src && !el.ended) {
+        // 不是用户按的暂停：系统打断（来电 / 其他音频）、蓝牙路由切换或页面被挂起，等恢复时机再续播
+        gestureResumeArmed = true;
+      } else {
+        saveSession();
+      }
+      syncKeepAlive();
+    }
+    function onAudioPlaying(el) {
+      if (el !== audio) return;
+      clearTimeout(stallTimer); stallTimer = 0;
+      clearTimeout(recoverTimer); recoverTimer = 0;
+      clearTimeout(recoverFailTimer); recoverFailTimer = 0;
+      recovering = false;
+      recoverAttempts = 0;
+      gestureResumeArmed = false;
+      document.getElementById("play").textContent = t("pause");
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
+      syncKeepAlive();
+    }
+    function onAudioError(el) {
+      if (recovering) { recovering = false; clearTimeout(recoverFailTimer); recoverFailTimer = 0; }
+      if (wantPlaying && streamUrl) recoverStream();
+    }
+    function bindAudio(el) {
+      el.addEventListener("loadedmetadata", () => { if (el === audio) holdCueStart(); paintClock(); });
+      el.addEventListener("canplay", () => { if (el === audio) holdCueStart(); });
+      el.addEventListener("seeked", () => { if (el === audio) { cueSeeking = false; holdCueStart(); paintClock(); } });
+      el.addEventListener("durationchange", paintClock);
+      el.addEventListener("timeupdate", () => onAudioTimeUpdate(el));
+      el.addEventListener("ended", () => onAudioEnded(el));
+      el.addEventListener("play", () => onAudioPlay(el));
+      el.addEventListener("pause", () => onAudioPause(el));
+      el.addEventListener("playing", () => onAudioPlaying(el));
+      el.addEventListener("waiting", () => { if (el === audio) armStallWatch(); });
+      el.addEventListener("stalled", () => { if (el === audio) armStallWatch(); });
+      el.addEventListener("error", () => { if (el === audio) onAudioError(el); });
+      el.addEventListener("canplay", () => {
+        if (el === audio && !el.paused && el.readyState >= 3) { clearTimeout(stallTimer); stallTimer = 0; }
+      });
+    }
+    function userPause() {
+      wantPlaying = false;
+      gestureResumeArmed = false;
+      recovering = false;
+      clearTimeout(stallTimer); stallTimer = 0;
+      clearTimeout(recoverTimer); recoverTimer = 0;
+      clearTimeout(recoverFailTimer); recoverFailTimer = 0;
+      if (!audio.paused) audio.pause();
+      syncKeepAlive();
+    }
+    function resumePlayback() {
+      if (!wantPlaying || !audio.src) return;
+      if (audioCtx && audioCtx.state !== "running") {
+        audioCtx.resume().catch(() => { gestureResumeArmed = true; });
+      }
+      if (audio.paused && !audio.ended) {
+        audio.play().catch(() => { if (audio.paused) gestureResumeArmed = true; });
+      } else if (!audio.paused && audio.readyState < 3) {
+        recoverStream();
+      }
+    }
+    function onOutputCtxState(ctx) {
+      if (!audioCtx || ctx !== audioCtx) return;
+      renderOutputStatus();
+      if (ctx.state === "running") {
+        if (wantPlaying && audio.paused && audio.src && !audio.ended && !gestureResumeArmed) resumePlayback();
+      } else if (wantPlaying && audio.src) {
+        resumePlayback();
+      }
+    }
+    function onAudioSessionState() {
+      const session = navigator.audioSession;
+      if (!session) return;
+      if (session.state === "active") {
+        if (wantPlaying && audio.paused && audio.src) resumePlayback();
+      } else if (wantPlaying) {
+        gestureResumeArmed = true;
+      }
+    }
+    function onUserGesture(event) {
+      unlockKeepAlive();
+      const target = event && event.target;
+      if (target && target.closest && target.closest("#play")) return;
+      if (!gestureResumeArmed && !(wantPlaying && audioCtx && audioCtx.state !== "running")) return;
+      gestureResumeArmed = false;
+      resumePlayback();
+    }
+    function armStallWatch() {
+      if (stallTimer || !wantPlaying) return;
+      stallTimer = setTimeout(() => {
+        stallTimer = 0;
+        if (!wantPlaying || audio.paused || !audio.src || recovering) return;
+        if (Date.now() - lastProgressAt < 2500) return;
+        if (audio.readyState >= 3 && audio.currentTime > lastProgressTime + 0.05) return;
+        recoverStream();
+      }, 5000);
+    }
+    // 网络 / Wi-Fi 抖动导致卡住时，带退避地重新打开同一条流并回到原位置
+    function recoverStream() {
+      if (!wantPlaying || !streamUrl || !current || recovering || recoverTimer) return;
+      if (recoverAttempts >= 5) {
+        // 连续重试仍失败：停下来，等用户再按播放时重新开始
+        recoverAttempts = 0;
+        wantPlaying = false;
+        recovering = false;
+        document.getElementById("play").textContent = t("play");
+        if (!audio.paused) audio.pause();
+        return;
+      }
+      recoverAttempts++;
+      recovering = true;
+      const delay = Math.min(4000, 500 * Math.pow(2, recoverAttempts - 1));
+      recoverTimer = setTimeout(doStreamRecover, delay);
+    }
+    function doStreamRecover() {
+      recoverTimer = 0;
+      if (!wantPlaying || !streamUrl) { recovering = false; return; }
+      const el = audio;
+      const at = lastProgressTime;
+      lastProgressAt = Date.now();
+      el.src = streamUrl;
+      const onMeta = () => {
+        el.removeEventListener("loadedmetadata", onMeta);
+        if (el !== audio) return;
+        clearTimeout(recoverFailTimer); recoverFailTimer = 0;
+        const dur = isFinite(el.duration) ? el.duration : at;
+        const pos = Math.min(at, Math.max(0, dur - 0.2));
+        if (pos > 0) { try { el.currentTime = pos; } catch (err) {} }
+        if (wantPlaying) el.play().catch(() => { if (el.paused) gestureResumeArmed = true; });
+        armStallWatch();
+      };
+      el.addEventListener("loadedmetadata", onMeta);
+      try { el.load(); } catch (err) {}
+      el.play().catch(() => {});
+      clearTimeout(recoverFailTimer);
+      recoverFailTimer = setTimeout(() => {
+        recoverFailTimer = 0;
+        if (el !== audio || !recovering) return;
+        recovering = false;
+        recoverStream();
+      }, 12000);
+    }
+    // --- iOS 锁屏 / 切到其他 App 后的输出强化 ---
+    // 1. 静音保活元素：iPhone 熄屏或 App 在后台时，曲终后再 play() 新的一首，WebKit 可能不重新激活音频会话，
+    //    表现为时间在走却没声音。播放期间同步循环播放一个静音 <audio> 撑住音频会话（WebKit bug 261554 一类做法）。
+    // 2. 回到前台时，如果后台期间起播或切过歌，pause 再 play 一次重新激活输出（和手动暂停再播效果相同）。
+    // 3. 回到前台时把 navigator.audioSession.type 拨到 ambient 再拨回 playback（同值会被 WebKit 去重）。
+    const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    function silentWavDataUri() {
+      const rate = 8000, bytes = 1600;
+      const buf = new ArrayBuffer(44 + bytes);
+      const v = new DataView(buf);
+      const text = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+      text(0, "RIFF"); v.setUint32(4, 36 + bytes, true); text(8, "WAVE"); text(12, "fmt ");
+      v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+      v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+      text(36, "data"); v.setUint32(40, bytes, true);
+      const u8 = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+      return "data:audio/wav;base64," + btoa(bin);
+    }
+    function ensureKeepAlive() {
+      if (!IS_IOS || keepAliveEl) return keepAliveEl;
+      const el = document.createElement("audio");
+      el.id = "audio-keepalive";
+      el.setAttribute("playsinline", "");
+      el.setAttribute("aria-hidden", "true");
+      el.preload = "auto";
+      el.loop = true;
+      el.src = silentWavDataUri();
+      el.style.display = "none";
+      el.addEventListener("error", () => { keepAliveEl = null; keepAliveReady = false; try { el.remove(); } catch (err) {} });
+      document.body.appendChild(el);
+      keepAliveEl = el;
+      return el;
+    }
+    function unlockKeepAlive() {
+      const el = ensureKeepAlive();
+      if (!el || keepAliveReady || keepAlivePlayTried) return;
+      keepAlivePlayTried = true;
+      const p = el.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          keepAlivePlayTried = false;
+          keepAliveReady = true;
+          if (!(wantPlaying && !audio.paused && !audio.ended)) el.pause();
+        }).catch(() => { keepAlivePlayTried = false; });
+      } else {
+        keepAliveReady = true;
+      }
+    }
+    function syncKeepAlive() {
+      const el = keepAliveEl;
+      if (!el || !keepAliveReady) return;
+      const active = wantPlaying && !audio.paused && !audio.ended;
+      if (active) { if (el.paused) el.play().catch(() => {}); }
+      else if (!el.paused) el.pause();
+    }
+    function rearmAudioSession() {
+      const session = navigator.audioSession;
+      if (!session) return;
+      try {
+        if (session.type === "playback") {
+          session.type = "ambient";
+          session.type = "playback";
+        }
+      } catch (err) {}
+    }
+    function kickOutput() {
+      if (!wantPlaying || !audio.src || audio.paused) return;
+      audio.pause();
+      setTimeout(() => {
+        if (!wantPlaying || !audio.src || !audio.paused) return;
+        const p = audio.play();
+        if (p && typeof p.catch === "function") p.catch(() => { gestureResumeArmed = true; });
+      }, 80);
+    }
+    function onPageHidden() {
+      playedWhileHidden = false;
+    }
+    function onPageVisible() {
+      rearmAudioSession();
+      if (!wantPlaying) { playedWhileHidden = false; return; }
+      const paused = audio.paused || (audioCtx && audioCtx.state !== "running");
+      if (paused) resumePlayback();
+      else if (playedWhileHidden) kickOutput();
+      playedWhileHidden = false;
+    }
+    bindAudio(audio);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") onPageHidden(); else onPageVisible();
     });
-    audio.addEventListener("play", () => { document.getElementById("play").textContent = t("pause"); updateCenterMode(); });
-    audio.addEventListener("pause", () => { document.getElementById("play").textContent = t("play"); updateCenterMode(); saveSession(); });
+    window.addEventListener("pagehide", onPageHidden);
+    window.addEventListener("pageshow", () => {
+      rearmAudioSession();
+      if (wantPlaying && (audio.paused || (audioCtx && audioCtx.state !== "running"))) resumePlayback();
+    });
+    window.addEventListener("focus", () => {
+      if (wantPlaying && (audio.paused || (audioCtx && audioCtx.state !== "running"))) resumePlayback();
+    });
+    window.addEventListener("online", () => {
+      recoverAttempts = 0;
+      if (!wantPlaying || !audio.src) return;
+      if (audio.paused) resumePlayback(); else recoverStream();
+    });
+    ["pointerdown", "touchend", "keydown"].forEach((name) => document.addEventListener(name, onUserGesture, { capture: true, passive: true }));
     document.getElementById("play").onclick = async () => {
-      ensureEq();
-      if (audioCtx.state === "suspended") await audioCtx.resume();
+      unlockKeepAlive();
+      syncOutput(true);
+      if (audioCtx && audioCtx.state !== "running") { try { await audioCtx.resume(); } catch (err) {} }
       if (!audio.src && current) {
         const at = sessionPosition;
         sessionPosition = 0;
         queue = playQueue.length ? playQueue : [current];
         return playAt(Math.max(0, index), at);
       }
-      if (audio.paused) audio.play(); else audio.pause();
+      if (!audio.src) return;
+      if (audio.paused) {
+        wantPlaying = true; gestureResumeArmed = false;
+        if (audio.error) { recovering = false; recoverTimer = 0; recoverAttempts = 0; recoverStream(); }
+        else audio.play().catch(() => { gestureResumeArmed = true; });
+      } else if (audioCtx && audioCtx.state !== "running") {
+        audioCtx.resume().catch(() => { gestureResumeArmed = true; });
+      } else {
+        userPause();
+      }
     };
     document.getElementById("prev").onclick = prev;
     document.getElementById("next").onclick = next;
-    document.getElementById("shuffle").onclick = () => { shuffle = !shuffle; document.getElementById("shuffle").textContent = shuffle ? t("shuffleon") : t("shuffle"); saveSession(); };
-    document.getElementById("repeat").onclick = () => { repeat = (repeat + 1) % 3; document.getElementById("repeat").textContent = [t("repeat"), t("repeatall"), t("repeatone")][repeat]; saveSession(); };
+    document.getElementById("shuffle").onclick = () => { shuffle = !shuffle; document.getElementById("shuffle").textContent = shuffle ? t("shuffleon") : t("shuffle"); saveSession(); if (wantPlaying) schedulePrefetch(); };
+    document.getElementById("repeat").onclick = () => { repeat = (repeat + 1) % 3; document.getElementById("repeat").textContent = [t("repeat"), t("repeatall"), t("repeatone")][repeat]; saveSession(); if (wantPlaying) schedulePrefetch(); };
     document.getElementById("ab").onclick = () => {
       if (!ab) { ab = { a: audio.currentTime, b: null }; document.getElementById("ab").textContent = "B点"; }
       else if (ab.b == null) { ab.b = audio.currentTime; document.getElementById("ab").textContent = "A-B开"; }
@@ -1493,28 +1996,28 @@
     };
     document.getElementById("seek").onchange = () => { seeking = false; };
     document.getElementById("speed").onchange = (e) => { audio.playbackRate = Number(e.target.value); };
-    document.getElementById("eqon").onchange = (e) => { eqOn = e.target.checked; applyEq(); saveSession(); };
+    document.getElementById("eqon").onchange = (e) => { eqOn = e.target.checked; applyEq(); noteUserDspEdit(); saveSession(); };
     document.getElementById("rg").onchange = (e) => { rgMode = e.target.value; if (current) applyGain(current); saveSession(); };
     document.getElementById("offset").oninput = (e) => { lyricOffset = Number(e.target.value); settings.lyric_offset = lyricOffset; };
     document.getElementById("offset").onchange = saveSettings;
     document.getElementById("font").oninput = (e) => { settings.lyrics_font = Number(e.target.value); applyLyricSize(); };
     document.getElementById("font").onchange = saveSettings;
     document.getElementById("showlyr").onchange = (e) => { settings.show_lyrics = e.target.checked; lyricsEl.hidden = !e.target.checked; saveSettings(); if (e.target.checked && current) loadLyrics(current.id); };
-    document.getElementById("preamp").oninput = (e) => { settings.preamp_db = Number(e.target.value); document.getElementById("preampv").textContent = settings.preamp_db.toFixed(1) + " dB"; applyDsp(); };
+    document.getElementById("preamp").oninput = (e) => { settings.preamp_db = Number(e.target.value); document.getElementById("preampv").textContent = settings.preamp_db.toFixed(1) + " dB"; applyDsp(); noteUserDspEdit(); };
     document.getElementById("preamp").onchange = saveSettings;
-    document.getElementById("balance").oninput = (e) => { settings.balance = Number(e.target.value); document.getElementById("balancev").textContent = settings.balance.toFixed(2); applyDsp(); };
+    document.getElementById("balance").oninput = (e) => { settings.balance = Number(e.target.value); document.getElementById("balancev").textContent = settings.balance.toFixed(2); applyDsp(); noteUserDspEdit(); };
     document.getElementById("balance").onchange = saveSettings;
-    document.getElementById("crossfeed").onchange = (e) => { settings.crossfeed = e.target.checked; applyDsp(); saveSettings(); };
-    document.getElementById("xfmix").oninput = (e) => { settings.crossfeed_mix = Number(e.target.value); applyDsp(); };
+    document.getElementById("crossfeed").onchange = (e) => { settings.crossfeed = e.target.checked; applyDsp(); noteUserDspEdit(); saveSettings(); };
+    document.getElementById("xfmix").oninput = (e) => { settings.crossfeed_mix = Number(e.target.value); applyDsp(); noteUserDspEdit(); };
     document.getElementById("xfmix").onchange = saveSettings;
-    document.getElementById("surround").onchange = (e) => { settings.surround = e.target.checked; applyDsp(); saveSettings(); };
-    document.getElementById("suramt").oninput = (e) => { settings.surround_amount = Number(e.target.value); applyDsp(); };
+    document.getElementById("surround").onchange = (e) => { settings.surround = e.target.checked; applyDsp(); noteUserDspEdit(); saveSettings(); };
+    document.getElementById("suramt").oninput = (e) => { settings.surround_amount = Number(e.target.value); applyDsp(); noteUserDspEdit(); };
     document.getElementById("suramt").onchange = saveSettings;
     ["compressor","alc","mono","phase","swap","subsonic","ultrasonic"].forEach((id) => {
       document.getElementById(id).onchange = (e) => {
         const key = id === "phase" ? "phase_invert" : (id === "swap" ? "swap_lr" : id);
         settings[key] = e.target.checked;
-        applyDsp(); applyEq(); saveSettings();
+        applyDsp(); applyEq(); noteUserDspEdit(); saveSettings();
       };
     });
     document.getElementById("autoeq").onchange = async (e) => {
@@ -1525,13 +2028,13 @@
       if (!parsed) { alert(t("autoeq")); return; }
       gains = parsed.gains; eqOn = true; eqPreset = matchingPreset();
       if (parsed.preamp) { settings.preamp_db = parsed.preamp; }
-      applySettingsToControls(); drawEq(); saveSettings(); saveSession();
+      applySettingsToControls(); drawEq(); noteUserDspEdit(); saveSettings(); saveSession();
     };
     document.querySelectorAll("[data-sleep]").forEach((btn) => btn.onclick = () => {
       clearTimeout(sleepTimer);
       stopAfterTrack = btn.dataset.sleep === "end";
       const mins = Number(btn.dataset.sleep);
-      if (mins > 0) sleepTimer = setTimeout(() => audio.pause(), mins * 60 * 1000);
+      if (mins > 0) sleepTimer = setTimeout(() => userPause(), mins * 60 * 1000);
     });
     document.querySelectorAll("nav button[data-view]").forEach((btn) => btn.onclick = () => {
       document.querySelectorAll("nav button[data-view]").forEach((b) => b.classList.remove("on"));
@@ -1576,6 +2079,7 @@
       document.getElementById("shownow").textContent = t("now");
       document.getElementById("showqueue").textContent = t("queue");
       document.getElementById("showsettings").textContent = t("settings");
+      paintDirectNote();
     }
     document.getElementById("shownow").onclick = () => {
       if (document.body.classList.contains("show-now")) { showLibrary(); return; }
@@ -1641,7 +2145,7 @@
         btn.onclick = () => {
           eqPreset = key;
           gains = presets[key].slice();
-          applyEq(); drawEq(); paintPresets(); saveSession();
+          applyEq(); drawEq(); paintPresets(); noteUserDspEdit(); saveSession();
         };
         presetBox.appendChild(btn);
       });
@@ -1673,6 +2177,7 @@
           eqPreset = matchingPreset();
           markPresets();
           applyEq();
+          noteUserDspEdit();
         };
         label.querySelector("input").onchange = saveSession;
         box.appendChild(label);

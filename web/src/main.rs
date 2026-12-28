@@ -1329,6 +1329,7 @@ fn serve_file(request: Request, path: &Path, mime: &str) -> Result<()> {
         Header::from_bytes("Content-Type", mime).unwrap(),
         Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
         Header::from_bytes("Content-Length", count.to_string()).unwrap(),
+        Header::from_bytes("Cache-Control", "no-store").unwrap(),
     ];
     if status == 206 {
         headers.push(Header::from_bytes("Content-Range", format!("bytes {start}-{end}/{len}")).unwrap());
