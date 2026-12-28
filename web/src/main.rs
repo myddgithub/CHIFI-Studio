@@ -599,11 +599,30 @@ fn scan_library(app: &App) -> Result<Vec<Track>> {
 }
 
 fn sort_tracks(tracks: &mut [Track]) {
-    tracks.sort_by(|a, b| {
-        natural_cmp(&a.folder, &b.folder)
-            .then_with(|| natural_cmp(&a.album, &b.album))
-            .then_with(|| natural_cmp(&a.title, &b.title))
-    });
+    tracks.sort_by(track_order_cmp);
+}
+
+/// Disc order: folder, album, file, then CUE or SACD track number.
+/// Title is only the last tiebreaker, so a CUE album is not sorted by song name.
+fn track_order_cmp(a: &Track, b: &Track) -> std::cmp::Ordering {
+    natural_cmp(&a.folder, &b.folder)
+        .then_with(|| natural_cmp(&a.album, &b.album))
+        .then_with(|| natural_cmp(source_file(&a.source), source_file(&b.source)))
+        .then_with(|| source_disc_order(&a.source).cmp(&source_disc_order(&b.source)))
+        .then_with(|| natural_cmp(&a.title, &b.title))
+}
+
+fn source_disc_order(source: &str) -> (u32, u32) {
+    if let Some((_, number)) = source.split_once("|CUE|") {
+        return (0, number.parse().unwrap_or(0));
+    }
+    if let Some((_, rest)) = source.split_once("|SACD|") {
+        let mut parts = rest.split('|');
+        let slot = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        let track = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        return (slot, track);
+    }
+    (0, 0)
 }
 
 fn scan_files(app: &App, root: &Path, label: &str, tracks: &mut Vec<Track>) -> Result<()> {
@@ -1607,16 +1626,12 @@ fn filter_tracks(tracks: &[Track], query: &str) -> serde_json::Value {
         })
         .collect();
     let sort = query_value(query, "sort");
-    if sort.is_none() && folder_filter.is_some() {
-        hits.sort_by(|a, b| {
-            natural_cmp(&a.folder, &b.folder)
-                .then_with(|| natural_cmp(&a.album, &b.album))
-                .then_with(|| natural_cmp(&a.title, &b.title))
-        });
+    if sort.is_none() && (folder_filter.is_some() || album.is_some()) {
+        hits.sort_by(|a, b| track_order_cmp(a, b));
     } else {
         match sort.as_deref() {
-            Some("artist") => hits.sort_by(|a, b| natural_cmp(&a.artist, &b.artist).then_with(|| natural_cmp(&a.title, &b.title))),
-            Some("album") => hits.sort_by(|a, b| natural_cmp(&a.album, &b.album).then_with(|| natural_cmp(&a.title, &b.title))),
+            Some("artist") => hits.sort_by(|a, b| natural_cmp(&a.artist, &b.artist).then_with(|| track_order_cmp(a, b))),
+            Some("album") => hits.sort_by(|a, b| track_order_cmp(a, b)),
             Some("duration") => hits.sort_by(|a, b| a.duration_secs.partial_cmp(&b.duration_secs).unwrap_or(std::cmp::Ordering::Equal)),
             _ => hits.sort_by(|a, b| natural_cmp(&a.title, &b.title)),
         }
