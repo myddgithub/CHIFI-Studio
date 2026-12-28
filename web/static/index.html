@@ -407,7 +407,8 @@
     let folderTree = null, folderTreeLoading = false, selectedFolder = "", folderSelectToken = 0;
     let shuffle = false, repeat = 0, gains = presets.flat.slice(), eqOn = true, rgMode = "off", eqPreset = "";
     let lyricLines = [], lyricOffset = 0, sleepTimer = 0, stopAfterTrack = false;
-    let audioCtx, filters, sourceNode, analyser, specData, ab = null, cueEnd = null, seeking = false;
+    let audioCtx, filters, sourceNode, analyser, specData, ab = null, cueStart = 0, cueEnd = null, seeking = false;
+    let mediaKey = "", playGen = 0, cueHold = false, cueHoldAt = 0, cueSeeking = false;
     let current = null, volume = 1, sessionPosition = 0;
     let albumContext = null, albumInfo = null, albumInfoToken = 0, pickedTrack = false;
     let hpf, lpf, splitter, merger, delayL, delayR, surDelayL, surDelayR, compressor, preampNode;
@@ -931,7 +932,12 @@
         index = playQueue.findIndex((item) => item.id === track.id);
       }
       sessionPosition = 0;
+      cueStart = 0;
       cueEnd = null;
+      cueHold = false;
+      mediaKey = "";
+      playGen += 1;
+      audio.muted = false;
       ab = null;
       document.getElementById("ab").textContent = "A-B";
       lyricLines = [];
@@ -1249,11 +1255,33 @@
       document.getElementById("now").textContent = t("preparing") + track.title;
       ensureEq();
       if (audioCtx.state === "suspended") await audioCtx.resume();
+      const gen = ++playGen;
       const res = await fetch("/api/prepare/" + track.id);
+      if (gen !== playGen) return;
       if (!res.ok) { document.getElementById("now").textContent = await res.text(); return; }
       const info = await res.json();
-      cueEnd = info.cue_end;
-      audio.src = info.url;
+      if (gen !== playGen) return;
+      const cueAt = Number(info.cue_start) || 0;
+      const cueStop = info.cue_end == null ? null : Number(info.cue_end);
+      const key = info.media_key || track.id;
+      const sameMedia = key === mediaKey && !!audio.getAttribute("src") && audio.readyState >= 1;
+      const now = audio.currentTime || 0;
+      // Auto-advance can arrive a moment after the boundary, while this file is
+      // still playing. Stay where we are instead of seeking back.
+      const alreadyInside = sameMedia && resumeAt == null && now + 0.05 >= cueAt && (cueStop == null || now < cueStop - 0.02);
+      // A selected track is resumed with position 0. That means "start of this
+      // track", not the start of the image file.
+      const startAt = resumeAt != null && Number(resumeAt) > cueAt + 0.05 ? Number(resumeAt) : (alreadyInside ? now : cueAt);
+      cueStart = cueAt;
+      cueEnd = cueStop;
+      cueHoldAt = startAt;
+      cueHold = startAt > 0.05 && !(sameMedia && Math.abs(now - startAt) <= 0.35);
+      cueSeeking = false;
+      audio.muted = cueHold;
+      if (!sameMedia) {
+        mediaKey = key;
+        audio.src = info.url;
+      }
       updateCenterMode();
       applyGain(track);
       document.getElementById("now").textContent = track.title;
@@ -1272,11 +1300,32 @@
         navigator.mediaSession.setActionHandler("play", () => audio.play());
         navigator.mediaSession.setActionHandler("pause", () => audio.pause());
       }
-      const startAt = resumeAt != null ? resumeAt : (info.cue_start || 0);
-      const begin = () => { if (startAt) audio.currentTime = startAt; };
-      audio.addEventListener("loadedmetadata", begin, { once: true });
+      holdCueStart(gen);
       try { await audio.play(); } catch (err) { document.getElementById("play").textContent = t("play"); }
+      if (gen !== playGen) return;
+      holdCueStart(gen);
       saveSession();
+    }
+    function cueSpan() {
+      const start = cueStart || 0;
+      const end = cueEnd != null ? cueEnd : (audio.duration || 0);
+      return { start, end, len: Math.max(0, end - start) };
+    }
+    function holdCueStart(gen) {
+      if (gen != null && gen !== playGen) return;
+      if (!cueHold) { audio.muted = false; return; }
+      if (audio.readyState < 1) return;
+      if (Math.abs((audio.currentTime || 0) - cueHoldAt) <= 0.4) {
+        cueHold = false;
+        cueSeeking = false;
+        audio.muted = false;
+        paintClock();
+        return;
+      }
+      if (!cueSeeking) {
+        cueSeeking = true;
+        try { audio.currentTime = cueHoldAt; } catch (err) { cueSeeking = false; }
+      }
     }
     async function loadLyrics(id, provider, refresh) {
       lyricLines = [];
@@ -1292,7 +1341,7 @@
         if (!res.ok) throw new Error("none");
         const data = await res.json();
         lyricLines = data.lines || [];
-        paintLyrics(audio.currentTime || 0);
+        paintLyrics(Math.max(0, (audio.currentTime || 0) - cueStart));
         paintLyricSources(data.source);
       } catch (err) { lyricsEl.textContent = t("nolyrics"); }
     }
@@ -1334,7 +1383,7 @@
       paintStars();
     }
     function prev() {
-      const start = current && current.cue_start || 0;
+      const start = cueStart || 0;
       if (audio.currentTime - start > 3) { audio.currentTime = start; return; }
       if (index > 0) { queue = playQueue; playAt(index - 1); }
     }
@@ -1385,16 +1434,35 @@
       }
       updateCenterMode();
     }
-    audio.addEventListener("loadedmetadata", paintClock);
+    audio.addEventListener("loadedmetadata", () => { holdCueStart(); paintClock(); });
+    audio.addEventListener("canplay", () => holdCueStart());
+    audio.addEventListener("seeked", () => { cueSeeking = false; holdCueStart(); paintClock(); });
     audio.addEventListener("durationchange", paintClock);
     audio.addEventListener("timeupdate", () => {
-      paintLyrics(audio.currentTime);
-      if (cueEnd && audio.currentTime >= cueEnd - 0.05) { cueEnd = null; next(); return; }
+      if (cueHold) { holdCueStart(); paintClock(); return; }
+      paintLyrics(Math.max(0, (audio.currentTime || 0) - cueStart));
+      if (cueStart > 0.05 && audio.currentTime < cueStart - 0.4) {
+        cueHold = true;
+        cueHoldAt = cueStart;
+        cueSeeking = false;
+        audio.muted = true;
+        holdCueStart();
+        paintClock();
+        return;
+      }
+      if (cueEnd != null && audio.currentTime >= cueEnd - 0.05) { cueEnd = null; next(); return; }
       if (ab && ab.b != null && audio.currentTime >= ab.b) audio.currentTime = ab.a;
-      if (!seeking && audio.duration) document.getElementById("seek").value = Math.round(audio.currentTime / audio.duration * 1000);
+      if (!seeking) {
+        const span = cueSpan();
+        if (span.len > 0) document.getElementById("seek").value = Math.round(Math.max(0, audio.currentTime - span.start) / span.len * 1000);
+      }
       paintClock();
     });
-    audio.addEventListener("ended", () => { if (stopAfterTrack) { stopAfterTrack = false; return; } next(); });
+    audio.addEventListener("ended", () => {
+      if (cueHold) return;
+      if (stopAfterTrack) { stopAfterTrack = false; return; }
+      next();
+    });
     audio.addEventListener("play", () => { document.getElementById("play").textContent = t("pause"); updateCenterMode(); });
     audio.addEventListener("pause", () => { document.getElementById("play").textContent = t("play"); updateCenterMode(); saveSession(); });
     document.getElementById("play").onclick = async () => {
@@ -1417,7 +1485,12 @@
       else if (ab.b == null) { ab.b = audio.currentTime; document.getElementById("ab").textContent = "A-B开"; }
       else { ab = null; document.getElementById("ab").textContent = "A-B"; }
     };
-    document.getElementById("seek").oninput = (e) => { seeking = true; if (audio.duration) audio.currentTime = e.target.value / 1000 * audio.duration; paintClock(); };
+    document.getElementById("seek").oninput = (e) => {
+      seeking = true;
+      const span = cueSpan();
+      if (span.len > 0) audio.currentTime = span.start + e.target.value / 1000 * span.len;
+      paintClock();
+    };
     document.getElementById("seek").onchange = () => { seeking = false; };
     document.getElementById("speed").onchange = (e) => { audio.playbackRate = Number(e.target.value); };
     document.getElementById("eqon").onchange = (e) => { eqOn = e.target.checked; applyEq(); saveSession(); };
@@ -1704,8 +1777,11 @@
     document.addEventListener("keydown", (event) => {
       if (event.target.matches("input, select, textarea")) return;
       if (event.code === "Space") { event.preventDefault(); document.getElementById("play").click(); }
-      if (event.code === "ArrowRight") audio.currentTime += 5;
-      if (event.code === "ArrowLeft") audio.currentTime -= 5;
+      if (event.code === "ArrowRight") {
+        const span = cueSpan();
+        audio.currentTime = Math.min(span.end > 0 ? span.end - 0.05 : audio.currentTime + 5, audio.currentTime + 5);
+      }
+      if (event.code === "ArrowLeft") audio.currentTime = Math.max(cueStart || 0, audio.currentTime - 5);
       if (event.key === "n") next();
       if (event.key === "p") prev();
     });
@@ -1714,8 +1790,10 @@
       return Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0");
     }
     function paintClock() {
-      document.getElementById("elapsed").textContent = fmt(audio.currentTime);
-      document.getElementById("dur").textContent = fmt(audio.duration || 0);
+      const span = cueSpan();
+      const pos = cueHold ? 0 : Math.max(0, (audio.currentTime || 0) - span.start);
+      document.getElementById("elapsed").textContent = fmt(Math.min(pos, span.len || pos));
+      document.getElementById("dur").textContent = fmt(span.len || 0);
     }
     function escapeHtml(text) {
       return String(text).replace(/[&<>"']/g, (ch) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[ch]));

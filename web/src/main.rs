@@ -1064,6 +1064,13 @@ fn prepare_track(app: &App, id: &str) -> Result<serde_json::Value> {
         "format": track.format,
         "mime": mime,
         "url": format!("/stream/{}", track.id),
+        // Cue splits of one image share the decoded file, so the player can
+        // seek inside it instead of reloading from the start of the disc.
+        "media_key": if track.source.contains("|CUE|") {
+            track_id(source_file(&track.source))
+        } else {
+            track.id.clone()
+        },
         "cue_start": track.cue_start,
         "cue_end": track.cue_end,
         "sample_rate_hz": track.sample_rate_hz,
