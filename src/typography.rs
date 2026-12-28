@@ -91,14 +91,14 @@ impl LineSpacing {
         }
     }
 
-    /// Explicit line height for album information. `Medium` keeps egui's
-    /// default line height, which is what the panel used before; `Relaxed`
-    /// opens it up a little.
+    /// Explicit line height for album information. `Medium` is the spacing
+    /// the album information panel had before this setting existed; both
+    /// other steps sit around that reference.
     pub fn album_line_height(self, size: f32) -> Option<f32> {
         match self {
-            Self::Compact => Some(size * 1.1),
-            Self::Medium => None,
-            Self::Relaxed => Some(size * 1.55),
+            Self::Compact => Some(size * 1.3),
+            Self::Medium => Some(size * 1.55),
+            Self::Relaxed => Some(size * 1.85),
         }
     }
 
@@ -106,9 +106,9 @@ impl LineSpacing {
     /// `Medium` is the previous spacing.
     pub fn album_gap_factor(self) -> f32 {
         match self {
-            Self::Compact => 0.6,
-            Self::Medium => 1.0,
-            Self::Relaxed => 1.5,
+            Self::Compact => 1.0,
+            Self::Medium => 1.5,
+            Self::Relaxed => 2.0,
         }
     }
 }
@@ -167,8 +167,8 @@ impl Default for TypographySettings {
             ui_size: UiFontSize::Small,
             spacing_library: LineSpacing::Medium,
             spacing_playlist: LineSpacing::Medium,
-            // The album introduction starts one step looser than the rest.
-            spacing_album_info: LineSpacing::Relaxed,
+            // The album introduction's previous look is the middle step.
+            spacing_album_info: LineSpacing::Medium,
             spacing_lyrics: LineSpacing::Medium,
             font_library: DEFAULT_FONT.into(),
             font_playlist: DEFAULT_FONT.into(),
@@ -229,20 +229,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_keep_the_previous_look_and_loosen_album_info() {
+    fn defaults_keep_the_previous_look() {
         let defaults = TypographySettings::default();
         assert_eq!(defaults.ui_size, UiFontSize::Small);
         assert_eq!(defaults.ui_size.scale(), 1.0);
         assert_eq!(defaults.spacing(TextArea::Library), LineSpacing::Medium);
         assert_eq!(defaults.spacing(TextArea::Playlist), LineSpacing::Medium);
         assert_eq!(defaults.spacing(TextArea::Lyrics), LineSpacing::Medium);
-        assert_eq!(defaults.spacing(TextArea::AlbumInfo), LineSpacing::Relaxed);
-        assert_eq!(LineSpacing::Medium.album_line_height(14.0), None);
-        assert!(defaults
-            .spacing(TextArea::AlbumInfo)
-            .album_line_height(14.0)
-            .is_some());
-        assert!(defaults.spacing(TextArea::AlbumInfo).album_gap_factor() > 1.0);
+        assert_eq!(defaults.spacing(TextArea::AlbumInfo), LineSpacing::Medium);
+        let compact = LineSpacing::Compact.album_line_height(14.0).unwrap();
+        let medium = LineSpacing::Medium.album_line_height(14.0).unwrap();
+        let relaxed = LineSpacing::Relaxed.album_line_height(14.0).unwrap();
+        assert!(compact < medium && medium < relaxed);
+        assert!(LineSpacing::Compact.album_gap_factor() < LineSpacing::Medium.album_gap_factor());
+        assert!(LineSpacing::Medium.album_gap_factor() < LineSpacing::Relaxed.album_gap_factor());
         for area in TextArea::ALL {
             assert_eq!(defaults.font(area), DEFAULT_FONT);
         }
@@ -266,7 +266,7 @@ mod tests {
             serde_json::from_str(r#"{"ui_size":"large","font_lyrics":"simsun"}"#).unwrap();
         assert_eq!(partial.ui_size, UiFontSize::Large);
         assert_eq!(partial.font(TextArea::Lyrics), "simsun");
-        assert_eq!(partial.spacing(TextArea::AlbumInfo), LineSpacing::Relaxed);
+        assert_eq!(partial.spacing(TextArea::AlbumInfo), LineSpacing::Medium);
         assert!(partial.uses_custom_font());
     }
 

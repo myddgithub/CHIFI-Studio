@@ -9352,8 +9352,12 @@ impl HiFiApp {
                 let full_w = avail.x.max(1.0);
                 // DoP / ASIO have no PCM frames. Drop the graph rows only.
                 // The cover keeps the same rectangle; lyrics take the graph slot.
-                let hide_viz = self.dsd_mode.wants_bitperfect();
-                let lyrics_on = self.show_lyrics;
+                // While an album is activated its information is being fetched
+                // and shown: keep every visualization graph hidden until the
+                // album is played (the preview then ends).
+                let album_preview = self.album_preview_active();
+                let hide_viz = self.dsd_mode.wants_bitperfect() || album_preview;
+                let lyrics_on = self.show_lyrics || album_preview;
                 let gap = 4.0_f32;
 
                 // Lyrics off: top 1/2 cover; bottom 1/2 = wave:声谱:频谱:能量 = 2:2:2:1.
