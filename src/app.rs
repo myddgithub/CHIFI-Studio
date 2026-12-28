@@ -502,6 +502,8 @@ pub struct HiFiApp {
     stem_view: StemKind,
     /// Active lyric line font size in points (inactive ≈ size − 2).
     lyrics_font_size: f32,
+    /// Page and font preferences: interface size, line spacing, area fonts.
+    typography: crate::typography::TypographySettings,
     /// Last track path (kept for persist / resume).
     last_track_path: Option<PathBuf>,
     /// Last playback position in seconds.
@@ -520,6 +522,8 @@ pub struct HiFiApp {
     lang: Lang,
     font_status: String,
     font_load_rx: Option<FontLoadRx>,
+    /// Loaded CJK font bytes, kept so area fonts can be re-applied on change.
+    font_base: Option<fonts::FontLoadResult>,
     /// Cached ASIO registry / cpal device names (settings panel; avoid per-frame enum).
     asio_cache: Option<(Vec<String>, Vec<crate::engine::dsd_out::AsioDriverInfo>)>,
     /// Empty follows the OS default render endpoint. Persisted.
@@ -707,6 +711,10 @@ enum UpnpBrowseMsg {
 impl HiFiApp {
     pub fn new(engine: PlaybackEngine, font_name: Option<String>) -> Self {
         let saved = persist::load();
+        let typography = saved
+            .as_ref()
+            .map(|state| state.typography.clone())
+            .unwrap_or_default();
         let lang = saved
             .as_ref()
             .map(|s| Lang::from(s.lang))
@@ -1226,6 +1234,7 @@ impl HiFiApp {
             sep_cue_end: None,
             stem_view: StemKind::Original,
             lyrics_font_size,
+            typography,
             last_track_path,
             last_position_secs,
             resume_pending,
@@ -1237,6 +1246,7 @@ impl HiFiApp {
             lang,
             font_status,
             font_load_rx,
+            font_base: None,
             asio_cache: None,
             output_device,
             output_dev_names: None,
@@ -1364,6 +1374,29 @@ impl HiFiApp {
     fn mark_settings(&mut self) {
         self.settings_dirty = true;
         self.settings_save_after = Some(Instant::now() + Duration::from_millis(500));
+    }
+
+    /// Apply the proportional interface size and make sure chosen area font
+    /// families exist (the main CJK font may still be loading).
+    pub fn apply_typography(&mut self, ctx: &egui::Context) {
+        // Our size setting owns the zoom; browser-like Ctrl+Plus/Minus would
+        // silently disagree with the saved choice.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(self.typography.ui_size.scale());
+        if self.font_base.is_none() {
+            fonts::ensure_chosen_families(ctx, &self.typography);
+        }
+    }
+
+    /// Rebuild egui's font families after an area font changed.
+    fn refresh_area_fonts(&mut self, ctx: &egui::Context) {
+        if let Some(base) = self.font_base.as_ref() {
+            let name = fonts::apply_fonts(ctx, base, &self.typography);
+            self.font_status = self.tr().tf("font_ok", name);
+        } else {
+            fonts::ensure_chosen_families(ctx, &self.typography);
+        }
+        ctx.request_repaint();
     }
 
     fn invalidate_list_view(&mut self) {
@@ -1499,6 +1532,7 @@ impl HiFiApp {
             viz_mode: self.viz_mode,
             spec_range: self.spec_range,
             lyrics_font_size: self.lyrics_font_size,
+            typography: self.typography.clone(),
             f0_min_hz: self.f0_min_hz,
             f0_max_hz: self.f0_max_hz,
             staff_min_hz: self.staff_min_hz,
@@ -6411,7 +6445,12 @@ impl HiFiApp {
         }
         let unknown = tr.t("unknown_artist");
         let mut play_idx: Option<usize> = None;
-        let row_h = 22.0_f32;
+        let row_h = (22.0
+            * self
+                .typography
+                .spacing(crate::typography::TextArea::Library)
+                .row_factor())
+        .max(16.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, row_h, indices.len(), |ui, range| {
@@ -7615,7 +7654,8 @@ impl HiFiApp {
                             loaded.path.display()
                         );
                     } else {
-                        let name = fonts::apply_cjk_font(ctx, loaded);
+                        let name = fonts::apply_fonts(ctx, &loaded, &self.typography);
+                        self.font_base = Some(loaded);
                         let tr = self.tr();
                         self.font_status = tr.tf("font_ok", name);
                     }
@@ -8626,6 +8666,11 @@ impl HiFiApp {
             )
             .show(ctx, |ui| {
                 self.library_hover = false;
+                let library_font = self
+                    .typography
+                    .font(crate::typography::TextArea::Library)
+                    .to_string();
+                crate::fonts::scope_area_font(ui, &library_font);
                 ui.set_max_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
@@ -8691,11 +8736,16 @@ impl HiFiApp {
                     self.show_favorites_in_library(ui);
                 } else {
                     let open_label = tr.t("open_containing_folder");
+                    let library_gap = self
+                        .typography
+                        .spacing(crate::typography::TextArea::Library)
+                        .library_gap();
                     egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .hscroll(true)
                         .vscroll(true)
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = library_gap;
                             ui.set_min_width(ui.available_width());
                             self.paint_folder_browser(ui, &open_label);
                         });
@@ -8792,6 +8842,15 @@ impl HiFiApp {
                 ui.separator();
                 match self.right_tab {
                     RightTab::Playlist => {
+                        let playlist_font = self
+                            .typography
+                            .font(crate::typography::TextArea::Playlist)
+                            .to_string();
+                        let playlist_family = crate::fonts::choice_family(&playlist_font);
+                        let playlist_spacing = self
+                            .typography
+                            .spacing(crate::typography::TextArea::Playlist);
+                        crate::fonts::scope_area_font(ui, &playlist_font);
                         if matches!(self.lib_filter, LibFilter::Cue { .. }) {
                             self.paint_cue_playlist(ui);
                         } else {
@@ -8812,7 +8871,7 @@ impl HiFiApp {
                             let dur_w = 48.0_f32;
                             let gap = 6.0_f32;
                             let header_h = 18.0_f32;
-                            let row_h = 26.0_f32;
+                            let row_h = (26.0 * playlist_spacing.row_factor()).max(18.0);
                             let unknown_artist = tr.t("unknown_artist");
                             let title_hdr = tr.t("title");
                             let artist_hdr = tr.t("artist");
@@ -8861,7 +8920,7 @@ impl HiFiApp {
                                         pos,
                                         align,
                                         *label,
-                                        egui::FontId::proportional(12.0),
+                                        egui::FontId::new(12.0, playlist_family.clone()),
                                         theme::TEXT(),
                                     );
                                     x += *w;
@@ -9020,7 +9079,7 @@ impl HiFiApp {
                                             let font = if mono {
                                                 egui::FontId::monospace(size)
                                             } else {
-                                                egui::FontId::proportional(size)
+                                                egui::FontId::new(size, playlist_family.clone())
                                             };
                                             ui.painter().with_clip_rect(rect).text(
                                                 egui::pos2(rect.left() + 2.0, rect.center().y),

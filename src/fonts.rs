@@ -15,8 +15,11 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Instant;
+
+use crate::typography::{TextArea, TypographySettings, DEFAULT_FONT};
 
 pub type FontLoadRx = mpsc::Receiver<FontLoadResult>;
 
@@ -65,31 +68,241 @@ pub fn start_cjk_font_load() -> FontLoadRx {
     rx
 }
 
-/// Install loaded CJK bytes into egui (call on UI thread only).
-pub fn apply_cjk_font(ctx: &egui::Context, loaded: FontLoadResult) -> String {
-    let t0 = Instant::now();
-    let FontLoadResult {
-        bytes,
-        name,
-        index,
-        path,
-        music,
-    } = loaded;
+/// A system font that can be chosen for a reading area.
+#[derive(Clone, Debug)]
+pub struct AreaFontOption {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub path: PathBuf,
+    pub index: u32,
+}
+
+static AREA_FONT_OPTIONS: OnceLock<Vec<AreaFontOption>> = OnceLock::new();
+
+/// Fonts present on this machine that the settings page can offer.
+pub fn area_font_options() -> &'static [AreaFontOption] {
+    AREA_FONT_OPTIONS.get_or_init(discover_area_font_options)
+}
+
+fn discover_area_font_options() -> Vec<AreaFontOption> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let dir = PathBuf::from(windir).join("Fonts");
+        let list: [(&'static str, &'static str, &'static str); 7] = [
+            ("simhei", "黑体 SimHei", "simhei.ttf"),
+            ("dengxian", "等线 DengXian", "Deng.ttf"),
+            ("microsoft_yahei", "微软雅黑 Microsoft YaHei", "msyh.ttc"),
+            ("simsun", "宋体 SimSun", "simsun.ttc"),
+            ("simkai", "楷体 KaiTi", "simkai.ttf"),
+            ("simfang", "仿宋 FangSong", "simfang.ttf"),
+            (
+                "noto_sans_sc",
+                "思源黑体 Noto Sans SC",
+                "NotoSansSC-Regular.otf",
+            ),
+        ];
+        for (id, label, file) in list {
+            let path = dir.join(file);
+            if path.is_file() {
+                out.push(AreaFontOption {
+                    id,
+                    label,
+                    path,
+                    index: 0,
+                });
+            }
+        }
+        let source_han = dir.join("SourceHanSansSC-Regular.otf");
+        if source_han.is_file() {
+            out.push(AreaFontOption {
+                id: "source_han_sans",
+                label: "思源黑体 Source Han Sans",
+                path: source_han,
+                index: 0,
+            });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let list: [(&'static str, &'static str, &'static str); 5] = [
+            (
+                "stheiti_medium",
+                "华文黑体 STHeiti",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+            ),
+            (
+                "hiragino_sans_gb",
+                "冬青黑体 Hiragino Sans GB",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            ),
+            (
+                "songti_sc",
+                "宋体 Songti",
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+            ),
+            (
+                "kaiti_sc",
+                "楷体 Kaiti",
+                "/System/Library/Fonts/Supplemental/Kaiti.ttc",
+            ),
+            (
+                "arial_unicode",
+                "Arial Unicode",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            ),
+        ];
+        for (id, label, file) in list {
+            let path = PathBuf::from(file);
+            if path.is_file() {
+                out.push(AreaFontOption {
+                    id,
+                    label,
+                    path,
+                    index: 0,
+                });
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let list: [(&'static str, &'static str, &'static str); 4] = [
+            (
+                "noto_cjk",
+                "Noto Sans CJK",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            ),
+            (
+                "wqy_microhei",
+                "文泉驿微米黑 WenQuanYi Micro Hei",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            ),
+            (
+                "arphic_uming",
+                "AR PL UMing",
+                "/usr/share/fonts/truetype/arphic/uming.ttc",
+            ),
+            (
+                "droid_fallback",
+                "Droid Sans Fallback",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            ),
+        ];
+        for (id, label, file) in list {
+            let path = PathBuf::from(file);
+            if path.is_file() {
+                out.push(AreaFontOption {
+                    id,
+                    label,
+                    path,
+                    index: 0,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Font family used by a reading area. The default keeps the original
+/// proportional family so the previous look is unchanged.
+pub fn choice_family(choice: &str) -> FontFamily {
+    let choice = choice.trim();
+    if choice.is_empty() || choice == DEFAULT_FONT {
+        FontFamily::Proportional
+    } else {
+        FontFamily::Name(format!("chifi-{choice}").into())
+    }
+}
+
+/// Give every text style of this UI the chosen area font.
+pub fn scope_area_font(ui: &mut egui::Ui, choice: &str) {
+    let family = choice_family(choice);
+    for font in ui.style_mut().text_styles.values_mut() {
+        font.family = family.clone();
+    }
+}
+
+fn add_custom_families(
+    fonts: &mut FontDefinitions,
+    typography: &TypographySettings,
+    fallback: &[String],
+    base_name: Option<&str>,
+) {
+    let options = area_font_options();
+    for area in TextArea::ALL {
+        let choice = typography.font(area).trim();
+        if choice.is_empty() || choice == DEFAULT_FONT {
+            continue;
+        }
+        let family = FontFamily::Name(format!("chifi-{choice}").into());
+        if fonts.families.contains_key(&family) {
+            continue;
+        }
+        let mut names = fallback.to_vec();
+        // The loaded CJK font is already first in the fallback list; using it
+        // again as an area font must not add a duplicate.
+        if base_name != Some(choice) {
+            if let Some(option) = options.iter().find(|option| option.id == choice) {
+                let key = format!("chifi-font-{}", option.id);
+                if !fonts.font_data.contains_key(&key) {
+                    if let Ok(bytes) = fs::read(&option.path) {
+                        if bytes.len() > 1024 {
+                            let mut data = FontData::from_owned(bytes);
+                            data.index = option.index;
+                            fonts.font_data.insert(key.clone(), data);
+                        }
+                    }
+                }
+                if fonts.font_data.contains_key(&key) && !names.contains(&key) {
+                    names.insert(0, key);
+                }
+            }
+        }
+        fonts.families.insert(family, names);
+    }
+}
+
+/// Make chosen area font families available before the main CJK font has
+/// finished loading, so the first frames never ask egui for a missing family.
+pub fn ensure_chosen_families(ctx: &egui::Context, typography: &TypographySettings) {
+    if !typography.uses_custom_font() {
+        return;
+    }
     let mut fonts = FontDefinitions::default();
-    let mut data = FontData::from_owned(bytes);
-    data.index = index;
-    fonts.font_data.insert(name.clone(), data);
+    let fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    add_custom_families(&mut fonts, typography, &fallback, None);
+    ctx.set_fonts(fonts);
+}
+
+/// Install the loaded CJK font and the area font families into egui
+/// (call on UI thread only).
+pub fn apply_fonts(
+    ctx: &egui::Context,
+    loaded: &FontLoadResult,
+    typography: &TypographySettings,
+) -> String {
+    let t0 = Instant::now();
+    let mut fonts = FontDefinitions::default();
+    let mut data = FontData::from_owned(loaded.bytes.clone());
+    data.index = loaded.index;
+    fonts.font_data.insert(loaded.name.clone(), data);
 
     if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-        prop.insert(0, name.clone());
+        prop.insert(0, loaded.name.clone());
     }
     if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-        mono.push(name.clone());
+        mono.push(loaded.name.clone());
     }
-    if let Some((music_name, music_bytes)) = music {
-        fonts
-            .font_data
-            .insert(music_name.clone(), FontData::from_owned(music_bytes));
+    if let Some((music_name, music_bytes)) = &loaded.music {
+        fonts.font_data.insert(
+            music_name.clone(),
+            FontData::from_owned(music_bytes.clone()),
+        );
         // Keep the clef glyphs on one consistent music face (before the emoji
         // fallback, which also contains a treble clef but no bass clef).
         if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
@@ -99,14 +312,19 @@ pub fn apply_cjk_font(ctx: &egui::Context, loaded: FontLoadResult) -> String {
             mono.push(music_name.clone());
         }
     }
-
+    let fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    add_custom_families(&mut fonts, typography, &fallback, Some(&loaded.name));
     ctx.set_fonts(fonts);
     eprintln!(
         "CJK font apply {} in {} ms",
-        path.display(),
+        loaded.path.display(),
         t0.elapsed().as_millis()
     );
-    name
+    loaded.name.clone()
 }
 
 fn load_music_font_bytes() -> Option<(String, Vec<u8>)> {

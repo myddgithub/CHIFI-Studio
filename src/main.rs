@@ -38,6 +38,7 @@ mod theme;
 mod transcode;
 #[cfg(target_os = "windows")]
 mod tray;
+mod typography;
 #[cfg(target_os = "windows")]
 mod win_icon;
 
@@ -183,9 +184,10 @@ fn main() -> eframe::Result<()> {
                 t0.elapsed().as_millis()
             ));
             let t1 = Instant::now();
-            let app = HiFiApp::new(engine, None);
+            let mut app = HiFiApp::new(engine, None);
             startup_log(&format!("HiFiApp::new {} ms", t1.elapsed().as_millis()));
             theme::apply(&cc.egui_ctx, app.theme_id);
+            app.apply_typography(&cc.egui_ctx);
             startup_log(&format!("ready to paint {} ms", t0.elapsed().as_millis()));
             Ok(Box::new(app))
         }),

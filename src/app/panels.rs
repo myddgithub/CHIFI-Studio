@@ -378,6 +378,15 @@ impl HiFiApp {
             self.lib_filter = LibFilter::All;
             return;
         };
+        let playlist_font = self
+            .typography
+            .font(crate::typography::TextArea::Playlist)
+            .to_string();
+        let playlist_family = crate::fonts::choice_family(&playlist_font);
+        let playlist_spacing = self
+            .typography
+            .spacing(crate::typography::TextArea::Playlist);
+        crate::fonts::scope_area_font(ui, &playlist_font);
         ui.label(
             egui::RichText::new(tr.tf2("cue_header", &sheet.name, sheet.tracks.len()))
                 .color(theme::TEXT())
@@ -390,7 +399,7 @@ impl HiFiApp {
         let dur_w = 48.0_f32;
         let gap = 6.0_f32;
         let header_h = 18.0_f32;
-        let row_h = 26.0_f32;
+        let row_h = (26.0 * playlist_spacing.row_factor()).max(18.0);
         let unknown_artist = tr.t("unknown_artist");
         let title_hdr = tr.t("title");
         let artist_hdr = tr.t("artist");
@@ -417,7 +426,7 @@ impl HiFiApp {
             let font = if mono {
                 egui::FontId::monospace(size)
             } else {
-                egui::FontId::proportional(size)
+                egui::FontId::new(size, playlist_family.clone())
             };
             ui.painter().with_clip_rect(rect).text(
                 egui::pos2(rect.left() + 2.0, rect.center().y),
@@ -460,7 +469,7 @@ impl HiFiApp {
                     egui::Align2::LEFT_CENTER
                 },
                 *label,
-                egui::FontId::proportional(12.0),
+                egui::FontId::new(12.0, playlist_family.clone()),
                 theme::TEXT(),
             );
             x += *w;
@@ -1135,6 +1144,16 @@ impl HiFiApp {
     /// panel, this area shows the album's name, details and introduction.
     fn draw_album_info_panel(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
         let tr = self.tr();
+        let album_font = self
+            .typography
+            .font(crate::typography::TextArea::AlbumInfo)
+            .to_string();
+        let spacing = self
+            .typography
+            .spacing(crate::typography::TextArea::AlbumInfo);
+        let desc_line_height = spacing.album_line_height(14.0);
+        let placeholder_line_height = spacing.album_line_height(13.0);
+        let gap = spacing.album_gap_factor();
         let (rect, _response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         ui.painter().rect_filled(rect, 2.0, theme::BG_PANEL());
@@ -1196,6 +1215,7 @@ impl HiFiApp {
             tr.t("album_info_none")
         };
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
+            crate::fonts::scope_area_font(ui, &album_font);
             ui.vertical_centered(|ui| {
                 ui.label(
                     egui::RichText::new(tr.t("album"))
@@ -1211,7 +1231,7 @@ impl HiFiApp {
                         .strong(),
                 );
                 if !meta.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(4.0 * gap);
                     ui.label(
                         egui::RichText::new(&meta)
                             .color(theme::TEXT_DIM())
@@ -1219,16 +1239,16 @@ impl HiFiApp {
                     );
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(8.0 * gap);
             ui.separator();
-            ui.add_space(4.0);
+            ui.add_space(4.0 * gap);
             ui.label(
                 egui::RichText::new(tr.t("album_info_intro"))
                     .color(theme::TEXT_DIM())
                     .small()
                     .strong(),
             );
-            ui.add_space(4.0);
+            ui.add_space(4.0 * gap);
             egui::ScrollArea::vertical()
                 .id_salt("album_info_scroll")
                 .max_height((height - 96.0).max(40.0))
@@ -1237,13 +1257,19 @@ impl HiFiApp {
                     ui.set_min_width(ui.available_width());
                     match desc.as_deref() {
                         Some(desc) => {
-                            ui.label(egui::RichText::new(desc).color(theme::TEXT()).size(14.0));
+                            ui.label(
+                                egui::RichText::new(desc)
+                                    .color(theme::TEXT())
+                                    .size(14.0)
+                                    .line_height(desc_line_height),
+                            );
                         }
                         None => {
                             ui.label(
                                 egui::RichText::new(&placeholder)
                                     .color(theme::TEXT_DIM())
-                                    .size(13.0),
+                                    .size(13.0)
+                                    .line_height(placeholder_line_height),
                             );
                         }
                     }
@@ -1264,6 +1290,12 @@ impl HiFiApp {
             self.draw_album_info_panel(ui, width, height);
             return;
         }
+        let lyrics_font = self
+            .typography
+            .font(crate::typography::TextArea::Lyrics)
+            .to_string();
+        let lyric_spacing = self.typography.spacing(crate::typography::TextArea::Lyrics);
+        crate::fonts::scope_area_font(ui, &lyrics_font);
         let tr = self.tr();
         let (rect, panel_response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
@@ -1536,6 +1568,7 @@ impl HiFiApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = lyric_spacing.lyrics_gap();
                     for (i, line) in self.lyrics.lines.iter().enumerate() {
                         let is_active = active == Some(i);
                         ui.vertical_centered(|ui| {
@@ -1552,6 +1585,10 @@ impl HiFiApp {
                                             active_size
                                         };
                                         let mut rt = egui::RichText::new(&w.text).size(size);
+                                        if lyric_spacing == crate::typography::LineSpacing::Relaxed
+                                        {
+                                            rt = rt.line_height(Some(size * 1.45));
+                                        }
                                         if on {
                                             rt = rt.color(theme::ACCENT()).strong();
                                         } else {
@@ -1572,12 +1609,15 @@ impl HiFiApp {
                                 } else {
                                     line.text.as_str()
                                 };
-                                let mut rt =
-                                    egui::RichText::new(text).color(color).size(if is_active {
-                                        active_size
-                                    } else {
-                                        inactive_size
-                                    });
+                                let line_size = if is_active {
+                                    active_size
+                                } else {
+                                    inactive_size
+                                };
+                                let mut rt = egui::RichText::new(text).color(color).size(line_size);
+                                if lyric_spacing == crate::typography::LineSpacing::Relaxed {
+                                    rt = rt.line_height(Some(line_size * 1.45));
+                                }
                                 if is_active {
                                     rt = rt.strong();
                                 }

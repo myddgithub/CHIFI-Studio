@@ -31,6 +31,10 @@ pub struct AppState {
     /// Active lyric line font size (points). Inactive lines use size − 2.
     #[serde(default = "default_lyrics_font_size")]
     pub lyrics_font_size: f32,
+    /// Page and font preferences: interface size, line spacing and per-area
+    /// fonts. Missing in older saves, which get the previous look.
+    #[serde(default)]
+    pub typography: crate::typography::TypographySettings,
     /// Full DSP / EQ chain (restored on next launch).
     #[serde(default)]
     pub dsp: DspSettings,
@@ -969,6 +973,7 @@ mod tests {
             viz_mode: VizModePersist::default(),
             spec_range: SpecRangePersist::default(),
             lyrics_font_size: 15.0,
+            typography: crate::typography::TypographySettings::default(),
             dsp: crate::engine::dsp::DspSettings::default(),
             eq_preset: None,
             last_track_path: Some("old.flac".into()),
@@ -1034,6 +1039,7 @@ mod tests {
             viz_mode: VizModePersist::default(),
             spec_range: SpecRangePersist::default(),
             lyrics_font_size: 15.0,
+            typography: crate::typography::TypographySettings::default(),
             dsp: crate::engine::dsp::DspSettings::default(),
             eq_preset: None,
             last_track_path: None,

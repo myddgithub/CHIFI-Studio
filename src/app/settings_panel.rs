@@ -3,6 +3,7 @@
 use eframe::egui;
 
 use super::*;
+use crate::typography::{LineSpacing, TextArea, UiFontSize, DEFAULT_FONT};
 
 impl HiFiApp {
     pub(super) fn draw_settings_panel(
@@ -38,6 +39,16 @@ impl HiFiApp {
                     }
                 });
             });
+
+            fold_section(
+                ui,
+                "settings_page_fonts",
+                bright(&tr.t("page_fonts")),
+                false,
+                |ui| {
+                    self.draw_page_fonts_section(ui, ctx);
+                },
+            );
 
             fold_section(ui, "settings_output", bright(&tr.t("output")), true, |ui| {
             ui.label(bright(&tr.t("output_hint")).small());
@@ -443,5 +454,112 @@ impl HiFiApp {
                     }
                 });
         });
+    }
+
+    /// "Page & fonts": one proportional interface size, then line spacing and
+    /// typeface for each reading area.
+    fn draw_page_fonts_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let tr = self.tr();
+        let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
+        ui.label(
+            egui::RichText::new(tr.t("page_fonts_hint"))
+                .color(theme::TEXT_DIM())
+                .small(),
+        );
+
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bright(&tr.t("ui_font_size")).small());
+            let current = self.typography.ui_size;
+            for size in UiFontSize::ALL {
+                if ui
+                    .selectable_label(current == size, bright(&tr.t(size.label_key())).small())
+                    .clicked()
+                    && current != size
+                {
+                    self.typography.ui_size = size;
+                    self.apply_typography(ctx);
+                    self.mark_settings();
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.label(bright(&tr.t("line_spacing_group")).small().strong());
+        for area in TextArea::ALL {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [92.0, 18.0],
+                    egui::Label::new(bright(&tr.t(area.label_key())).small()),
+                );
+                let current = self.typography.spacing(area);
+                for level in LineSpacing::ALL {
+                    if ui
+                        .selectable_label(
+                            current == level,
+                            bright(&tr.t(level.label_key())).small(),
+                        )
+                        .clicked()
+                        && current != level
+                    {
+                        *self.typography.spacing_mut(area) = level;
+                        self.mark_settings();
+                    }
+                }
+            });
+        }
+
+        ui.add_space(4.0);
+        ui.label(bright(&tr.t("area_fonts_group")).small().strong());
+        let options = crate::fonts::area_font_options();
+        for area in TextArea::ALL {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [92.0, 18.0],
+                    egui::Label::new(bright(&tr.t(area.label_key())).small()),
+                );
+                let current = self.typography.font(area).to_string();
+                let current_label = if current.is_empty() || current == DEFAULT_FONT {
+                    tr.t("font_default")
+                } else {
+                    options
+                        .iter()
+                        .find(|option| option.id == current)
+                        .map(|option| option.label.to_string())
+                        .unwrap_or_else(|| tr.t("font_default"))
+                };
+                let mut changed: Option<String> = None;
+                egui::ComboBox::from_id_salt(("area_font_combo", area.id()))
+                    .width(210.0)
+                    .selected_text(bright(&current_label).small())
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                current.is_empty() || current == DEFAULT_FONT,
+                                bright(&tr.t("font_default")).small(),
+                            )
+                            .clicked()
+                        {
+                            changed = Some(DEFAULT_FONT.to_string());
+                        }
+                        for option in options {
+                            if ui
+                                .selectable_label(
+                                    current == option.id,
+                                    bright(option.label).small(),
+                                )
+                                .clicked()
+                            {
+                                changed = Some(option.id.to_string());
+                            }
+                        }
+                    });
+                if let Some(choice) = changed {
+                    *self.typography.font_mut(area) = choice;
+                    self.refresh_area_fonts(ctx);
+                    self.mark_settings();
+                }
+            });
+        }
     }
 }
