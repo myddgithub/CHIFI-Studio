@@ -382,7 +382,7 @@ impl HiFiApp {
             .typography
             .font(crate::typography::TextArea::Playlist)
             .to_string();
-        let playlist_family = crate::fonts::choice_family(&playlist_font);
+        let playlist_family = crate::fonts::ready_family(ui.ctx(), &playlist_font);
         let playlist_spacing = self
             .typography
             .spacing(crate::typography::TextArea::Playlist);

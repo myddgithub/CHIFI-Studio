@@ -1396,6 +1396,10 @@ impl HiFiApp {
         } else {
             fonts::ensure_chosen_families(ctx, &self.typography);
         }
+        // New families bind at the start of the next pass. Discard this one
+        // so the lyrics / album panels, which are drawn after Settings, do
+        // not lay text out with a family that is not ready yet.
+        ctx.request_discard("area font change");
         ctx.request_repaint();
     }
 
@@ -8846,7 +8850,7 @@ impl HiFiApp {
                             .typography
                             .font(crate::typography::TextArea::Playlist)
                             .to_string();
-                        let playlist_family = crate::fonts::choice_family(&playlist_font);
+                        let playlist_family = crate::fonts::ready_family(ui.ctx(), &playlist_font);
                         let playlist_spacing = self
                             .typography
                             .spacing(crate::typography::TextArea::Playlist);

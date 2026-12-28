@@ -215,9 +215,27 @@ pub fn choice_family(choice: &str) -> FontFamily {
     }
 }
 
+/// Family that is safe to draw with on this pass.
+///
+/// [`egui::Context::set_fonts`] only takes effect at the start of the next
+/// pass. Asking egui for a named family that is not bound yet panics, and
+/// the release build abort that follows looks like the window closing.
+pub fn ready_family(ctx: &egui::Context, choice: &str) -> FontFamily {
+    let family = choice_family(choice);
+    if matches!(family, FontFamily::Proportional | FontFamily::Monospace) {
+        return family;
+    }
+    let bound = ctx.fonts(|fonts| fonts.families().contains(&family));
+    if bound {
+        family
+    } else {
+        FontFamily::Proportional
+    }
+}
+
 /// Give every text style of this UI the chosen area font.
 pub fn scope_area_font(ui: &mut egui::Ui, choice: &str) {
-    let family = choice_family(choice);
+    let family = ready_family(ui.ctx(), choice);
     for font in ui.style_mut().text_styles.values_mut() {
         font.family = family.clone();
     }
@@ -580,4 +598,56 @@ fn discover_assetsv2_pingfang() -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::typography::TypographySettings;
+
+    fn begin_frame(ctx: &egui::Context) {
+        ctx.begin_pass(egui::RawInput::default());
+    }
+
+    #[test]
+    fn unbound_area_family_falls_back_until_the_next_pass() {
+        let ctx = egui::Context::default();
+        begin_frame(&ctx);
+
+        let typography = TypographySettings {
+            font_lyrics: "simhei".into(),
+            ..TypographySettings::default()
+        };
+        ensure_chosen_families(&ctx, &typography);
+
+        // Same pass: set_fonts has not been applied yet.
+        assert_eq!(
+            ready_family(&ctx, "simhei"),
+            FontFamily::Proportional,
+            "drawing with the new family on this pass would panic"
+        );
+        let _ = ctx.end_pass();
+
+        begin_frame(&ctx);
+        let named = choice_family("simhei");
+        assert_eq!(ready_family(&ctx, "simhei"), named);
+        // Layout must not panic once the family is bound.
+        let _ = ctx.fonts(|fonts| {
+            fonts.layout_no_wrap(
+                "歌词".into(),
+                egui::FontId::new(16.0, named),
+                egui::Color32::WHITE,
+            )
+        });
+        let _ = ctx.end_pass();
+    }
+
+    #[test]
+    fn default_choice_stays_proportional() {
+        let ctx = egui::Context::default();
+        begin_frame(&ctx);
+        assert_eq!(ready_family(&ctx, DEFAULT_FONT), FontFamily::Proportional);
+        assert_eq!(ready_family(&ctx, ""), FontFamily::Proportional);
+        let _ = ctx.end_pass();
+    }
 }
