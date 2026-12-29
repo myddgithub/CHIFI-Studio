@@ -4,7 +4,7 @@ mod cue;
 mod decode;
 mod dsp;
 mod ffi;
-mod library;
+pub(crate) mod library;
 mod lyrics;
 mod output;
 mod player;

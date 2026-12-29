@@ -1,6 +1,7 @@
 /target/
 ios/engine/target/
 ios/build/
+ios/build-device/
 ios/CHIFIPlayer/CHIFIPlayer.xcodeproj/
 ios/CHIFIPlayer/*.xcodeproj/
 **/*.rs.bk
