@@ -138,6 +138,9 @@ pub fn ensure_playable(path: &Path) -> Result<PathBuf, String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let tmp = out.with_extension("part.wav");
+    // .iso.wv is an ISO image with the WavPack stream stored inside it.
+    // ffmpeg only recognises a stream that starts at byte 0, so unwrap it first.
+    let input = wavpack_ffmpeg_input(path, &out)?;
     let mut cmd = Command::new(&ffmpeg);
     cmd.arg("-nostdin")
         .arg("-hide_banner")
@@ -145,7 +148,7 @@ pub fn ensure_playable(path: &Path) -> Result<PathBuf, String> {
         .arg("error")
         .arg("-y")
         .arg("-i")
-        .arg(path)
+        .arg(&input)
         .arg("-map")
         .arg("0:a:0")
         .arg("-vn")
@@ -157,13 +160,221 @@ pub fn ensure_playable(path: &Path) -> Result<PathBuf, String> {
         .arg("wav")
         .arg(&tmp);
     hidden(&mut cmd);
-    let status = cmd.status().map_err(|e| format!("run ffmpeg: {e}"))?;
+    let status = cmd.status().map_err(|e| format!("run ffmpeg: {e}"));
+    if input != path {
+        let _ = std::fs::remove_file(&input);
+    }
+    let status = status?;
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("ffmpeg could not decode {}", path.display()));
     }
     std::fs::rename(&tmp, &out).map_err(|e| format!("rename transcode: {e}"))?;
     Ok(out)
+}
+
+fn is_wv(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wv"))
+}
+
+/// Ordinary `.wv` files are passed through. An `.iso.wv` image is copied out
+/// to `cache_wav` with a `.embedded.wv` suffix so ffmpeg sees a plain stream.
+fn wavpack_ffmpeg_input(path: &Path, cache_wav: &Path) -> Result<PathBuf, String> {
+    if !is_wv(path) {
+        return Ok(path.to_path_buf());
+    }
+    let Some((start, len)) = embedded_wavpack_range(path)? else {
+        return Ok(path.to_path_buf());
+    };
+    let extracted = cache_wav.with_extension("embedded.wv");
+    extract_range(path, start, len, &extracted)?;
+    Ok(extracted)
+}
+
+/// `None` when the file already starts with WavPack. Otherwise the byte range
+/// of the stream packed inside an ISO image, including a trailing APEv2 tag.
+fn embedded_wavpack_range(path: &Path) -> Result<Option<(u64, u64)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
+    let mut magic = [0u8; 4];
+    if file_len >= 4 {
+        file.read_exact(&mut magic)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+    }
+    if magic == *b"wvpk" {
+        return Ok(None);
+    }
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    while offset + 32 <= file_len {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek {}: {e}", path.display()))?;
+        let want = ((file_len - offset) as usize).min(buf.len());
+        let got = file
+            .read(&mut buf[..want])
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if got < 32 {
+            break;
+        }
+        let mut search = 0usize;
+        while search + 4 <= got {
+            let Some(rel) = buf[search..got].windows(4).position(|w| w == b"wvpk") else {
+                break;
+            };
+            let at = offset + (search + rel) as u64;
+            if let Some(len) = wavpack_stream_len(&mut file, at, file_len)? {
+                return Ok(Some((at, len)));
+            }
+            search += rel + 1;
+        }
+        if got < buf.len() {
+            break;
+        }
+        // Keep a 3-byte overlap so a header split across chunks is not missed.
+        offset += (got - 3) as u64;
+    }
+    Err(format!(
+        "{} is not a WavPack stream ffmpeg can read",
+        path.display()
+    ))
+}
+
+fn wavpack_stream_len(
+    file: &mut std::fs::File,
+    start: u64,
+    file_len: u64,
+) -> Result<Option<u64>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut header = [0u8; 32];
+    if start + 32 > file_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("seek wavpack: {e}"))?;
+    file.read_exact(&mut header)
+        .map_err(|e| format!("read wavpack: {e}"))?;
+    if !wavpack_header_ok(&header, start, file_len, true) {
+        return Ok(None);
+    }
+    let mut pos = start;
+    let mut blocks = 0u32;
+    // Read ahead so a long album is not one seek per WavPack block.
+    let mut ahead = vec![0u8; 8 * 1024 * 1024];
+    let mut ahead_at = start;
+    let mut ahead_len = 0usize;
+    loop {
+        if pos + 32 > file_len {
+            break;
+        }
+        let rel = pos.saturating_sub(ahead_at) as usize;
+        if ahead_len < 32 || rel + 32 > ahead_len {
+            file.seek(SeekFrom::Start(pos))
+                .map_err(|e| format!("seek wavpack: {e}"))?;
+            ahead_at = pos;
+            ahead_len = file
+                .read(&mut ahead)
+                .map_err(|e| format!("read wavpack: {e}"))?;
+            if ahead_len < 32 {
+                break;
+            }
+        }
+        let rel = (pos - ahead_at) as usize;
+        header.copy_from_slice(&ahead[rel..rel + 32]);
+        if &header[0..4] != b"wvpk" {
+            break;
+        }
+        if !wavpack_header_ok(&header, pos, file_len, false) {
+            return Ok(None);
+        }
+        let block_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as u64 + 8;
+        pos += block_len;
+        blocks += 1;
+    }
+    if blocks == 0 || pos <= start {
+        return Ok(None);
+    }
+    if pos + 32 <= file_len {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("seek wavpack tag: {e}"))?;
+        file.read_exact(&mut header)
+            .map_err(|e| format!("read wavpack tag: {e}"))?;
+        if &header[0..8] == b"APETAGEX" {
+            let size = u32::from_le_bytes(header[12..16].try_into().unwrap()) as u64;
+            let flags = u32::from_le_bytes(header[20..24].try_into().unwrap());
+            let tag_len = if flags & 0x2000_0000 != 0 {
+                32 + size
+            } else {
+                size
+            };
+            if tag_len >= 32 && pos + tag_len <= file_len {
+                pos += tag_len;
+            }
+        }
+    }
+    Ok(Some(pos - start))
+}
+
+fn wavpack_header_ok(header: &[u8; 32], offset: u64, file_len: u64, first: bool) -> bool {
+    if &header[0..4] != b"wvpk" {
+        return false;
+    }
+    let block_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as u64 + 8;
+    if !(32..=16 * 1024 * 1024).contains(&block_len) || offset + block_len > file_len {
+        return false;
+    }
+    let version = u16::from_le_bytes(header[8..10].try_into().unwrap());
+    if !(0x0400..=0x0420).contains(&version) {
+        return false;
+    }
+    if first {
+        let flags = u32::from_le_bytes(header[24..28].try_into().unwrap());
+        let block_samples = u32::from_le_bytes(header[20..24].try_into().unwrap());
+        // First block of a stream. A stray "wvpk" inside the ISO is rejected.
+        if flags & 0x800 == 0 || block_samples == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_range(path: &Path, start: u64, len: u64, dest: &Path) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = dest.with_extension("embedded.part");
+    let mut src = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    src.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("seek {}: {e}", path.display()))?;
+    let mut out =
+        std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    let mut left = len;
+    let mut buf = vec![0u8; 8 * 1024 * 1024];
+    while left > 0 {
+        let want = (left as usize).min(buf.len());
+        let got = src
+            .read(&mut buf[..want])
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if got == 0 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("truncated WavPack stream in {}", path.display()));
+        }
+        out.write_all(&buf[..got])
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        left -= got as u64;
+    }
+    out.flush()
+        .map_err(|e| format!("flush {}: {e}", tmp.display()))?;
+    drop(out);
+    std::fs::rename(&tmp, dest).map_err(|e| format!("rename {}: {e}", dest.display()))?;
+    Ok(())
 }
 
 /// Output container for a playlist conversion.
@@ -516,6 +727,82 @@ mod tests {
         for name in ["a.wma", "b.wv", "c.ape", "d.tta"] {
             assert!(!has_native_decoder(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn iso_wv_range_skips_the_disc_header() {
+        let dir = std::env::temp_dir().join(format!("chifi-iso-wv-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("album.iso.wv");
+        let mut bytes = vec![0u8; 64];
+        bytes.extend_from_slice(b"CD001");
+        bytes.extend_from_slice(&[0u8; 32]);
+        let start = bytes.len() as u64;
+        bytes.extend_from_slice(&fake_wv_block(0x800, 44100));
+        bytes.extend_from_slice(&fake_wv_block(0x1000, 100));
+        // APEv2 header, no items, then the footer. Tag size excludes the header.
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"APETAGEX");
+        tag.extend_from_slice(&2000u32.to_le_bytes());
+        tag.extend_from_slice(&32u32.to_le_bytes());
+        tag.extend_from_slice(&0u32.to_le_bytes());
+        tag.extend_from_slice(&0xA000_0000u32.to_le_bytes());
+        tag.extend_from_slice(&[0u8; 8]);
+        tag.extend_from_slice(b"APETAGEX");
+        tag.extend_from_slice(&2000u32.to_le_bytes());
+        tag.extend_from_slice(&32u32.to_le_bytes());
+        tag.extend_from_slice(&0u32.to_le_bytes());
+        tag.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+        tag.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&tag);
+        bytes.extend_from_slice(b"ISO-TRAILER");
+        std::fs::write(&path, &bytes).unwrap();
+        let range = embedded_wavpack_range(&path).unwrap().expect("embedded");
+        assert_eq!(range, (start, 64 + tag.len() as u64));
+        let plain = dir.join("plain.wv");
+        std::fs::write(&plain, fake_wv_block(0x800, 8)).unwrap();
+        assert_eq!(embedded_wavpack_range(&plain).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs the Nat King Cole .iso.wv on Z:"]
+    fn real_iso_wv_unwraps_to_the_embedded_stream() {
+        let path = Path::new(
+            r"Z:\无损音乐\欧美\Nat King Cole\Nat King Cole - 1962 - The Christmas Song (Audio Fidelity AFZ 225) [2.0] (SACD[PS3] - 24bit-88.2kHz).Iso.wv\Nat King Cole - 1962 - The Christmas Song (Audio Fidelity AFZ 225) [2.0] (SACD[PS3] - 24bit-88.2kHz).Iso.wv",
+        );
+        if !path.is_file() {
+            return;
+        }
+        let (start, len) = embedded_wavpack_range(path)
+            .expect("range")
+            .expect("embedded stream");
+        assert_eq!(start, 239616);
+        assert_eq!(len, 624261692 - 239616);
+        let wav = ensure_playable(path).expect("transcode iso.wv");
+        let decoded = crate::engine::decoder::decode_file(&wav, 8_000).expect("decode wav");
+        assert!(
+            decoded.duration_secs > 1800.0,
+            "duration {}",
+            decoded.duration_secs
+        );
+        let peak = decoded
+            .samples
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        assert!(peak > 0.01, "silent peak {peak}");
+    }
+
+    fn fake_wv_block(flags: u32, samples: u32) -> Vec<u8> {
+        let mut block = vec![0u8; 32];
+        block[0..4].copy_from_slice(b"wvpk");
+        block[4..8].copy_from_slice(&24u32.to_le_bytes());
+        block[8..10].copy_from_slice(&0x0407u16.to_le_bytes());
+        block[20..24].copy_from_slice(&samples.to_le_bytes());
+        block[24..28].copy_from_slice(&flags.to_le_bytes());
+        block
     }
 
     #[test]
