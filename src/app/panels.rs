@@ -1677,15 +1677,16 @@ impl HiFiApp {
     ) {
         let dur = snap.duration_secs.max(0.001);
         let live = snap.live_window_secs > 0.0 && !snap.live_wave.is_empty();
+        let (cue_origin, cue_len) = self.cue_slider(snap.position_secs, snap.duration_secs);
         let left_t = if live {
-            format_time(snap.live_window_start)
+            format_time((snap.live_window_start - cue_origin).max(0.0))
         } else {
-            format_time(snap.position_secs)
+            format_time((snap.position_secs - cue_origin).max(0.0))
         };
         let right_t = if live {
-            format_time(snap.live_window_start + snap.live_window_secs)
+            format_time((snap.live_window_start + snap.live_window_secs - cue_origin).max(0.0))
         } else {
-            format_time(snap.duration_secs)
+            format_time(cue_len)
         };
         let mut fit_sel = false;
         ui.horizontal(|ui| {
@@ -1719,7 +1720,7 @@ impl HiFiApp {
             ((snap.position_secs - snap.live_window_start) / snap.live_window_secs.max(0.001))
                 .clamp(0.0, 1.0) as f32
         } else {
-            (snap.position_secs / dur).clamp(0.0, 1.0) as f32
+            ((snap.position_secs - cue_origin) / cue_len.max(0.001)).clamp(0.0, 1.0) as f32
         };
         let (inset_l, inset_r) = viz_time_insets(ui);
         let mut plot_inset_l = inset_l;

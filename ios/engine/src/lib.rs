@@ -10,6 +10,7 @@ mod output;
 mod player;
 mod smb;
 mod source;
+mod wavpack;
 
 pub use player::{decode_local_preview, Player};
 

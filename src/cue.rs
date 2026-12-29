@@ -468,6 +468,34 @@ FILE "b.wav" WAVE
     }
 
     #[test]
+    #[ignore = "needs the Nat King Cole .iso.wv and its cue on Z:"]
+    fn christmas_song_sidecar_splits_fourteen_tracks() {
+        let audio = Path::new(
+            r"Z:\无损音乐\欧美\Nat King Cole\Nat King Cole - 1962 - The Christmas Song (Audio Fidelity AFZ 225) [2.0] (SACD[PS3] - 24bit-88.2kHz).Iso.wv\Nat King Cole - 1962 - The Christmas Song (Audio Fidelity AFZ 225) [2.0] (SACD[PS3] - 24bit-88.2kHz).Iso.wv",
+        );
+        let cue = find_for_audio(audio).expect("sidecar cue");
+        assert_eq!(
+            cue.file_name().and_then(|n| n.to_str()),
+            Some("Nat King Cole - 1962 - The Christmas Song (Audio Fidelity AFZ 225) [2.0] (SACD[PS3] - 24bit-88.2kHz).Iso.cue")
+        );
+        let sheet = load(&cue).expect("parse cue");
+        assert_eq!(sheet.album, "The Christmas Song");
+        assert_eq!(sheet.tracks.len(), 14);
+        assert_eq!(
+            sheet.tracks[0].title,
+            "The Christmas Song (Merry Christmas To You)"
+        );
+        assert_eq!(sheet.tracks[1].title, "Deck The Halls");
+        assert!((sheet.tracks[1].start_secs - (3.0 * 60.0 + 12.0 + 60.0 / 75.0)).abs() < 0.001);
+        assert_eq!(sheet.tracks[13].title, "Silent Night");
+        assert!(sheet
+            .tracks
+            .iter()
+            .all(|track| m3u::same_path(&track.audio, audio)));
+        assert_eq!(sheet.missing, 0);
+    }
+
+    #[test]
     fn prefers_cue_with_the_same_stem() {
         let dir = scratch_dir("stem");
         let image = dir.join("disc.flac");

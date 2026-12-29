@@ -55,6 +55,7 @@ pub struct ListedTrack {
 }
 
 pub fn list_tracks(source: Box<dyn ReadSeek>) -> Result<Vec<ListedTrack>> {
+    let source = crate::wavpack::unwrap_embedded(source).map_err(|e| anyhow!("wavpack: {e}"))?;
     let tracks = list_audio_tracks_from(source).map_err(|e| anyhow!("list tracks: {e}"))?;
     Ok(tracks
         .into_iter()
@@ -78,6 +79,7 @@ pub fn open_track(source: Box<dyn ReadSeek>, track_id: &str, target_sr: u32) -> 
     let id: TrackId = track_id
         .parse()
         .map_err(|e| anyhow!("track id {track_id}: {e}"))?;
+    let source = crate::wavpack::unwrap_embedded(source).map_err(|e| anyhow!("wavpack: {e}"))?;
     let decoder = open_audio_track_from(source, id, DecoderOptions { gapless: true })
         .map_err(|e| anyhow!("open decoder: {e}"))?;
     let spec = decoder.spec();
@@ -144,10 +146,7 @@ impl OpenTrack {
     pub fn seek_secs(&mut self, secs: f64) -> Result<f64> {
         let secs = secs.max(0.0);
         let frame = (secs * self.source_rate as f64).round() as u64;
-        let reached = self
-            .decoder
-            .seek(frame)
-            .map_err(|e| anyhow!("seek: {e}"))?;
+        let reached = self.decoder.seek(frame).map_err(|e| anyhow!("seek: {e}"))?;
         self.pending.clear();
         self.ended = false;
         if let Some(dsd) = self.dsd.as_mut() {
@@ -376,12 +375,50 @@ impl ResampleState {
 }
 
 /// Read tags from a seekable source. Failures are left to the caller.
-pub fn read_tags<R: Read + Seek>(
+pub fn read_tags<R: Read + Seek + Send + 'static>(
     source: R,
     track_id: &str,
 ) -> Result<karbon_audio::tags::Tags> {
     let id: TrackId = track_id
         .parse()
         .map_err(|e| anyhow!("track id {track_id}: {e}"))?;
+    let source =
+        crate::wavpack::unwrap_embedded(Box::new(source)).map_err(|e| anyhow!("wavpack: {e}"))?;
     karbon_audio::tags::read_track_tags_from(source, id).map_err(|e| anyhow!("tags: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::LocalFile;
+
+    const CHRISTMAS: &str = r"Z:\无损音乐\欧美\Nat King Cole\Nat King Cole - 1962 - The Christmas Song (Audio Fidelity AFZ 225) [2.0] (SACD[PS3] - 24bit-88.2kHz).Iso.wv\Nat King Cole - 1962 - The Christmas Song (Audio Fidelity AFZ 225) [2.0] (SACD[PS3] - 24bit-88.2kHz).Iso.wv";
+
+    #[test]
+    #[ignore = "needs the Nat King Cole .iso.wv on Z:"]
+    fn iso_wv_decodes_and_reads_tags() {
+        let file = LocalFile::open(CHRISTMAS).expect("open iso.wv");
+        let mut track = open_track(Box::new(file), "1", 48_000).expect("open decoder");
+        assert_eq!(track.source_rate, 88_200);
+        assert!(
+            track.duration_secs > 1800.0,
+            "duration {}",
+            track.duration_secs
+        );
+        let tags = read_tags(LocalFile::open(CHRISTMAS).unwrap(), "1").expect("tags");
+        assert_eq!(tags.artist(), Some("Nat King Cole"));
+        assert_eq!(tags.album(), Some("The Christmas Song"));
+
+        let reached = track.seek_secs(30.0).expect("seek");
+        assert!((reached - 30.0).abs() < 0.5, "seek landed at {reached}");
+        let mut peak = 0.0f32;
+        for _ in 0..5 {
+            let pcm = track.pull(48_000).expect("decode after seek");
+            peak = peak.max(pcm.iter().copied().map(f32::abs).fold(0.0f32, f32::max));
+            if peak > 0.01 {
+                break;
+            }
+        }
+        assert!(peak > 0.01, "silent after seek {peak}");
+    }
 }

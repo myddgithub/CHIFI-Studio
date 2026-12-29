@@ -1414,6 +1414,78 @@ pub(super) fn paths_eq(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+/// Lay out panel contents in a detached child so oversized content cannot
+/// grow the panel. egui clips a panel to its fixed size but still reserves the
+/// grown size, which leaves an unpainted strip beside it.
+fn contained_panel_contents<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let bounds = ui.max_rect();
+    let mut content = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("fixed_panel_contents")
+            .max_rect(bounds)
+            .layout(*ui.layout()),
+    );
+    let inner = add_contents(&mut content);
+    ui.expand_to_include_rect(bounds);
+    inner
+}
+
+pub(super) trait FixedPanel {
+    fn show_fixed<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R>;
+}
+
+impl FixedPanel for egui::SidePanel {
+    fn show_fixed<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        self.show(ctx, |ui| contained_panel_contents(ui, add_contents))
+    }
+}
+
+impl FixedPanel for egui::TopBottomPanel {
+    fn show_fixed<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        self.show(ctx, |ui| contained_panel_contents(ui, add_contents))
+    }
+}
+
+/// A selectable label that ends in an ellipsis when it does not fit, and
+/// shows the full text on hover.
+pub(super) fn truncated_selectable_label(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: egui::RichText,
+) -> egui::Response {
+    let full = text.text().to_owned();
+    let padding = ui.spacing().button_padding.x * 2.0;
+    let width = (ui.available_width() - padding).max(0.0);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width,
+        egui::TextStyle::Button,
+    );
+    let elided = galley.elided;
+    let resp = ui.selectable_label(selected, galley);
+    if elided {
+        resp.on_hover_text(full)
+    } else {
+        resp
+    }
+}
+
 /// True when laying out `text` at `size` would exceed `max_w` (playlist cell clip).
 pub(super) fn text_wider_than(ui: &egui::Ui, text: &str, size: f32, max_w: f32) -> bool {
     if max_w <= 1.0 || text.is_empty() {
@@ -1487,7 +1559,7 @@ pub(super) fn write_shifted_instrumental(
 
 #[cfg(test)]
 mod key_badge_tests {
-    use super::key_badge_rect;
+    use super::{key_badge_rect, truncated_selectable_label, FixedPanel};
 
     fn staff() -> egui::Rect {
         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 160.0))
@@ -1511,5 +1583,44 @@ mod key_badge_tests {
         let badge = key_badge_rect(staff(), text, 40.0, 1.8, 380.0);
         assert!(badge.bottom() < 40.0 - 0.9);
         assert!((badge.right() - 397.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn oversized_side_panel_content_leaves_no_gap() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let long = "Nat King Cole - 1962 - The Christmas Song ".repeat(6);
+        let _ = ctx.run(input, |ctx| {
+            let left = egui::SidePanel::left("lib")
+                .exact_width(300.0)
+                .resizable(false)
+                .show_fixed(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let _ = ui.selectable_label(true, long.as_str());
+                    });
+                });
+            assert!((left.response.rect.width() - 300.0).abs() < 0.5);
+            assert!((ctx.available_rect().left() - 300.0).abs() < 0.5);
+
+            let right = egui::SidePanel::right("right")
+                .exact_width(300.0)
+                .resizable(false)
+                .show_fixed(ctx, |ui| {
+                    let chip = ui
+                        .horizontal(|ui| {
+                            truncated_selectable_label(ui, true, egui::RichText::new(&long))
+                        })
+                        .inner;
+                    assert!(chip.rect.right() <= ui.max_rect().right() + 0.5);
+                });
+            assert!((right.response.rect.width() - 300.0).abs() < 0.5);
+            assert!((ctx.available_rect().width() - 300.0).abs() < 0.5);
+        });
     }
 }

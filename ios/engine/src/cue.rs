@@ -93,4 +93,13 @@ mod tests {
         assert!((sheet[1].start_secs - 180.0).abs() < 0.01);
         assert_eq!(sheet[0].end_secs, Some(180.0));
     }
+
+    #[test]
+    fn christmas_song_cue_names_the_iso_wv() {
+        let text = "FILE \"Nat King Cole - 1962 - The Christmas Song (Audio Fidelity AFZ 225) [2.0] (SACD[PS3] - 24bit-88.2kHz).Iso.wv\" WAVE\nTRACK 01 AUDIO\nTITLE \"The Christmas Song (Merry Christmas To You)\"\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nTITLE \"Deck The Halls\"\nINDEX 01 03:12:60\n";
+        let sheet = parse_cue(text);
+        assert_eq!(sheet.len(), 2);
+        assert!(sheet[0].audio.ends_with(".Iso.wv"));
+        assert!((sheet[1].start_secs - (3.0 * 60.0 + 12.0 + 60.0 / 75.0)).abs() < 0.001);
+    }
 }

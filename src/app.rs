@@ -3830,6 +3830,32 @@ impl HiFiApp {
         self.mark_settings();
     }
 
+    /// A numbered CUE lyric is already one song. A container-wide sidecar
+    /// covers the whole image, so only the current track's lines are shown.
+    fn lyrics_for_current_range(
+        &self,
+        doc: lyrics::LyricsDoc,
+        track_relative: bool,
+        duration_secs: f64,
+    ) -> lyrics::LyricsDoc {
+        if track_relative {
+            return doc;
+        }
+        let Some(start) = self
+            .lyrics_query
+            .as_ref()
+            .and_then(|query| query.start_secs)
+        else {
+            return doc;
+        };
+        let end = self
+            .lyrics_query
+            .as_ref()
+            .and_then(|query| query.end_secs)
+            .or_else(|| (duration_secs > 1.0).then_some(duration_secs));
+        lyrics::slice_to_range(&doc, start, end)
+    }
+
     fn poll_lyrics(&mut self, duration_secs: f64) {
         while let Ok(msg) = self.lyrics_rx.try_recv() {
             match msg {
@@ -3898,14 +3924,25 @@ impl HiFiApp {
                         && request_id == self.lyrics_seq
                     {
                         if let Some(doc) = doc {
-                            self.lyrics_status = if doc.source == LyricsSource::Network {
-                                self.tr().t("lyrics_network")
+                            let doc =
+                                self.lyrics_for_current_range(doc, track_relative, duration_secs);
+                            if doc.lines.is_empty() {
+                                if self.lyrics_pick == LyricsPick::Local {
+                                    self.lyrics_need_duration_retry = false;
+                                    self.lyrics_status = self.tr().t("lyrics_local_missing");
+                                } else {
+                                    self.lyrics_need_duration_retry = true;
+                                }
                             } else {
-                                self.tr().t("lyrics_local")
-                            };
-                            self.lyrics = doc;
-                            self.lyrics_track_relative = track_relative;
-                            self.lyrics_need_duration_retry = false;
+                                self.lyrics_status = if doc.source == LyricsSource::Network {
+                                    self.tr().t("lyrics_network")
+                                } else {
+                                    self.tr().t("lyrics_local")
+                                };
+                                self.lyrics = doc;
+                                self.lyrics_track_relative = track_relative;
+                                self.lyrics_need_duration_retry = false;
+                            }
                         } else if self.lyrics_pick == LyricsPick::Local {
                             self.lyrics_need_duration_retry = false;
                             self.lyrics_status = self.tr().t("lyrics_local_missing");
@@ -6357,14 +6394,8 @@ impl HiFiApp {
                     }
                 }
                 // Leaf nodes keep the same toggle-column width (spacer above) so text aligns.
-                // A long folder name is cut off by the panel; hovering shows it whole.
-                let room = ui.available_width();
-                let font_pt = egui::TextStyle::Button.resolve(ui.style()).size;
-                let clipped = text_wider_than(ui, &raw, font_pt, room - 8.0);
-                let mut resp = ui.selectable_label(is_sel, label);
-                if clipped {
-                    resp = resp.on_hover_text(&raw);
-                }
+                // A long folder name ends in an ellipsis; hovering shows it whole.
+                let resp = truncated_selectable_label(ui, is_sel, label);
                 if resp.clicked() {
                     *filter = LibFilter::Folder(node.path.clone());
                     *clicked = Some(node.path.clone());
@@ -6466,14 +6497,14 @@ impl HiFiApp {
                     let stars = "★".repeat(t.rating as usize);
                     let line = format!("{}  {} — {}", stars, t.title, t.display_artist(&unknown));
                     let sel = self.selected == Some(idx);
-                    if ui
-                        .selectable_label(
-                            sel,
-                            egui::RichText::new(line)
-                                .color(theme::TEXT_BRIGHT())
-                                .small(),
-                        )
-                        .clicked()
+                    if truncated_selectable_label(
+                        ui,
+                        sel,
+                        egui::RichText::new(line)
+                            .color(theme::TEXT_BRIGHT())
+                            .small(),
+                    )
+                    .clicked()
                     {
                         play_idx = Some(idx);
                     }
@@ -8047,7 +8078,7 @@ impl HiFiApp {
                         if mac_brand { 8.0 } else { 6.0 },
                     )),
             )
-            .show(ctx, |ui| {
+            .show_fixed(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width() * 0.45, ui.available_height()),
@@ -8138,7 +8169,7 @@ impl HiFiApp {
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER()))
                     .inner_margin(egui::Margin::symmetric(10.0, 4.0)),
             )
-            .show(ctx, |ui| {
+            .show_fixed(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let device = if snap.device_name.is_empty() {
                         "—"
@@ -8215,7 +8246,7 @@ impl HiFiApp {
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER()))
                     .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
             )
-            .show(ctx, |ui| {
+            .show_fixed(ctx, |ui| {
                 let mut title = self
                     .selected
                     .and_then(|i| self.library.tracks.get(i))
@@ -8668,7 +8699,7 @@ impl HiFiApp {
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER()))
                     .inner_margin(egui::Margin::same(8.0)),
             )
-            .show(ctx, |ui| {
+            .show_fixed(ctx, |ui| {
                 self.library_hover = false;
                 let library_font = self
                     .typography
@@ -8725,7 +8756,9 @@ impl HiFiApp {
                         _ => None,
                     };
                     if let Some(name) = playlist_name {
-                        let _ = ui.selectable_label(
+                        // Cue names are file stems and can be far wider than this column.
+                        let _ = truncated_selectable_label(
+                            ui,
                             true,
                             egui::RichText::new(name)
                                 .color(theme::TEXT_BRIGHT())
@@ -8778,7 +8811,7 @@ impl HiFiApp {
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER()))
                     .inner_margin(egui::Margin::same(8.0)),
             )
-            .show(ctx, |ui| {
+            .show_fixed(ctx, |ui| {
                 self.playlist_hover = false;
                 ui.horizontal(|ui| {
                     if ui

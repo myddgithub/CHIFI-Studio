@@ -511,6 +511,34 @@ fn parse_lrc_time(tag: &str) -> Option<f64> {
     Some(minutes * 60.0 + seconds)
 }
 
+/// Keep the lines of a container-wide lyric file that belong to one CUE track.
+///
+/// Timestamps stay on the image timeline. A synced line is kept when it starts
+/// inside `[start, end)`. An unsynced file has no times to split on, so later
+/// tracks get no lines and can look the song up on its own.
+pub fn slice_to_range(doc: &LyricsDoc, start: f64, end: Option<f64>) -> LyricsDoc {
+    if !doc.synced {
+        if start > 0.5 {
+            return LyricsDoc {
+                lines: Vec::new(),
+                ..doc.clone()
+            };
+        }
+        return doc.clone();
+    }
+    let end = end.filter(|end| end.is_finite() && *end > start);
+    let lines = doc
+        .lines
+        .iter()
+        .filter(|line| line.time + 0.02 >= start && end.is_none_or(|end| line.time < end - 0.02))
+        .cloned()
+        .collect();
+    LyricsDoc {
+        lines,
+        ..doc.clone()
+    }
+}
+
 pub fn load_local_info(audio_path: &Path, sidecar_stem: Option<&str>) -> Option<(LyricsDoc, bool)> {
     let (path, track_relative) = find_local_lrc_info(audio_path, sidecar_stem)?;
     let text = fs::read_to_string(&path).ok()?;
@@ -2219,6 +2247,26 @@ FILE "disc.flac" WAVE
         let doc = parse_lrc("[00:00.00]\u{feff}[id:$00000000]\n[00:21.89]好花不常开\n");
         assert_eq!(doc.lines.len(), 1);
         assert_eq!(doc.lines[0].text, "好花不常开");
+    }
+
+    #[test]
+    fn container_lyrics_keep_only_the_current_cue_track() {
+        let doc = parse_lrc(
+            "[00:13.15]Chestnuts roasting on an open fire\n[01:14.38]He's loaded lots of toys\n[03:20.00]Deck the halls\n[04:30.00]O come all ye faithful\n",
+        );
+        let first = slice_to_range(&doc, 0.0, Some(3.0 * 60.0 + 12.0 + 60.0 / 75.0));
+        assert_eq!(first.lines.len(), 2);
+        assert_eq!(first.lines[0].text, "Chestnuts roasting on an open fire");
+        let second = slice_to_range(
+            &doc,
+            3.0 * 60.0 + 12.0 + 60.0 / 75.0,
+            Some(4.0 * 60.0 + 21.0 + 28.0 / 75.0),
+        );
+        assert_eq!(second.lines.len(), 1);
+        assert_eq!(second.lines[0].text, "Deck the halls");
+        assert!((second.lines[0].time - (3.0 * 60.0 + 20.0)).abs() < 0.001);
+        let later = slice_to_range(&doc, 6.0 * 60.0 + 49.0, Some(9.0 * 60.0 + 49.0));
+        assert!(later.lines.is_empty());
     }
 
     #[test]
