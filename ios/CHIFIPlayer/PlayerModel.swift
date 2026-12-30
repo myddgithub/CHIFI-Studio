@@ -162,7 +162,12 @@ final class PlayerModel: ObservableObject {
             errorText = "通话或系统占用音频时无法开始播放"
             return
         }
-        pendingPlay.select(index)
+        if tracks.indices.contains(index) {
+            let track = tracks[index]
+            pendingPlay.select(index: index, path: track.path, trackId: track.trackId)
+        } else {
+            pendingPlay.clear()
+        }
         let load = beginTrackLoad()
         errorText = ""
         engineQueue.async {
@@ -219,15 +224,14 @@ final class PlayerModel: ObservableObject {
             // The play button still shows Play while a start is loading.
             // A second tap must not cancel that start. Pause is a separate command.
             return
+        } else if pendingPlay.isPending {
+            // A library start that never opened stays pending across a failed
+            // reopen, an unplug, or an interruption. Play retries that track.
+            retryPendingLibraryStart()
         } else if gate.phase == .starting {
             // A failed reopen leaves the gate starting after the load ends.
-            // Retry the selected library track when that start never opened.
-            if let index = pendingPlay.index {
-                play(index)
-            } else {
-                _ = gate.userStartedPlay()
-                finishPendingPlayback()
-            }
+            _ = gate.userStartedPlay()
+            finishPendingPlayback()
         } else if status.title.isEmpty {
             if !tracks.isEmpty { play(0) }
         } else {
@@ -390,6 +394,10 @@ final class PlayerModel: ObservableObject {
     }
 
     private func resumePlayback() {
+        if pendingPlay.isPending {
+            retryPendingLibraryStart()
+            return
+        }
         guard gate.userStartedPlay() else {
             errorText = "通话或系统占用音频时无法开始播放"
             return
@@ -400,10 +408,22 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    /// Reopen the library track that never started. The stored index is only
+    /// used when that slot still holds the same track.
+    private func retryPendingLibraryStart() {
+        guard let index = pendingPlay.resolvedIndex(in: tracks) else {
+            pendingPlay.clear()
+            errorText = "这首曲目已不在当前曲库"
+            return
+        }
+        play(index)
+    }
+
     /// Reopen output if needed, resume the decoder, and only then mark the
     /// gate playing. A failed reopen leaves `.starting` so recovery can finish.
+    /// A pending library start must not resume the previously loaded track.
     private func finishPendingPlayback() {
-        guard gate.wantsPlayback else { return }
+        guard gate.wantsPlayback, !pendingPlay.isPending else { return }
         let opened = audio.isRunning || reopenOutput()
         guard gate.allowsDecoderResume(outputOpened: opened && audio.isRunning) else { return }
         let epoch = commandEpoch.current()
@@ -420,6 +440,7 @@ final class PlayerModel: ObservableObject {
                 guard self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning else { return }
                 self.gate.markPlaying()
                 self.status.playing = true
+                self.pendingPlay.clear()
             }
         }
     }
@@ -469,7 +490,7 @@ final class PlayerModel: ObservableObject {
                     }
                     // A load or skip owns the decoder until the new track is
                     // open. Recovery must not resume the track that is still loaded.
-                    if self.gate.wantsPlayback, !self.trackLoad.inFlight, self.pendingPlay.index == nil {
+                    if self.gate.wantsPlayback, !self.trackLoad.inFlight, !self.pendingPlay.isPending {
                         if rateChanged || self.gate.phase != .playing || !self.audio.isRunning {
                             self.finishPendingPlayback()
                         }
@@ -564,7 +585,11 @@ final class PlayerModel: ObservableObject {
             let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
             let shouldResume = optionsValue.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
             if gate.interruptionEnded(shouldResume: shouldResume) {
-                finishPendingPlayback()
+                if pendingPlay.isPending {
+                    retryPendingLibraryStart()
+                } else {
+                    finishPendingPlayback()
+                }
             } else {
                 status.playing = false
                 enqueuePause()

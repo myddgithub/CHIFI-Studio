@@ -246,16 +246,47 @@ final class TrackLoadLockTests: XCTestCase {
 }
 
 final class PendingTrackStartTests: XCTestCase {
-    func testFailedLibraryPlayKeepsSelectedIndexForRetry() {
+    func testFailedLibraryPlayKeepsSelectedTrackForRetry() {
         var pending = PendingTrackStart()
-        pending.select(4)
-        XCTAssertEqual(pending.index, 4)
+        pending.select(index: 4, path: "Album/b.flac", trackId: "1")
+        XCTAssertTrue(pending.isPending)
+        XCTAssertEqual(pending.resolvedIndex(in: library(["Album/a.flac", "Album/b.flac", "Album/c.flac", "Album/d.flac", "Album/b.flac"])), 4)
     }
 
-    func testSuccessfulPlayOrSkipClearsPendingIndex() {
+    func testRetryFollowsTheTrackAfterTheLibraryIsReplaced() {
         var pending = PendingTrackStart()
-        pending.select(2)
+        pending.select(index: 1, path: "Album/b.flac", trackId: "1")
+        let rescanned = library(["Other/x.flac", "Other/y.flac", "Album/b.flac"])
+        XCTAssertEqual(pending.resolvedIndex(in: rescanned), 2)
+        XCTAssertNotEqual(rescanned[1].path, "Album/b.flac")
+    }
+
+    func testMissingTrackDoesNotReuseTheOldIndex() {
+        var pending = PendingTrackStart()
+        pending.select(index: 1, path: "Album/b.flac", trackId: "1")
+        XCTAssertNil(pending.resolvedIndex(in: library(["Other/x.flac", "Other/y.flac"])))
+    }
+
+    func testSuccessfulPlayOrSkipClearsPendingTrack() {
+        var pending = PendingTrackStart()
+        pending.select(index: 2, path: "Album/c.flac", trackId: "1")
         pending.clear()
-        XCTAssertNil(pending.index)
+        XCTAssertFalse(pending.isPending)
+        XCTAssertNil(pending.resolvedIndex(in: library(["Album/c.flac"])))
+    }
+
+    private func library(_ paths: [String]) -> [LibraryTrack] {
+        paths.map {
+            LibraryTrack(
+                path: $0,
+                trackId: "1",
+                title: $0,
+                artist: "",
+                album: "",
+                durationSecs: 0,
+                cueStart: nil,
+                cueEnd: nil
+            )
+        }
     }
 }

@@ -252,16 +252,36 @@ struct TrackLoadLock: Equatable {
     }
 }
 
-/// Library index of a play that has not opened yet. A retry must reopen that
-/// index, not resume whatever track the decoder still holds.
+/// Library track of a play that has not opened yet. A retry must reopen that
+/// track, not resume whatever the decoder still holds, and not trust a library
+/// index after a later scan.
 struct PendingTrackStart: Equatable {
     private(set) var index: Int?
+    private(set) var path: String?
+    private(set) var trackId: String?
 
-    mutating func select(_ index: Int) {
+    var isPending: Bool { path != nil && trackId != nil }
+
+    mutating func select(index: Int, path: String, trackId: String) {
         self.index = index
+        self.path = path
+        self.trackId = trackId
     }
 
     mutating func clear() {
         index = nil
+        path = nil
+        trackId = nil
+    }
+
+    /// Index of the selected track in the current library. A reused index is
+    /// ignored when that slot now holds a different track.
+    func resolvedIndex(in tracks: [LibraryTrack]) -> Int? {
+        guard let path, let trackId else { return nil }
+        if let index, tracks.indices.contains(index),
+           tracks[index].path == path, tracks[index].trackId == trackId {
+            return index
+        }
+        return tracks.firstIndex { $0.path == path && $0.trackId == trackId }
     }
 }
