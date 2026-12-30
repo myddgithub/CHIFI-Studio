@@ -544,6 +544,7 @@ final class PlayerModel: ObservableObject {
         status.durationSecs = 8
         status.positionSecs = 0.9
         status.sourceRate = 96_000
+        status.pcmRate = 96_000
         status.outputRate = 48_000
     }
     #endif

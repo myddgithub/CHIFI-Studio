@@ -38,10 +38,8 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
                     metadata = true;
                 }
             }
-            if times.is_empty() {
-                if metadata {
-                    continue;
-                }
+            if times.is_empty() && metadata && rest.trim().is_empty() {
+                continue;
             }
         }
         if !times.is_empty() {
@@ -164,10 +162,15 @@ fn split_enhanced_words(body: &str, fallback_line_time: f64) -> (String, Vec<Lyr
             }
             i += 1;
         }
-        let piece = body[start..i].trim();
+        let raw_piece = &body[start..i];
+        let piece = raw_piece.trim();
         if !piece.is_empty() {
-            if needs_space_between(&clean, piece) {
-                clean.push(' ');
+            let source_space = raw_piece.chars().next().is_some_and(char::is_whitespace)
+                || clean.chars().last().is_some_and(char::is_whitespace);
+            if !clean.is_empty() && (source_space || needs_space_between(&clean, piece)) {
+                if !clean.ends_with(|c: char| c.is_whitespace()) {
+                    clean.push(' ');
+                }
                 if let Some(prev) = words.last_mut() {
                     if !prev.text.ends_with(|c: char| c.is_whitespace()) {
                         prev.text.push(' ');
@@ -175,9 +178,14 @@ fn split_enhanced_words(body: &str, fallback_line_time: f64) -> (String, Vec<Lyr
                 }
             }
             clean.push_str(piece);
+            let mut word_text = piece.to_string();
+            if raw_piece.chars().last().is_some_and(char::is_whitespace) {
+                word_text.push(' ');
+                clean.push(' ');
+            }
             words.push(LyricWord {
                 time: current_time,
-                text: piece.to_string(),
+                text: word_text,
             });
         }
     }
@@ -290,6 +298,22 @@ mod tests {
     fn keeps_spaces_when_source_already_has_them() {
         let lines = parse_lrc("[00:02.00]<00:02.00>Hello <00:02.50>World\n");
         assert_eq!(lines[0].text, "Hello World");
+        assert_eq!(lines[0].words.len(), 2);
+    }
+
+    #[test]
+    fn keeps_spaces_beside_punctuation_and_cjk() {
+        let punct = parse_lrc("[00:02.00]<00:02.00>Hello, <00:02.50>world!\n");
+        assert_eq!(punct[0].text, "Hello, world!");
+        let cjk = parse_lrc("[00:03.00]<00:03.00>你好 <00:03.40>世界\n");
+        assert_eq!(cjk[0].text, "你好 世界");
+    }
+
+    #[test]
+    fn metadata_prefix_keeps_enhanced_body() {
+        let lines = parse_lrc("[ar:某人]<00:01.00>你<00:01.40>好\n");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "你好");
         assert_eq!(lines[0].words.len(), 2);
     }
 
