@@ -1,6 +1,8 @@
 //! Audio output via cpal (shared mode). On Windows, exclusive mode is available through `wasapi`.
 
-use anyhow::{anyhow, Context, Result};
+#[cfg(not(target_os = "macos"))]
+use anyhow::Context;
+use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use parking_lot::Mutex;
@@ -178,7 +180,39 @@ impl OutputDevice {
         };
         #[cfg(not(target_os = "macos"))]
         let _ = hog;
-        let default = device.default_output_config().context("output config")?;
+        let default = {
+            #[cfg(target_os = "macos")]
+            {
+                match device.default_output_config() {
+                    Ok(config) => config,
+                    Err(err) => {
+                        // Some USB-C DACs reject cpal's format query although
+                        // cpal can still build a stream for them. Synthesize
+                        // the default config from the HAL's nominal rate and
+                        // output channel count.
+                        let rate =
+                            super::coreaudio_hal::nominal_rate_for_name(&name).unwrap_or(48_000);
+                        let channels = super::coreaudio_hal::output_channels_for_name(&name)
+                            .unwrap_or(2)
+                            .clamp(1, u16::MAX as u32)
+                            as u16;
+                        eprintln!(
+                            "Core Audio default format unavailable for {name} ({err}); using {rate} Hz / {channels} ch F32"
+                        );
+                        cpal::SupportedStreamConfig::new(
+                            channels,
+                            cpal::SampleRate(rate),
+                            cpal::SupportedBufferSize::Unknown,
+                            SampleFormat::F32,
+                        )
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                device.default_output_config().context("output config")?
+            }
+        };
         let (config, sample_rate) = pick_stream_config(&device, &default, requested_rate);
         #[cfg(target_os = "macos")]
         let mut build_default = default.clone();
@@ -421,16 +455,36 @@ fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Devi
     let attempts = if want_set { 6 } else { 1 };
     let mut fallback = None;
     for attempt in 0..attempts {
-        let mut named: Vec<(String, cpal::Device)> = host
-            .output_devices()
-            .map(|devs| {
-                devs.filter_map(|d| {
-                    let name = d.name().ok()?;
-                    Some((name, d))
-                })
-                .collect()
-            })
-            .unwrap_or_default();
+        let mut named: Vec<(String, cpal::Device)> = {
+            #[cfg(target_os = "macos")]
+            {
+                host.devices()
+                    .map(|devs| {
+                        devs.filter_map(|d| {
+                            let name = d.name().ok()?;
+                            if cpal_device_has_output(&d, &name) {
+                                Some((name, d))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                host.output_devices()
+                    .map(|devs| {
+                        devs.filter_map(|d| {
+                            let name = d.name().ok()?;
+                            Some((name, d))
+                        })
+                        .collect()
+                    })
+                    .unwrap_or_default()
+            }
+        };
         let names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
         if let Some(want) = resolve_output_name(&names, preferred) {
             if let Some(idx) = named.iter().position(|(n, _)| n == &want) {
@@ -452,6 +506,18 @@ fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Devi
         }
     }
     fallback
+}
+
+#[cfg(target_os = "macos")]
+fn cpal_device_has_output(device: &cpal::Device, name: &str) -> bool {
+    match device.supported_output_configs() {
+        Ok(mut configs) => configs.next().is_some(),
+        // Some USB-C DACs reject cpal's format query with
+        // "Invalid property value" although the HAL reports output channels
+        // and cpal can open a stream for them. The input endpoint with the
+        // same name returns Ok(empty) and stays filtered out.
+        Err(_) => super::coreaudio_hal::output_device_id_named(name).is_some(),
+    }
 }
 
 /// Windows device enumerator names for a Bluetooth audio endpoint.
@@ -657,6 +723,17 @@ pub fn list_output_devices() -> Vec<String> {
     #[cfg(windows)]
     {
         for name in super::wasapi::active_render_names() {
+            if !names.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
+                names.push(name);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // cpal's HostTrait::output_devices drops a device when
+        // supported_output_configs fails. Add every HAL device that has
+        // output channels so USB-C DACs remain selectable.
+        for name in super::coreaudio_hal::output_device_names() {
             if !names.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
                 names.push(name);
             }

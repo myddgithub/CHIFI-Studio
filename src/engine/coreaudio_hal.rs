@@ -12,10 +12,11 @@ use core_foundation_sys::string::{
 use coreaudio_sys::{
     kAudioDevicePropertyAvailableNominalSampleRates, kAudioDevicePropertyDeviceNameCFString,
     kAudioDevicePropertyHogMode, kAudioDevicePropertyNominalSampleRate,
-    kAudioDevicePropertyScopeOutput, kAudioHardwarePropertyDevices,
-    kAudioObjectPropertyElementMaster, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
-    pid_t, AudioDeviceID, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
-    AudioObjectID, AudioObjectPropertyAddress, AudioObjectSetPropertyData, AudioValueRange,
+    kAudioDevicePropertyScopeOutput, kAudioDevicePropertyStreamConfiguration,
+    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMaster,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, pid_t, AudioBufferList,
+    AudioDeviceID, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
+    AudioObjectPropertyAddress, AudioObjectSetPropertyData, AudioValueRange,
 };
 use std::mem;
 use std::os::raw::c_char;
@@ -142,6 +143,71 @@ pub fn device_id_named(want: &str) -> Option<AudioDeviceID> {
     })
 }
 
+/// Output channels of one device, from kAudioDevicePropertyStreamConfiguration.
+fn output_channels(id: AudioDeviceID) -> u32 {
+    let addr = address(
+        kAudioDevicePropertyStreamConfiguration,
+        kAudioDevicePropertyScopeOutput,
+    );
+    let mut size = 0u32;
+    let status = unsafe { AudioObjectGetPropertyDataSize(id, &addr, 0, null(), &mut size) };
+    if status != 0 || size == 0 {
+        return 0;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let status = unsafe {
+        AudioObjectGetPropertyData(id, &addr, 0, null(), &mut size, buf.as_mut_ptr() as *mut _)
+    };
+    if status != 0 {
+        return 0;
+    }
+    unsafe {
+        let list = buf.as_ptr() as *const AudioBufferList;
+        let count = (*list).mNumberBuffers as usize;
+        if count == 0 {
+            return 0;
+        }
+        let buffers = std::slice::from_raw_parts((*list).mBuffers.as_ptr(), count);
+        buffers.iter().map(|b| b.mNumberChannels).sum()
+    }
+}
+
+/// Output-capable HAL id matching `want`, ignoring ASCII case. USB DACs can
+/// expose a second endpoint with the same name for input; only the one with
+/// output channels is returned.
+pub fn output_device_id_named(want: &str) -> Option<AudioDeviceID> {
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let ids = device_ids().ok()?;
+    ids.into_iter().find(|id| {
+        output_channels(*id) > 0
+            && device_name(*id)
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(want))
+    })
+}
+
+/// Names of all CoreAudio devices that have at least one output channel.
+pub fn output_device_names() -> Vec<String> {
+    let Ok(ids) = device_ids() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = ids
+        .into_iter()
+        .filter(|id| output_channels(*id) > 0)
+        .filter_map(device_name)
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup();
+    names
+}
+
+pub fn output_channels_for_name(name: &str) -> Option<u32> {
+    output_device_id_named(name).map(output_channels)
+}
+
 fn nominal_rate_ranges(id: AudioDeviceID) -> Vec<(f64, f64)> {
     let addr = address(
         kAudioDevicePropertyAvailableNominalSampleRates,
@@ -184,7 +250,7 @@ pub fn nominal_rates(id: AudioDeviceID) -> Vec<u32> {
 
 /// Current nominal rate of the named output device.
 pub fn nominal_rate_for_name(name: &str) -> Option<u32> {
-    let id = device_id_named(name)?;
+    let id = output_device_id_named(name)?;
     let rate: f64 = get_pod(
         id,
         kAudioDevicePropertyNominalSampleRate,
@@ -203,7 +269,7 @@ pub fn nominal_rate_for_name(name: &str) -> Option<u32> {
 /// and maximum differ, so this path is used before handing the device to cpal.
 /// Returning `Ok(false)` means the device is missing or does not list the rate.
 pub fn set_nominal_rate_for_name(name: &str, rate: u32) -> Result<bool> {
-    let Some(id) = device_id_named(name) else {
+    let Some(id) = output_device_id_named(name) else {
         return Ok(false);
     };
     let target = rate as f64;
@@ -241,7 +307,9 @@ pub fn set_nominal_rate_for_name(name: &str, rate: u32) -> Result<bool> {
 }
 
 pub fn supported_rates_for_name(name: &str) -> Vec<u32> {
-    device_id_named(name).map(nominal_rates).unwrap_or_default()
+    output_device_id_named(name)
+        .map(nominal_rates)
+        .unwrap_or_default()
 }
 
 /// Owns hog mode on one device. Dropping it releases the device when this
@@ -253,7 +321,7 @@ pub struct HogGuard {
 impl HogGuard {
     /// Take exclusive access. `Ok(None)` means the device refused hog mode.
     pub fn acquire_named(name: &str) -> Result<Option<Self>> {
-        let Some(id) = device_id_named(name) else {
+        let Some(id) = output_device_id_named(name) else {
             return Ok(None);
         };
         Self::acquire(id)
