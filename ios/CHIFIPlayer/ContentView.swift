@@ -213,7 +213,7 @@ struct SettingsView: View {
                     }
                     .onChange(of: model.dacFixedRate) { _, _ in model.applyDacSettings() }
                 }
-                Text("最高可请求 192 kHz。跟随源采样率时，不超过上限和 192 kHz；超过上限的曲目会降到上限再播放。iOS 仍可能打开转接头实际支持的邻近速率，界面以实际输出为准。这一版不能独占输出，也不能绕过系统混音。插上或拔掉转接头后会重新打开输出。")
+                Text("最高可请求 192 kHz。跟随源采样率时，不超过上限和 192 kHz；超过上限的曲目会降到上限再播放。iOS 仍可能打开转接头实际支持的邻近速率，界面以实际输出为准。这一版不能独占输出，也不能绕过系统混音。插上转接头后会重新打开输出。拔掉耳机或转接头时会暂停，避免声音改从手机喇叭播出。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

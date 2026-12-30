@@ -52,6 +52,8 @@ final class PlayerModel: ObservableObject {
     private var userPaused = false
     private var interrupted = false
     private var resumeAfterInterruption = false
+    /// Interruption ended without `shouldResume`. Stay stopped until the user plays.
+    private var holdAfterInterruption = false
     private var routePaused = false
     private var outputRetries = 0
     private let maxOutputRetries = 3
@@ -153,6 +155,7 @@ final class PlayerModel: ObservableObject {
         errorText = ""
         userPaused = false
         routePaused = false
+        holdAfterInterruption = false
         outputRetries = 0
         engineQueue.async {
             let prepared = Engine.prepare(index)
@@ -194,8 +197,10 @@ final class PlayerModel: ObservableObject {
         engineQueue.async {
             _ = Engine.next()
             let lyricJSON = Engine.lyrics()
+            let statusJSON = Engine.status()
             Task { @MainActor in
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
+                self.adoptTrackRate(from: statusJSON)
                 self.refresh()
             }
         }
@@ -205,10 +210,22 @@ final class PlayerModel: ObservableObject {
         engineQueue.async {
             _ = Engine.previous()
             let lyricJSON = Engine.lyrics()
+            let statusJSON = Engine.status()
             Task { @MainActor in
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
+                self.adoptTrackRate(from: statusJSON)
                 self.refresh()
             }
+        }
+    }
+
+    /// Take the new track's PCM rate before the next recovery or route change.
+    private func adoptTrackRate(from statusJSON: String) {
+        guard let decoded: PlayerStatus = Engine.decodeList(statusJSON), decoded.pcmRate > 0 else { return }
+        guard decoded.pcmRate != intendedPcmRate else { return }
+        intendedPcmRate = decoded.pcmRate
+        if canAutoRecover || audio.isRunning {
+            reopenOutput()
         }
     }
 
@@ -256,7 +273,7 @@ final class PlayerModel: ObservableObject {
     /// with a stopped engine, or after headphones were unplugged.
     func reopenOutput() {
         guard !interrupted else { return }
-        if (userPaused || routePaused) && !audio.isRunning && !busy {
+        if (userPaused || routePaused || holdAfterInterruption) && !audio.isRunning && !busy {
             return
         }
         guard !applyingRoute else { return }
@@ -293,7 +310,8 @@ final class PlayerModel: ObservableObject {
     }
 
     private var canAutoRecover: Bool {
-        !interrupted && !userPaused && !routePaused && outputRetries < maxOutputRetries
+        !interrupted && !userPaused && !routePaused && !holdAfterInterruption
+            && outputRetries < maxOutputRetries
     }
 
     private func pausePlayback(userInitiated: Bool) {
@@ -306,6 +324,7 @@ final class PlayerModel: ObservableObject {
     private func resumePlayback() {
         userPaused = false
         routePaused = false
+        holdAfterInterruption = false
         outputRetries = 0
         if !audio.isRunning {
             reopenOutput()
@@ -429,9 +448,14 @@ final class PlayerModel: ObservableObject {
             let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
             let shouldResume = optionsValue.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
             if shouldResume && resumeAfterInterruption && !userPaused && !routePaused {
+                holdAfterInterruption = false
                 outputRetries = 0
                 reopenOutput()
                 engineQueue.async { chifi_resume() }
+            } else if resumeAfterInterruption {
+                // Stay paused until the user plays. Refresh must not reopen
+                // the engine onto the speaker after a call or alarm.
+                holdAfterInterruption = true
             }
             resumeAfterInterruption = false
         @unknown default:
