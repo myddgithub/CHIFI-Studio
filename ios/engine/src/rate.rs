@@ -144,4 +144,10 @@ mod tests {
         assert_eq!(usb_follow(0, 192_000), 48_000);
         assert_eq!(usb_follow(0, 44_100), 44_100);
     }
+
+    #[test]
+    fn dsd_follow_uses_converted_pcm_rate() {
+        // DSD64 is converted to 88.2 kHz PCM before playback.
+        assert_eq!(usb_follow(88_200, 192_000), 88_200);
+    }
 }

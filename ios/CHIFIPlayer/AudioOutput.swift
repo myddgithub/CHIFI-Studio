@@ -43,18 +43,29 @@ final class AudioOutput {
         )
     }
 
+    var isRunning: Bool {
+        #if targetEnvironment(simulator)
+        silentTimer != nil
+        #else
+        engine.isRunning
+        #endif
+    }
+
     /// Ask iOS for `requestedRate` on a USB DAC, then start at the rate the
     /// session actually opened. Speaker and Bluetooth ignore the request.
-    @discardableResult
-    func apply(requestedRate: Double, usbAudio: Bool) -> Double {
+    /// `started` is false when the engine could not be opened after a retry.
+    func apply(requestedRate: Double, usbAudio: Bool) -> (rate: Double, started: Bool) {
         let session = AVAudioSession.sharedInstance()
         if usbAudio, requestedRate > 0 {
             try? session.setPreferredSampleRate(requestedRate)
         }
         try? session.setActive(true)
         let actual = session.sampleRate > 0 ? session.sampleRate : (requestedRate > 0 ? requestedRate : 48_000)
-        _ = start(sampleRate: actual)
-        return actual
+        var started = start(sampleRate: actual)
+        if !started {
+            started = start(sampleRate: actual)
+        }
+        return (actual, started)
     }
 
     func start(sampleRate: Double) -> Bool {

@@ -43,6 +43,7 @@ struct PlayerStatus: Codable {
     var durationSecs: Double
     var outputRate: UInt32
     var sourceRate: UInt32
+    var pcmRate: UInt32
     var message: String
     var lyric: String
 
@@ -52,11 +53,63 @@ struct PlayerStatus: Codable {
         case durationSecs = "duration_secs"
         case outputRate = "output_rate"
         case sourceRate = "source_rate"
+        case pcmRate = "pcm_rate"
+    }
+
+    init(
+        playing: Bool, title: String, artist: String, album: String, path: String,
+        positionSecs: Double, durationSecs: Double, outputRate: UInt32, sourceRate: UInt32,
+        pcmRate: UInt32, message: String, lyric: String
+    ) {
+        self.playing = playing
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.path = path
+        self.positionSecs = positionSecs
+        self.durationSecs = durationSecs
+        self.outputRate = outputRate
+        self.sourceRate = sourceRate
+        self.pcmRate = pcmRate
+        self.message = message
+        self.lyric = lyric
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        playing = try container.decode(Bool.self, forKey: .playing)
+        title = try container.decode(String.self, forKey: .title)
+        artist = try container.decode(String.self, forKey: .artist)
+        album = try container.decode(String.self, forKey: .album)
+        path = try container.decode(String.self, forKey: .path)
+        positionSecs = try container.decode(Double.self, forKey: .positionSecs)
+        durationSecs = try container.decode(Double.self, forKey: .durationSecs)
+        outputRate = try container.decode(UInt32.self, forKey: .outputRate)
+        sourceRate = try container.decode(UInt32.self, forKey: .sourceRate)
+        pcmRate = try container.decodeIfPresent(UInt32.self, forKey: .pcmRate) ?? 0
+        message = try container.decode(String.self, forKey: .message)
+        lyric = try container.decode(String.self, forKey: .lyric)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(playing, forKey: .playing)
+        try container.encode(title, forKey: .title)
+        try container.encode(artist, forKey: .artist)
+        try container.encode(album, forKey: .album)
+        try container.encode(path, forKey: .path)
+        try container.encode(positionSecs, forKey: .positionSecs)
+        try container.encode(durationSecs, forKey: .durationSecs)
+        try container.encode(outputRate, forKey: .outputRate)
+        try container.encode(sourceRate, forKey: .sourceRate)
+        try container.encode(pcmRate, forKey: .pcmRate)
+        try container.encode(message, forKey: .message)
+        try container.encode(lyric, forKey: .lyric)
     }
 
     static let empty = PlayerStatus(
         playing: false, title: "", artist: "", album: "", path: "",
-        positionSecs: 0, durationSecs: 0, outputRate: 0, sourceRate: 0,
+        positionSecs: 0, durationSecs: 0, outputRate: 0, sourceRate: 0, pcmRate: 0,
         message: "", lyric: ""
     )
 }

@@ -46,8 +46,9 @@ final class PlayerModel: ObservableObject {
     private var timer: Timer?
     private var refreshing = false
     private var applyingRoute = false
-    private var lastAppliedSourceRate: UInt32 = 0
+    private var lastAppliedPcmRate: UInt32 = 0
     private var routeObserver: NSObjectProtocol?
+    private var configObserver: NSObjectProtocol?
 
     init() {
         configureSession()
@@ -71,6 +72,9 @@ final class PlayerModel: ObservableObject {
     deinit {
         if let routeObserver {
             NotificationCenter.default.removeObserver(routeObserver)
+        }
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
         }
     }
 
@@ -141,6 +145,10 @@ final class PlayerModel: ObservableObject {
             Task { @MainActor in
                 let pcm = (Engine.decodeList(prepared) as PrepareInfo?)?.pcmRate ?? 0
                 self.applyOutputRoute(sourcePcm: pcm)
+                guard self.audio.isRunning else {
+                    self.busy = false
+                    return
+                }
                 self.engineQueue.async {
                     let result = Engine.play(index)
                     let lyricJSON = Engine.lyrics()
@@ -222,7 +230,7 @@ final class PlayerModel: ObservableObject {
             dacFixedRate = dacMaxRate
         }
         saveDacSettings()
-        applyOutputRoute(sourcePcm: status.sourceRate)
+        applyOutputRoute(sourcePcm: currentPcmRate)
         let follow = followRate
         engineQueue.async { chifi_set_follow_source_rate(follow) }
     }
@@ -244,14 +252,28 @@ final class PlayerModel: ObservableObject {
             dacMaxRate
         )
         requestedRate = requested
-        let actual = audio.apply(requestedRate: Double(requested), usbAudio: usbAudioConnected)
-        sessionRate = UInt32(actual.rounded())
-        lastAppliedSourceRate = sourcePcm
+        let applied = audio.apply(requestedRate: Double(requested), usbAudio: usbAudioConnected)
+        sessionRate = UInt32(applied.rate.rounded())
+        guard applied.started else {
+            errorText = "无法重新打开音频输出"
+            lastAppliedPcmRate = 0
+            return
+        }
+        if errorText == "无法重新打开音频输出" {
+            errorText = ""
+        }
+        lastAppliedPcmRate = sourcePcm
         let actualHz = sessionRate
         engineQueue.async {
-            _ = chifi_ensure_output(actualHz)
             _ = chifi_set_output_rate(actualHz)
         }
+    }
+
+    private var currentPcmRate: UInt32 {
+        if status.pcmRate > 0 {
+            return status.pcmRate
+        }
+        return 0
     }
 
     private func refresh() {
@@ -264,13 +286,13 @@ final class PlayerModel: ObservableObject {
                 self.refreshing = false
                 if let decoded: PlayerStatus = Engine.decodeList(statusJSON) {
                     let titleChanged = decoded.title != self.status.title || decoded.path != self.status.path
-                    let sourceChanged = decoded.sourceRate != self.lastAppliedSourceRate && decoded.sourceRate > 0
+                    let pcmChanged = decoded.pcmRate != self.lastAppliedPcmRate && decoded.pcmRate > 0
                     self.status = decoded
                     if titleChanged {
                         self.reloadLyrics()
                     }
-                    if sourceChanged {
-                        self.applyOutputRoute(sourcePcm: decoded.sourceRate)
+                    if pcmChanged || !self.audio.isRunning {
+                        self.applyOutputRoute(sourcePcm: decoded.pcmRate)
                     }
                     self.updateNowPlaying()
                 }
@@ -308,7 +330,17 @@ final class PlayerModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.applyOutputRoute(sourcePcm: self.status.sourceRate)
+                self.applyOutputRoute(sourcePcm: self.currentPcmRate)
+            }
+        }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.applyOutputRoute(sourcePcm: self.currentPcmRate)
             }
         }
     }

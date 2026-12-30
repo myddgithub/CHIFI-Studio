@@ -26,6 +26,7 @@ pub struct Player {
     status: String,
     output_rate: u32,
     source_rate: u32,
+    pcm_rate: u32,
     follow_source_rate: bool,
     current_duration: f64,
     manual_output: bool,
@@ -53,6 +54,8 @@ pub struct Status {
     pub duration_secs: f64,
     pub output_rate: u32,
     pub source_rate: u32,
+    /// Decoded PCM rate. DSD is converted to 88.2 kHz, so this is not the bit rate.
+    pub pcm_rate: u32,
     pub message: String,
     pub lyric: String,
 }
@@ -79,6 +82,7 @@ impl Player {
             status: String::new(),
             output_rate: 48_000,
             source_rate: 0,
+            pcm_rate: 0,
             follow_source_rate: true,
             current_duration: 0.0,
             manual_output: false,
@@ -143,12 +147,9 @@ impl Player {
 
     pub fn ensure_output(&mut self, preferred_rate: u32) -> Result<u32> {
         if cfg!(target_os = "ios") || self.manual_output {
-            self.output_rate = if preferred_rate == 0 {
-                48_000
-            } else {
-                preferred_rate
-            };
-            return Ok(self.output_rate);
+            // Same path as a later rate change: store the rate and restart
+            // the current track so the decoder matches the opened output.
+            return self.set_output_rate(preferred_rate);
         }
         let rate = self.output.open(preferred_rate, Arc::clone(&self.shared))?;
         self.output_rate = rate;
@@ -281,6 +282,7 @@ impl Player {
             duration_secs: duration,
             output_rate: self.output_rate,
             source_rate: self.source_rate,
+            pcm_rate: self.pcm_rate,
             message: self.status.clone(),
             lyric,
         }
@@ -335,6 +337,7 @@ impl Player {
         let track = self.current_track()?.clone();
         let probe = self.open_smb(&track, 0)?;
         self.source_rate = probe.source_rate;
+        self.pcm_rate = probe.pcm_rate;
         let preferred = if self.follow_source_rate {
             probe.pcm_rate.min(crate::rate::USB_MAX_RATE)
         } else {
