@@ -49,14 +49,9 @@ final class PlayerModel: ObservableObject {
     /// PCM rate of the track we intend to play. Recovery uses this, not a
     /// possibly stale status snapshot from the previous track.
     private var intendedPcmRate: UInt32 = 0
-    private var userPaused = false
-    private var interrupted = false
-    private var resumeAfterInterruption = false
-    /// Interruption ended without `shouldResume`. Stay stopped until the user plays.
-    private var holdAfterInterruption = false
-    private var routePaused = false
-    private var outputRetries = 0
-    private let maxOutputRetries = 3
+    /// Playback holds, interruption, and retry budget. Reopen and resume
+    /// decisions go through this gate instead of separate pause flags.
+    private var gate = PlaybackGate()
     private var routeObserver: NSObjectProtocol?
     private var configObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
@@ -65,7 +60,7 @@ final class PlayerModel: ObservableObject {
         configureSession()
         configureRemoteCommands()
         observeRouteChanges()
-        refreshRouteLabels()
+        syncRoute()
         DispatchQueue.main.async { [weak self] in
             self?.reopenOutput()
         }
@@ -151,20 +146,25 @@ final class PlayerModel: ObservableObject {
     }
 
     func play(_ index: Int) {
+        guard gate.userStartedPlay() else {
+            errorText = "通话或系统占用音频时无法开始播放"
+            return
+        }
         busy = true
         errorText = ""
-        userPaused = false
-        routePaused = false
-        holdAfterInterruption = false
-        outputRetries = 0
         engineQueue.async {
             let prepared = Engine.prepare(index)
             Task { @MainActor in
                 let pcm = (Engine.decodeList(prepared) as PrepareInfo?)?.pcmRate ?? 0
                 self.intendedPcmRate = pcm
-                self.reopenOutput()
-                guard self.audio.isRunning else {
+                guard self.reopenOutput(), self.gate.allowsDecoderResume(outputOpened: self.audio.isRunning) else {
                     self.busy = false
+                    if self.gate.phase == .starting {
+                        self.gate.playFailed()
+                        if self.errorText.isEmpty {
+                            self.errorText = "无法重新打开音频输出"
+                        }
+                    }
                     return
                 }
                 self.engineQueue.async {
@@ -174,6 +174,12 @@ final class PlayerModel: ObservableObject {
                         self.busy = false
                         if result != "ok" {
                             self.errorText = result
+                            self.gate.playFailed()
+                        } else if self.gate.keepsDecoderPaused {
+                            self.engineQueue.async { chifi_pause() }
+                        } else {
+                            self.gate.playSucceeded()
+                            self.status.playing = true
                         }
                         self.lyrics = Engine.decodeList(lyricJSON) ?? []
                         self.refresh()
@@ -184,7 +190,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func togglePlay() {
-        if status.playing {
+        if chifi_is_playing() {
             pausePlayback(userInitiated: true)
         } else if status.title.isEmpty {
             if !tracks.isEmpty { play(0) }
@@ -194,25 +200,35 @@ final class PlayerModel: ObservableObject {
     }
 
     func next() {
-        engineQueue.async {
-            _ = Engine.next()
-            let lyricJSON = Engine.lyrics()
-            let statusJSON = Engine.status()
-            Task { @MainActor in
-                self.lyrics = Engine.decodeList(lyricJSON) ?? []
-                self.adoptTrackRate(from: statusJSON)
-                self.refresh()
-            }
-        }
+        skipTrack { Engine.next() }
     }
 
     func previous() {
+        skipTrack { Engine.previous() }
+    }
+
+    private func skipTrack(_ change: @escaping () -> String) {
+        let action = gate.userSkippedTrack()
+        guard action != .ignore else { return }
+        if action == .play {
+            _ = reopenOutput()
+        }
         engineQueue.async {
-            _ = Engine.previous()
+            _ = change()
+            if action != .play {
+                chifi_pause()
+            }
             let lyricJSON = Engine.lyrics()
             let statusJSON = Engine.status()
             Task { @MainActor in
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
+                let opened = self.audio.isRunning
+                if action == .play, self.gate.allowsDecoderResume(outputOpened: opened) {
+                    self.status.playing = true
+                } else {
+                    self.engineQueue.async { chifi_pause() }
+                    self.status.playing = false
+                }
                 self.adoptTrackRate(from: statusJSON)
                 self.refresh()
             }
@@ -224,13 +240,23 @@ final class PlayerModel: ObservableObject {
         guard let decoded: PlayerStatus = Engine.decodeList(statusJSON), decoded.pcmRate > 0 else { return }
         guard decoded.pcmRate != intendedPcmRate else { return }
         intendedPcmRate = decoded.pcmRate
-        if canAutoRecover || audio.isRunning {
-            reopenOutput()
-        }
+        reopenOutput()
     }
 
     func seek(_ secs: Double) {
-        engineQueue.async { _ = Engine.seek(secs) }
+        let keepPaused = gate.seekKeepsPause()
+        engineQueue.async {
+            _ = Engine.seek(secs)
+            if keepPaused {
+                chifi_pause()
+            }
+            Task { @MainActor in
+                if self.gate.seekKeepsPause() {
+                    self.engineQueue.async { chifi_pause() }
+                    self.status.playing = false
+                }
+            }
+        }
     }
 
     func applyVolume() {
@@ -262,25 +288,22 @@ final class PlayerModel: ObservableObject {
             dacFixedRate = dacMaxRate
         }
         saveDacSettings()
-        outputRetries = 0
+        gate.resetRetries()
         reopenOutput()
         let follow = followRate
         engineQueue.async { chifi_set_follow_source_rate(follow) }
     }
 
     /// Reopen output for `intendedPcmRate` and tell the decoder the rate the
-    /// engine actually opened. Does nothing while interrupted, user-paused
-    /// with a stopped engine, or after headphones were unplugged.
-    func reopenOutput() {
-        guard !interrupted else { return }
-        if (userPaused || routePaused || holdAfterInterruption) && !audio.isRunning && !busy {
-            return
-        }
-        guard !applyingRoute else { return }
+    /// engine actually opened. Every recovery path uses this check.
+    @discardableResult
+    func reopenOutput() -> Bool {
+        syncRoute()
+        guard gate.allowsReopen(engineRunning: audio.isRunning) else { return false }
+        guard !applyingRoute else { return audio.isRunning }
         applyingRoute = true
         defer { applyingRoute = false }
 
-        refreshRouteLabels()
         let session = AVAudioSession.sharedInstance()
         let sessionHz = UInt32((session.sampleRate > 0 ? session.sampleRate : 48_000).rounded())
         let requested = chifi_requested_output_rate(
@@ -295,11 +318,11 @@ final class PlayerModel: ObservableObject {
         let applied = audio.apply(requestedRate: Double(requested), usbAudio: usbAudioConnected)
         sessionRate = UInt32(applied.rate.rounded())
         guard applied.started else {
-            outputRetries += 1
+            gate.noteReopenFailure()
             errorText = "无法重新打开音频输出"
-            return
+            return false
         }
-        outputRetries = 0
+        gate.noteReopenSuccess()
         if errorText == "无法重新打开音频输出" {
             errorText = ""
         }
@@ -307,28 +330,34 @@ final class PlayerModel: ObservableObject {
         engineQueue.async {
             _ = chifi_set_output_rate(actualHz)
         }
-    }
-
-    private var canAutoRecover: Bool {
-        !interrupted && !userPaused && !routePaused && !holdAfterInterruption
-            && outputRetries < maxOutputRetries
+        return true
     }
 
     private func pausePlayback(userInitiated: Bool) {
         if userInitiated {
-            userPaused = true
+            gate.userPaused()
         }
+        status.playing = false
         engineQueue.async { chifi_pause() }
     }
 
     private func resumePlayback() {
-        userPaused = false
-        routePaused = false
-        holdAfterInterruption = false
-        outputRetries = 0
-        if !audio.isRunning {
-            reopenOutput()
+        guard gate.userStartedPlay() else {
+            errorText = "通话或系统占用音频时无法开始播放"
+            return
         }
+        let opened = reopenOutput()
+        guard gate.allowsDecoderResume(outputOpened: opened && audio.isRunning) else {
+            if gate.phase == .starting {
+                gate.playFailed()
+                if errorText.isEmpty {
+                    errorText = "无法重新打开音频输出"
+                }
+            }
+            return
+        }
+        gate.playSucceeded()
+        status.playing = true
         engineQueue.async { chifi_resume() }
     }
 
@@ -346,12 +375,11 @@ final class PlayerModel: ObservableObject {
                     if titleChanged {
                         self.reloadLyrics()
                     }
+                    self.syncRoute()
                     if !self.busy, decoded.pcmRate > 0, decoded.pcmRate != self.intendedPcmRate {
                         self.intendedPcmRate = decoded.pcmRate
-                        if self.canAutoRecover || self.audio.isRunning {
-                            self.reopenOutput()
-                        }
-                    } else if !self.audio.isRunning, self.canAutoRecover {
+                        self.reopenOutput()
+                    } else if !self.audio.isRunning {
                         self.reopenOutput()
                     }
                     self.updateNowPlaying()
@@ -395,19 +423,17 @@ final class PlayerModel: ObservableObject {
                 if reason == .oldDeviceUnavailable {
                     // Headphones or a USB DAC unplugged. Pause so playback
                     // does not jump to the speaker.
-                    self.routePaused = true
+                    self.gate.enterRoutePause()
                     self.pausePlayback(userInitiated: false)
                     self.audio.stop()
-                    self.refreshRouteLabels()
+                    self.syncRoute()
                     return
                 }
-                self.routePaused = false
-                self.outputRetries = 0
-                if self.canAutoRecover || self.busy {
-                    self.reopenOutput()
-                } else {
-                    self.refreshRouteLabels()
+                self.syncRoute()
+                if self.gate.phase == .playing || self.gate.phase == .starting || self.gate.phase == .idle {
+                    self.gate.resetRetries()
                 }
+                self.reopenOutput()
             }
         }
         configObserver = NotificationCenter.default.addObserver(
@@ -417,7 +443,7 @@ final class PlayerModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                guard self.canAutoRecover || self.busy else { return }
+                self.syncRoute()
                 self.reopenOutput()
             }
         }
@@ -437,39 +463,52 @@ final class PlayerModel: ObservableObject {
         guard let typeValue, let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
         switch type {
         case .began:
-            interrupted = true
-            resumeAfterInterruption = status.playing && !userPaused && !routePaused
-            if status.playing {
+            let decoderPlaying = chifi_is_playing()
+            gate.interruptionBegan(decoderPlaying: decoderPlaying)
+            if decoderPlaying {
                 pausePlayback(userInitiated: false)
             }
             audio.stop()
         case .ended:
-            interrupted = false
             let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
             let shouldResume = optionsValue.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
-            if shouldResume && resumeAfterInterruption && !userPaused && !routePaused {
-                holdAfterInterruption = false
-                outputRetries = 0
-                reopenOutput()
-                engineQueue.async { chifi_resume() }
-            } else if resumeAfterInterruption {
-                // Stay paused until the user plays. Refresh must not reopen
-                // the engine onto the speaker after a call or alarm.
-                holdAfterInterruption = true
+            if gate.interruptionEnded(shouldResume: shouldResume) {
+                let opened = reopenOutput()
+                if gate.allowsDecoderResume(outputOpened: opened && audio.isRunning) {
+                    status.playing = true
+                    engineQueue.async { chifi_resume() }
+                } else {
+                    status.playing = false
+                    engineQueue.async { chifi_pause() }
+                }
             }
-            resumeAfterInterruption = false
         @unknown default:
             break
         }
     }
 
-    private func refreshRouteLabels() {
+    /// Update route labels and, if an external output just disappeared,
+    /// pause before any reopen can start playback on the speaker.
+    private func syncRoute() {
         let route = audio.currentRoute()
         outputDeviceName = route.deviceName
         outputPortLabel = route.portLabel
         usbAudioConnected = route.usbAudio
         if route.sessionRate > 0 {
             sessionRate = UInt32(route.sessionRate.rounded())
+        }
+        if gate.noteRoute(routeKind(route)) {
+            pausePlayback(userInitiated: false)
+            audio.stop()
+        }
+    }
+
+    private func routeKind(_ route: OutputRoute) -> OutputRouteKind {
+        switch route.portLabel {
+        case "手机喇叭", "听筒", "未连接":
+            return .builtIn
+        default:
+            return .external
         }
     }
 

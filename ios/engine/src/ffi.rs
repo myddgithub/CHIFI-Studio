@@ -108,6 +108,19 @@ pub extern "C" fn chifi_pause() {
     let _ = with_player(|player| player.pause());
 }
 
+/// Decoder play flag, read without waiting on a status snapshot.
+#[no_mangle]
+pub extern "C" fn chifi_is_playing() -> bool {
+    if SHARED.lock().ok().and_then(|guard| guard.clone()).is_none() {
+        let _ = with_player(|_| ());
+    }
+    SHARED
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|shared| shared.is_playing()))
+        .unwrap_or(false)
+}
+
 #[no_mangle]
 pub extern "C" fn chifi_resume() {
     let _ = with_player(|player| player.resume());

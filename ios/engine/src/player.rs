@@ -182,7 +182,15 @@ impl Player {
     pub fn shared(&self) -> Arc<Shared> {
         Arc::clone(&self.shared)
     }
+}
 
+impl Shared {
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::SeqCst)
+    }
+}
+
+impl Player {
     pub fn prepare(&mut self, index: usize) -> Result<String> {
         let track = self
             .library
@@ -604,4 +612,20 @@ pub fn decode_local_preview(path: &str, track_id: &str) -> Result<(u32, usize)> 
         }
     }
     Ok((track.sample_rate, frames))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playing_flag_is_readable_without_status_json() {
+        let mut player = Player::new();
+        let shared = player.shared();
+        assert!(!shared.is_playing());
+        shared.playing.store(true, Ordering::SeqCst);
+        assert!(shared.is_playing());
+        player.pause();
+        assert!(!shared.is_playing());
+    }
 }

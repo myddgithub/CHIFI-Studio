@@ -11,6 +11,7 @@ char *chifi_prepare(uint32_t index);
 char *chifi_play(uint32_t index);
 void chifi_pause(void);
 void chifi_resume(void);
+bool chifi_is_playing(void);
 void chifi_stop(void);
 char *chifi_next(void);
 char *chifi_previous(void);
