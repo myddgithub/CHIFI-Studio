@@ -8,11 +8,13 @@ mod library;
 mod lyrics;
 mod output;
 mod player;
+mod rate;
 mod smb;
 mod source;
 mod wavpack;
 
 pub use player::{decode_local_preview, Player};
+pub use rate::{needs_downsample, requested_rate, OutputRequest, RatePolicy, USB_MAX_RATE};
 
 pub fn render_for_test(out: &mut [f32], shared: &player::Shared) {
     player::fill(out, shared);

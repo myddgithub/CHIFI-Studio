@@ -108,6 +108,19 @@ pub extern "C" fn chifi_pause() {
     let _ = with_player(|player| player.pause());
 }
 
+/// Decoder play flag, read without waiting on a status snapshot.
+#[no_mangle]
+pub extern "C" fn chifi_is_playing() -> bool {
+    if SHARED.lock().ok().and_then(|guard| guard.clone()).is_none() {
+        let _ = with_player(|_| ());
+    }
+    SHARED
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|shared| shared.is_playing()))
+        .unwrap_or(false)
+}
+
 #[no_mangle]
 pub extern "C" fn chifi_resume() {
     let _ = with_player(|player| player.resume());
@@ -199,6 +212,34 @@ pub extern "C" fn chifi_set_follow_source_rate(follow: bool) {
 #[no_mangle]
 pub extern "C" fn chifi_ensure_output(preferred_rate: u32) -> u32 {
     with_player(|player| player.ensure_output(preferred_rate).unwrap_or(0)).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn chifi_set_output_rate(rate: u32) -> u32 {
+    with_player(|player| player.set_output_rate(rate).unwrap_or(0)).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn chifi_requested_output_rate(
+    usb_audio: bool,
+    source_pcm_rate: u32,
+    session_rate: u32,
+    follow_source: bool,
+    fixed_rate: u32,
+    max_rate: u32,
+) -> u32 {
+    crate::rate::requested_rate(crate::rate::OutputRequest {
+        usb_audio,
+        source_pcm_rate,
+        session_rate,
+        policy: if follow_source {
+            crate::rate::RatePolicy::FollowSource
+        } else {
+            crate::rate::RatePolicy::Fixed
+        },
+        fixed_rate,
+        max_rate,
+    })
 }
 
 #[no_mangle]

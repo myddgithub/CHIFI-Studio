@@ -5,6 +5,8 @@ import MediaPlayer
 
 @MainActor
 final class PlayerModel: ObservableObject {
+    static let standardRates: [UInt32] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000]
+
     @Published var host = UserDefaults.standard.string(forKey: "nas.host") ?? ""
     @Published var share = UserDefaults.standard.string(forKey: "nas.share") ?? "Music"
     @Published var user = UserDefaults.standard.string(forKey: "nas.user") ?? ""
@@ -20,22 +22,57 @@ final class PlayerModel: ObservableObject {
     @Published var eqOn = false
     @Published var eqGains: [Float] = Array(repeating: 0, count: 10)
     @Published var replayGain = false
-    @Published var followRate = true
+    @Published var followRate = UserDefaults.standard.object(forKey: "dac.followSource") as? Bool
+        ?? UserDefaults.standard.object(forKey: "output.followRate") as? Bool
+        ?? true
+    @Published var dacFixedRate: UInt32 = {
+        let stored = UserDefaults.standard.integer(forKey: "dac.fixedRate")
+        return stored > 0 ? UInt32(stored) : 48_000
+    }()
+    @Published var dacMaxRate: UInt32 = {
+        let stored = UserDefaults.standard.integer(forKey: "dac.maxRate")
+        return stored > 0 ? min(UInt32(stored), 192_000) : 192_000
+    }()
+    @Published var outputDeviceName = "系统输出"
+    @Published var outputPortLabel = "未连接"
+    @Published var usbAudioConnected = false
+    @Published var sessionRate: UInt32 = 48_000
+    @Published var requestedRate: UInt32 = 48_000
     @Published var errorText = ""
     @Published var busy = false
+    /// True while a track load or skip is in flight. Connect and scan stay
+    /// disabled for that interval without sharing the load lock.
+    @Published var trackLoading = false
 
     private let engineQueue = DispatchQueue(label: "studio.chifi.engine")
+    /// Bumped whenever playback must stay stopped. A start queued before that
+    /// bump pauses itself if it lands afterward.
+    private let commandEpoch = CommandEpoch()
     private let audio = AudioOutput()
     private var timer: Timer?
     private var refreshing = false
+    private var applyingRoute = false
+    /// PCM rate of the track we intend to play. Recovery uses this, not a
+    /// possibly stale status snapshot from the previous track.
+    private var intendedPcmRate: UInt32 = 0
+    /// Playback holds, interruption, and retry budget. Reopen and resume
+    /// decisions go through this gate instead of separate pause flags.
+    private var gate = PlaybackGate()
+    /// Track loads and skips use their own lock. Connect and scan keep `busy`.
+    private var trackLoad = TrackLoadLock()
+    /// Selected library index waiting for output to open.
+    private var pendingPlay = PendingTrackStart()
+    private var routeObserver: NSObjectProtocol?
+    private var configObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
 
     init() {
         configureSession()
         configureRemoteCommands()
+        observeRouteChanges()
+        syncRoute()
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let rate = AVAudioSession.sharedInstance().sampleRate
-            _ = self.audio.start(sampleRate: rate > 0 ? rate : 48_000)
+            self?.reopenOutput()
         }
         engineQueue.async {
             chifi_set_volume(0.85)
@@ -48,7 +85,20 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    deinit {
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
+        }
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+    }
+
     func connect() {
+        guard !trackLoad.inFlight else { return }
         busy = true
         errorText = ""
         let host = host, share = share, user = user, password = password, root = root
@@ -90,6 +140,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func scanCurrentFolder() {
+        guard !trackLoad.inFlight else { return }
         busy = true
         let folder = folder
         engineQueue.async {
@@ -107,58 +158,151 @@ final class PlayerModel: ObservableObject {
     }
 
     func play(_ index: Int) {
-        busy = true
+        guard gate.userStartedPlay() else {
+            errorText = "通话或系统占用音频时无法开始播放"
+            return
+        }
+        if tracks.indices.contains(index) {
+            let track = tracks[index]
+            pendingPlay.select(index: index, path: track.path, trackId: track.trackId)
+        } else {
+            pendingPlay.clear()
+        }
+        let load = beginTrackLoad()
         errorText = ""
-        let session = AVAudioSession.sharedInstance()
-        try? session.setActive(true)
-        let rate = session.sampleRate > 0 ? session.sampleRate : 48_000
         engineQueue.async {
-            _ = chifi_ensure_output(UInt32(rate.rounded()))
-            let result = Engine.play(index)
-            let lyricJSON = Engine.lyrics()
+            let prepared = Engine.prepare(index)
             Task { @MainActor in
-                self.busy = false
-                if result != "ok" {
-                    self.errorText = result
+                guard self.trackLoad.token == load else { return }
+                let pcm = (Engine.decodeList(prepared) as PrepareInfo?)?.pcmRate ?? 0
+                self.intendedPcmRate = pcm
+                guard self.gate.wantsPlayback else {
+                    self.finishTrackLoad(load)
+                    return
                 }
-                self.lyrics = Engine.decodeList(lyricJSON) ?? []
-                self.refresh()
+                guard self.reopenOutput(), self.gate.allowsDecoderResume(outputOpened: self.audio.isRunning) else {
+                    self.finishTrackLoad(load)
+                    if self.gate.phase == .starting, self.errorText.isEmpty {
+                        self.errorText = "无法重新打开音频输出"
+                    }
+                    return
+                }
+                let epoch = self.commandEpoch.current()
+                self.engineQueue.async {
+                    let result = Engine.play(index)
+                    if self.commandEpoch.current() != epoch {
+                        chifi_pause()
+                    }
+                    let lyricJSON = Engine.lyrics()
+                    let decoderPlaying = chifi_is_playing()
+                    Task { @MainActor in
+                        guard self.finishTrackLoad(load) else { return }
+                        if result != "ok" {
+                            self.errorText = result
+                            self.gate.playFailed()
+                            self.pendingPlay.clear()
+                        } else if self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning {
+                            self.gate.markPlaying()
+                            self.status.playing = true
+                            self.pendingPlay.clear()
+                        } else {
+                            self.enqueuePause()
+                            self.status.playing = false
+                        }
+                        self.lyrics = Engine.decodeList(lyricJSON) ?? []
+                        self.refresh()
+                    }
+                }
             }
         }
     }
 
     func togglePlay() {
-        if status.playing {
-            engineQueue.async { chifi_pause() }
+        if gate.phase == .playing || status.playing {
+            pausePlayback(userInitiated: true)
+        } else if trackLoad.inFlight {
+            // The play button still shows Play while a start is loading.
+            // A second tap must not cancel that start. Pause is a separate command.
+            return
+        } else if pendingPlay.isPending {
+            // A library start that never opened stays pending across a failed
+            // reopen, an unplug, or an interruption. Play retries that track.
+            retryPendingLibraryStart()
+        } else if gate.phase == .starting {
+            // A failed reopen leaves the gate starting after the load ends.
+            _ = gate.userStartedPlay()
+            finishPendingPlayback()
         } else if status.title.isEmpty {
             if !tracks.isEmpty { play(0) }
         } else {
-            engineQueue.async { chifi_resume() }
+            resumePlayback()
         }
     }
 
     func next() {
-        engineQueue.async {
-            _ = Engine.next()
-            let lyricJSON = Engine.lyrics()
-            Task { @MainActor in
-                self.lyrics = Engine.decodeList(lyricJSON) ?? []
-            }
-        }
+        skipTrack { Engine.next() }
     }
 
     func previous() {
+        skipTrack { Engine.previous() }
+    }
+
+    private func skipTrack(_ change: @escaping () -> String) {
+        let action = gate.userSkippedTrack()
+        guard action != .ignore else { return }
+        pendingPlay.clear()
+        let load = beginTrackLoad()
+        if action == .play {
+            _ = reopenOutput()
+        }
+        let epoch = commandEpoch.current()
         engineQueue.async {
-            _ = Engine.previous()
+            _ = change()
+            if action != .play || self.commandEpoch.current() != epoch {
+                chifi_pause()
+            }
             let lyricJSON = Engine.lyrics()
+            let statusJSON = Engine.status()
+            let decoderPlaying = chifi_is_playing()
             Task { @MainActor in
+                guard self.finishTrackLoad(load) else { return }
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
+                if action == .play, self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning {
+                    self.gate.markPlaying()
+                    self.status.playing = true
+                } else {
+                    self.enqueuePause()
+                    self.status.playing = false
+                }
+                self.adoptTrackRate(from: statusJSON)
+                self.refresh()
             }
         }
     }
 
+    /// Take the new track's PCM rate before the next recovery or route change.
+    private func adoptTrackRate(from statusJSON: String) {
+        guard let decoded: PlayerStatus = Engine.decodeList(statusJSON), decoded.pcmRate > 0 else { return }
+        guard decoded.pcmRate != intendedPcmRate else { return }
+        intendedPcmRate = decoded.pcmRate
+        reopenOutput()
+    }
+
     func seek(_ secs: Double) {
-        engineQueue.async { _ = Engine.seek(secs) }
+        let keepPaused = gate.seekKeepsPause()
+        let epoch = commandEpoch.current()
+        engineQueue.async {
+            _ = Engine.seek(secs)
+            if keepPaused || self.commandEpoch.current() != epoch {
+                chifi_pause()
+            }
+            Task { @MainActor in
+                if self.gate.seekKeepsPause() {
+                    self.enqueuePause()
+                    self.status.playing = false
+                }
+            }
+        }
     }
 
     func applyVolume() {
@@ -182,8 +326,143 @@ final class PlayerModel: ObservableObject {
     }
 
     func applyFollowRate() {
+        applyDacSettings()
+    }
+
+    func applyDacSettings() {
+        if dacFixedRate > dacMaxRate {
+            dacFixedRate = dacMaxRate
+        }
+        saveDacSettings()
+        gate.resetRetries()
+        reopenOutput()
         let follow = followRate
         engineQueue.async { chifi_set_follow_source_rate(follow) }
+    }
+
+    /// Reopen output for `intendedPcmRate` and tell the decoder the rate the
+    /// engine actually opened. Every recovery path uses this check.
+    @discardableResult
+    func reopenOutput() -> Bool {
+        syncRoute()
+        guard gate.allowsReopen(engineRunning: audio.isRunning) else { return false }
+        guard !applyingRoute else { return audio.isRunning }
+        applyingRoute = true
+        defer { applyingRoute = false }
+
+        let session = AVAudioSession.sharedInstance()
+        let sessionHz = UInt32((session.sampleRate > 0 ? session.sampleRate : 48_000).rounded())
+        let requested = chifi_requested_output_rate(
+            usbAudioConnected,
+            intendedPcmRate,
+            sessionHz,
+            followRate,
+            dacFixedRate,
+            dacMaxRate
+        )
+        requestedRate = requested
+        let applied = audio.apply(requestedRate: Double(requested), usbAudio: usbAudioConnected)
+        sessionRate = UInt32(applied.rate.rounded())
+        guard applied.started else {
+            gate.noteReopenFailure()
+            errorText = "无法重新打开音频输出"
+            return false
+        }
+        gate.noteReopenSuccess()
+        if errorText == "无法重新打开音频输出" {
+            errorText = ""
+        }
+        let actualHz = sessionRate
+        let epoch = commandEpoch.current()
+        let keepPaused = gate.keepsDecoderPaused
+        engineQueue.async {
+            _ = chifi_set_output_rate(actualHz)
+            if keepPaused || self.commandEpoch.current() != epoch {
+                chifi_pause()
+            }
+        }
+        return true
+    }
+
+    private func pausePlayback(userInitiated: Bool) {
+        if userInitiated {
+            gate.userPaused()
+            pendingPlay.clear()
+        }
+        status.playing = false
+        enqueuePause()
+    }
+
+    private func resumePlayback() {
+        if pendingPlay.isPending {
+            retryPendingLibraryStart()
+            return
+        }
+        guard gate.userStartedPlay() else {
+            errorText = "通话或系统占用音频时无法开始播放"
+            return
+        }
+        finishPendingPlayback()
+        if gate.phase == .starting, errorText.isEmpty, !audio.isRunning {
+            errorText = "无法重新打开音频输出"
+        }
+    }
+
+    /// Reopen the library track that never started. The stored index is only
+    /// used when that slot still holds the same track.
+    private func retryPendingLibraryStart() {
+        guard let index = pendingPlay.resolvedIndex(in: tracks) else {
+            pendingPlay.clear()
+            errorText = "这首曲目已不在当前曲库"
+            return
+        }
+        play(index)
+    }
+
+    /// Reopen output if needed, resume the decoder, and only then mark the
+    /// gate playing. A failed reopen leaves `.starting` so recovery can finish.
+    /// A pending library start must not resume the previously loaded track.
+    private func finishPendingPlayback() {
+        guard gate.wantsPlayback, !pendingPlay.isPending else { return }
+        let opened = audio.isRunning || reopenOutput()
+        guard gate.allowsDecoderResume(outputOpened: opened && audio.isRunning) else { return }
+        let epoch = commandEpoch.current()
+        engineQueue.async {
+            if !chifi_is_playing() {
+                chifi_resume()
+            }
+            if self.commandEpoch.current() != epoch {
+                chifi_pause()
+                return
+            }
+            let decoderPlaying = chifi_is_playing()
+            Task { @MainActor in
+                guard self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning else { return }
+                self.gate.markPlaying()
+                self.status.playing = true
+                self.pendingPlay.clear()
+            }
+        }
+    }
+
+    private func enqueuePause() {
+        commandEpoch.bump()
+        engineQueue.async { chifi_pause() }
+    }
+
+    private func beginTrackLoad() -> UInt64 {
+        let load = trackLoad.begin()
+        trackLoading = true
+        return load
+    }
+
+    @discardableResult
+    private func finishTrackLoad(_ load: UInt64) -> Bool {
+        let finished = trackLoad.finish(load)
+        if finished {
+            trackLoading = false
+        }
+        return finished
     }
 
     private func refresh() {
@@ -199,6 +478,24 @@ final class PlayerModel: ObservableObject {
                     self.status = decoded
                     if titleChanged {
                         self.reloadLyrics()
+                    }
+                    self.syncRoute()
+                    var rateChanged = false
+                    if !self.trackLoad.inFlight, decoded.pcmRate > 0, decoded.pcmRate != self.intendedPcmRate {
+                        self.intendedPcmRate = decoded.pcmRate
+                        rateChanged = true
+                    }
+                    if rateChanged {
+                        self.reopenOutput()
+                    }
+                    // A load or skip owns the decoder until the new track is
+                    // open. Recovery must not resume the track that is still loaded.
+                    if self.gate.wantsPlayback, !self.trackLoad.inFlight, !self.pendingPlay.isPending {
+                        if rateChanged || self.gate.phase != .playing || !self.audio.isRunning {
+                            self.finishPendingPlayback()
+                        }
+                    } else if !self.gate.wantsPlayback {
+                        self.reopenOutput()
                     }
                     self.updateNowPlaying()
                 }
@@ -228,6 +525,105 @@ final class PlayerModel: ObservableObject {
         }
     }
 
+    private func observeRouteChanges() {
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor in
+                guard let self else { return }
+                let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                let reason = reasonValue.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+                if reason == .oldDeviceUnavailable {
+                    // Headphones or a USB DAC unplugged. Pause so playback
+                    // does not jump to the speaker.
+                    self.gate.enterRoutePause()
+                    self.pausePlayback(userInitiated: false)
+                    self.audio.stop()
+                    self.syncRoute()
+                    return
+                }
+                self.syncRoute()
+                if self.gate.phase == .playing || self.gate.phase == .starting || self.gate.phase == .idle {
+                    self.gate.resetRetries()
+                }
+                self.reopenOutput()
+            }
+        }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.syncRoute()
+                self.reopenOutput()
+            }
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor in
+                self?.handleInterruption(notification)
+            }
+        }
+    }
+
+    private func handleInterruption(_ notification: Notification) {
+        let typeValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+        guard let typeValue, let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
+        switch type {
+        case .began:
+            gate.interruptionBegan()
+            pausePlayback(userInitiated: false)
+            audio.stop()
+        case .ended:
+            let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            let shouldResume = optionsValue.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
+            if gate.interruptionEnded(shouldResume: shouldResume) {
+                if pendingPlay.isPending {
+                    retryPendingLibraryStart()
+                } else {
+                    finishPendingPlayback()
+                }
+            } else {
+                status.playing = false
+                enqueuePause()
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    /// Update route labels and, if an external output just disappeared,
+    /// pause before any reopen can start playback on the speaker.
+    private func syncRoute() {
+        let route = audio.currentRoute()
+        outputDeviceName = route.deviceName
+        outputPortLabel = route.portLabel
+        usbAudioConnected = route.usbAudio
+        if route.sessionRate > 0 {
+            sessionRate = UInt32(route.sessionRate.rounded())
+        }
+        if gate.noteRoute(routeKind(route)) {
+            pausePlayback(userInitiated: false)
+            audio.stop()
+        }
+    }
+
+    private func routeKind(_ route: OutputRoute) -> OutputRouteKind {
+        switch route.portLabel {
+        case "手机喇叭", "听筒", "未连接":
+            return .builtIn
+        default:
+            return .external
+        }
+    }
+
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget { [weak self] _ in
@@ -236,7 +632,7 @@ final class PlayerModel: ObservableObject {
         }
         center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
-                self?.engineQueue.async { chifi_pause() }
+                self?.pausePlayback(userInitiated: true)
             }
             return .success
         }
@@ -272,5 +668,31 @@ final class PlayerModel: ObservableObject {
         UserDefaults.standard.set(share, forKey: "nas.share")
         UserDefaults.standard.set(user, forKey: "nas.user")
         UserDefaults.standard.set(root, forKey: "nas.root")
+        saveDacSettings()
+    }
+
+    private func saveDacSettings() {
+        UserDefaults.standard.set(followRate, forKey: "dac.followSource")
+        UserDefaults.standard.set(Int(dacFixedRate), forKey: "dac.fixedRate")
+        UserDefaults.standard.set(Int(dacMaxRate), forKey: "dac.maxRate")
+    }
+}
+
+/// Serial token for engine commands. Pause, interruption, and unplug bump it
+/// so a start that was already queued cannot keep the decoder running.
+private final class CommandEpoch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    func current() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func bump() {
+        lock.lock()
+        value += 1
+        lock.unlock()
     }
 }

@@ -26,6 +26,7 @@ pub struct Player {
     status: String,
     output_rate: u32,
     source_rate: u32,
+    pcm_rate: u32,
     follow_source_rate: bool,
     current_duration: f64,
     manual_output: bool,
@@ -53,6 +54,8 @@ pub struct Status {
     pub duration_secs: f64,
     pub output_rate: u32,
     pub source_rate: u32,
+    /// Decoded PCM rate. DSD is converted to 88.2 kHz, so this is not the bit rate.
+    pub pcm_rate: u32,
     pub message: String,
     pub lyric: String,
 }
@@ -79,6 +82,7 @@ impl Player {
             status: String::new(),
             output_rate: 48_000,
             source_rate: 0,
+            pcm_rate: 0,
             follow_source_rate: true,
             current_duration: 0.0,
             manual_output: false,
@@ -143,20 +147,50 @@ impl Player {
 
     pub fn ensure_output(&mut self, preferred_rate: u32) -> Result<u32> {
         if cfg!(target_os = "ios") || self.manual_output {
-            self.output_rate = if preferred_rate == 0 { 48_000 } else { preferred_rate };
-            return Ok(self.output_rate);
+            // Same path as a later rate change: store the rate and restart
+            // the current track so the decoder matches the opened output.
+            return self.set_output_rate(preferred_rate);
         }
-        let rate = self
-            .output
-            .open(preferred_rate, Arc::clone(&self.shared))?;
+        let rate = self.output.open(preferred_rate, Arc::clone(&self.shared))?;
         self.output_rate = rate;
         Ok(rate)
+    }
+
+    /// Apply the rate iOS actually opened. If a track is already decoding,
+    /// restart it at the current position so the resampler matches.
+    pub fn set_output_rate(&mut self, rate: u32) -> Result<u32> {
+        let rate = if rate == 0 { 48_000 } else { rate };
+        if self.output_rate == rate {
+            return Ok(self.output_rate);
+        }
+        let playing = self.shared.playing.load(Ordering::SeqCst);
+        let has_track = self.current_track().is_ok();
+        let position = self.status().position_secs;
+        self.output_rate = rate;
+        self.shared.sample_rate.store(rate as u64, Ordering::SeqCst);
+        if has_track && (playing || self.current_duration > 0.0) {
+            let track = self.current_track()?.clone();
+            let start = track.cue_start.unwrap_or(0.0) + position.max(0.0);
+            self.start_track(&track, start)?;
+            if !playing {
+                self.pause();
+            }
+        }
+        Ok(self.output_rate)
     }
 
     pub fn shared(&self) -> Arc<Shared> {
         Arc::clone(&self.shared)
     }
+}
 
+impl Shared {
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::SeqCst)
+    }
+}
+
+impl Player {
     pub fn prepare(&mut self, index: usize) -> Result<String> {
         let track = self
             .library
@@ -176,11 +210,7 @@ impl Player {
         if index >= self.library.len() {
             return Err(anyhow!("没有这首"));
         }
-        self.queue_pos = self
-            .queue
-            .iter()
-            .position(|i| *i == index)
-            .unwrap_or(0);
+        self.queue_pos = self.queue.iter().position(|i| *i == index).unwrap_or(0);
         self.start_current()
     }
 
@@ -260,13 +290,15 @@ impl Player {
             duration_secs: duration,
             output_rate: self.output_rate,
             source_rate: self.source_rate,
+            pcm_rate: self.pcm_rate,
             message: self.status.clone(),
             lyric,
         }
     }
 
     pub fn poll_advance(&mut self) {
-        if !self.shared.finished.load(Ordering::SeqCst) || !self.shared.playing.load(Ordering::SeqCst)
+        if !self.shared.finished.load(Ordering::SeqCst)
+            || !self.shared.playing.load(Ordering::SeqCst)
         {
             return;
         }
@@ -313,14 +345,19 @@ impl Player {
         let track = self.current_track()?.clone();
         let probe = self.open_smb(&track, 0)?;
         self.source_rate = probe.source_rate;
+        self.pcm_rate = probe.pcm_rate;
         let preferred = if self.follow_source_rate {
-            probe.pcm_rate
+            probe.pcm_rate.min(crate::rate::USB_MAX_RATE)
         } else {
             48_000
         };
         drop(probe);
         let actual = if cfg!(target_os = "ios") || self.manual_output {
-            if self.output_rate == 0 { 48_000 } else { self.output_rate }
+            if self.output_rate == 0 {
+                48_000
+            } else {
+                self.output_rate
+            }
         } else {
             self.output.open(preferred, Arc::clone(&self.shared))?
         };
@@ -575,4 +612,20 @@ pub fn decode_local_preview(path: &str, track_id: &str) -> Result<(u32, usize)> 
         }
     }
     Ok((track.sample_rate, frames))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playing_flag_is_readable_without_status_json() {
+        let mut player = Player::new();
+        let shared = player.shared();
+        assert!(!shared.is_playing());
+        shared.playing.store(true, Ordering::SeqCst);
+        assert!(shared.is_playing());
+        player.pause();
+        assert!(!shared.is_playing());
+    }
 }
