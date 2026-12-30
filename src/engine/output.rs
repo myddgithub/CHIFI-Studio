@@ -205,7 +205,7 @@ impl OutputDevice {
             b.stream_ok.clone()
         };
 
-        let stream = build_with_fallback(
+        let (stream, built_rate) = build_with_fallback(
             &device,
             &config,
             &default,
@@ -213,22 +213,18 @@ impl OutputDevice {
             stream_ok.clone(),
         )?;
         stream.play()?;
-        // Mac Core Audio may keep the previous nominal rate after a refused
-        // request. Windows keeps the rate the stream was opened with.
-        let opened_rate = if cfg!(target_os = "macos") {
-            stream_rate_after_open(&device, sample_rate)
-        } else {
-            sample_rate
-        };
-        if opened_rate != sample_rate {
+        // Decode at the rate the stream was built with. A refused request
+        // falls back inside build_with_fallback; the device default is not
+        // the callback rate.
+        if built_rate != sample_rate {
             let mut b = buffer.lock();
             let settings = b.dsp.settings().clone();
-            b.dsp = DspChain::new(opened_rate as f32);
+            b.dsp = DspChain::new(built_rate as f32);
             b.dsp.set_settings(settings);
         }
         let _ = stream_ok; // kept alive via SharedBuffer + err_fn
         Ok(Self {
-            sample_rate: opened_rate,
+            sample_rate: built_rate,
             _stream: stream,
             buffer,
             device_name: name,
@@ -299,15 +295,6 @@ fn supported_rates(device: &cpal::Device) -> Vec<u32> {
     rates
 }
 
-fn stream_rate_after_open(device: &cpal::Device, planned: u32) -> u32 {
-    device
-        .default_output_config()
-        .ok()
-        .map(|c| c.sample_rate().0)
-        .filter(|r| *r > 0)
-        .unwrap_or(planned)
-}
-
 fn stream_err_fn(
     buffer: Arc<Mutex<SharedBuffer>>,
     stream_ok: Arc<AtomicBool>,
@@ -329,14 +316,14 @@ fn build_with_fallback(
     default: &cpal::SupportedStreamConfig,
     buffer: Arc<Mutex<SharedBuffer>>,
     stream_ok: Arc<AtomicBool>,
-) -> Result<Stream> {
+) -> Result<(Stream, u32)> {
     match try_build(
         device,
         config,
         buffer.clone(),
         stream_err_fn(buffer.clone(), stream_ok.clone()),
     ) {
-        Ok(stream) => Ok(stream),
+        Ok(stream) => Ok((stream, config.sample_rate().0)),
         Err(first) => {
             if config.sample_rate() == default.sample_rate()
                 && config.sample_format() == default.sample_format()
@@ -348,12 +335,13 @@ fn build_with_fallback(
                 config.sample_rate().0,
                 default.sample_rate().0
             );
-            try_build(
+            let stream = try_build(
                 device,
                 default,
                 buffer.clone(),
                 stream_err_fn(buffer, stream_ok),
-            )
+            )?;
+            Ok((stream, default.sample_rate().0))
         }
     }
 }

@@ -95,9 +95,23 @@ pub fn choose_output_rate(
 }
 
 /// True when the Mac path should close and reopen so the device can follow a
-/// new source rate. Windows exclusive already reopens on its own path.
-pub fn mac_needs_rate_reopen(follow: bool, open: bool, current_hz: u32, want_hz: u32) -> bool {
-    follow && open && want_hz > 0 && current_hz > 0 && current_hz != want_hz
+/// new source rate. `opened_request` and `want_request` are the rates asked of
+/// the device, not the rate it accepted. A fallback open must not reopen every
+/// later track that asks for the same rate. Windows exclusive reopens on its
+/// own path.
+pub fn mac_needs_rate_reopen(
+    follow: bool,
+    open: bool,
+    opened_request: u32,
+    want_request: u32,
+) -> bool {
+    follow && open && want_request > 0 && opened_request != want_request
+}
+
+/// Direct output is bit-perfect only when the exclusive stream is open at the
+/// file's own rate. A cap or a device fallback resamples, so DSP stays on.
+pub fn mac_direct_ok(exclusive: bool, is_dsd: bool, native_hz: u32, opened_hz: u32) -> bool {
+    exclusive && !is_dsd && native_hz > 0 && opened_hz == native_hz
 }
 
 #[cfg(test)]
@@ -171,10 +185,22 @@ mod tests {
     }
 
     #[test]
-    fn reopen_only_when_following_and_the_rate_changed() {
+    fn reopen_only_when_following_and_the_request_changed() {
         assert!(mac_needs_rate_reopen(true, true, 48_000, 96_000));
         assert!(!mac_needs_rate_reopen(true, true, 96_000, 96_000));
         assert!(!mac_needs_rate_reopen(false, true, 48_000, 96_000));
         assert!(!mac_needs_rate_reopen(true, false, 48_000, 96_000));
+        // The device fell back to 48 kHz, but the next track asks for the same
+        // 96 kHz request, so the open stream stays.
+        assert!(!mac_needs_rate_reopen(true, true, 96_000, 96_000));
+    }
+
+    #[test]
+    fn direct_requires_exclusive_at_the_file_rate() {
+        assert!(mac_direct_ok(true, false, 96_000, 96_000));
+        assert!(!mac_direct_ok(true, false, 96_000, 48_000));
+        assert!(!mac_direct_ok(true, false, 192_000, 96_000));
+        assert!(!mac_direct_ok(true, true, 88_200, 88_200));
+        assert!(!mac_direct_ok(false, false, 96_000, 96_000));
     }
 }
