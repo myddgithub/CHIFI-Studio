@@ -202,6 +202,34 @@ pub extern "C" fn chifi_ensure_output(preferred_rate: u32) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn chifi_set_output_rate(rate: u32) -> u32 {
+    with_player(|player| player.set_output_rate(rate).unwrap_or(0)).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn chifi_requested_output_rate(
+    usb_audio: bool,
+    source_pcm_rate: u32,
+    session_rate: u32,
+    follow_source: bool,
+    fixed_rate: u32,
+    max_rate: u32,
+) -> u32 {
+    crate::rate::requested_rate(crate::rate::OutputRequest {
+        usb_audio,
+        source_pcm_rate,
+        session_rate,
+        policy: if follow_source {
+            crate::rate::RatePolicy::FollowSource
+        } else {
+            crate::rate::RatePolicy::Fixed
+        },
+        fixed_rate,
+        max_rate,
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn chifi_render(out: *mut f32, frames: u32) {
     if out.is_null() || frames == 0 {
         return;

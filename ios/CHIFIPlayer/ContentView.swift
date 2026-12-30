@@ -112,6 +112,9 @@ struct NowPlayingView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Text("\(model.outputPortLabel) · \(model.outputDeviceName)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Slider(
                 value: Binding(
                     get: { dragging ? scrub : model.status.positionSecs },
@@ -180,9 +183,37 @@ struct SettingsView: View {
                     .onChange(of: model.replayGain) { _, _ in model.applyReplayGain() }
             }
             Section("输出") {
-                Toggle("尽量跟随源采样率", isOn: $model.followRate)
-                    .onChange(of: model.followRate) { _, _ in model.applyFollowRate() }
-                Text("手机喇叭和蓝牙由系统重采样。接上 USB 解码器时，会请求文件的采样率，并以实际打开的速率为准。")
+                LabeledContent("当前设备", value: model.outputDeviceName)
+                LabeledContent("接口", value: model.outputPortLabel)
+                LabeledContent("实际输出", value: "\(model.status.outputRate > 0 ? model.status.outputRate : model.sessionRate) Hz")
+                if model.status.sourceRate > 0 {
+                    LabeledContent("源采样率", value: "\(model.status.sourceRate) Hz")
+                }
+                if model.usbAudioConnected {
+                    LabeledContent("请求速率", value: "\(model.requestedRate) Hz")
+                }
+                Text("手机喇叭和蓝牙由系统决定采样率。下面的选项只在接上 USB-C 解码器或带耳放的转接头时生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section("USB-C 转接头 / 耳放") {
+                Toggle("跟随源采样率", isOn: $model.followRate)
+                    .onChange(of: model.followRate) { _, _ in model.applyDacSettings() }
+                Picker("最高采样率", selection: $model.dacMaxRate) {
+                    ForEach(PlayerModel.standardRates, id: \.self) { rate in
+                        Text(rateLabel(rate)).tag(rate)
+                    }
+                }
+                .onChange(of: model.dacMaxRate) { _, _ in model.applyDacSettings() }
+                if !model.followRate {
+                    Picker("固定采样率", selection: $model.dacFixedRate) {
+                        ForEach(PlayerModel.standardRates.filter { $0 <= model.dacMaxRate }, id: \.self) { rate in
+                            Text(rateLabel(rate)).tag(rate)
+                        }
+                    }
+                    .onChange(of: model.dacFixedRate) { _, _ in model.applyDacSettings() }
+                }
+                Text("最高可请求 192 kHz。跟随源采样率时，不超过上限和 192 kHz；超过上限的曲目会降到上限再播放。iOS 仍可能打开转接头实际支持的邻近速率，界面以实际输出为准。这一版不能独占输出，也不能绕过系统混音。插上或拔掉转接头后会重新打开输出。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -201,5 +232,12 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
+    }
+
+    private func rateLabel(_ rate: UInt32) -> String {
+        if rate % 1000 == 0 {
+            return "\(rate / 1000) kHz"
+        }
+        return String(format: "%.1f kHz", Double(rate) / 1000.0)
     }
 }

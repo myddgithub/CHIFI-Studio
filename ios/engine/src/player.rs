@@ -143,14 +143,39 @@ impl Player {
 
     pub fn ensure_output(&mut self, preferred_rate: u32) -> Result<u32> {
         if cfg!(target_os = "ios") || self.manual_output {
-            self.output_rate = if preferred_rate == 0 { 48_000 } else { preferred_rate };
+            self.output_rate = if preferred_rate == 0 {
+                48_000
+            } else {
+                preferred_rate
+            };
             return Ok(self.output_rate);
         }
-        let rate = self
-            .output
-            .open(preferred_rate, Arc::clone(&self.shared))?;
+        let rate = self.output.open(preferred_rate, Arc::clone(&self.shared))?;
         self.output_rate = rate;
         Ok(rate)
+    }
+
+    /// Apply the rate iOS actually opened. If a track is already decoding,
+    /// restart it at the current position so the resampler matches.
+    pub fn set_output_rate(&mut self, rate: u32) -> Result<u32> {
+        let rate = if rate == 0 { 48_000 } else { rate };
+        if self.output_rate == rate {
+            return Ok(self.output_rate);
+        }
+        let playing = self.shared.playing.load(Ordering::SeqCst);
+        let has_track = self.current_track().is_ok();
+        let position = self.status().position_secs;
+        self.output_rate = rate;
+        self.shared.sample_rate.store(rate as u64, Ordering::SeqCst);
+        if has_track && (playing || self.current_duration > 0.0) {
+            let track = self.current_track()?.clone();
+            let start = track.cue_start.unwrap_or(0.0) + position.max(0.0);
+            self.start_track(&track, start)?;
+            if !playing {
+                self.pause();
+            }
+        }
+        Ok(self.output_rate)
     }
 
     pub fn shared(&self) -> Arc<Shared> {
@@ -176,11 +201,7 @@ impl Player {
         if index >= self.library.len() {
             return Err(anyhow!("没有这首"));
         }
-        self.queue_pos = self
-            .queue
-            .iter()
-            .position(|i| *i == index)
-            .unwrap_or(0);
+        self.queue_pos = self.queue.iter().position(|i| *i == index).unwrap_or(0);
         self.start_current()
     }
 
@@ -266,7 +287,8 @@ impl Player {
     }
 
     pub fn poll_advance(&mut self) {
-        if !self.shared.finished.load(Ordering::SeqCst) || !self.shared.playing.load(Ordering::SeqCst)
+        if !self.shared.finished.load(Ordering::SeqCst)
+            || !self.shared.playing.load(Ordering::SeqCst)
         {
             return;
         }
@@ -314,13 +336,17 @@ impl Player {
         let probe = self.open_smb(&track, 0)?;
         self.source_rate = probe.source_rate;
         let preferred = if self.follow_source_rate {
-            probe.pcm_rate
+            probe.pcm_rate.min(crate::rate::USB_MAX_RATE)
         } else {
             48_000
         };
         drop(probe);
         let actual = if cfg!(target_os = "ios") || self.manual_output {
-            if self.output_rate == 0 { 48_000 } else { self.output_rate }
+            if self.output_rate == 0 {
+                48_000
+            } else {
+                self.output_rate
+            }
         } else {
             self.output.open(preferred, Arc::clone(&self.shared))?
         };

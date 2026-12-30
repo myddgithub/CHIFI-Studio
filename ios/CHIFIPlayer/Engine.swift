@@ -67,6 +67,18 @@ struct LyricLine: Codable, Identifiable {
     var id: String { "\(time)-\(text)" }
 }
 
+struct PrepareInfo: Codable {
+    var sourceRate: UInt32
+    var pcmRate: UInt32
+    var durationSecs: Double
+
+    enum CodingKeys: String, CodingKey {
+        case sourceRate = "source_rate"
+        case pcmRate = "pcm_rate"
+        case durationSecs = "duration_secs"
+    }
+}
+
 enum Engine {
     static func take(_ pointer: UnsafeMutablePointer<CChar>?) -> String {
         guard let pointer else { return "" }

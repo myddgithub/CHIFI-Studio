@@ -5,6 +5,8 @@ import MediaPlayer
 
 @MainActor
 final class PlayerModel: ObservableObject {
+    static let standardRates: [UInt32] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000]
+
     @Published var host = UserDefaults.standard.string(forKey: "nas.host") ?? ""
     @Published var share = UserDefaults.standard.string(forKey: "nas.share") ?? "Music"
     @Published var user = UserDefaults.standard.string(forKey: "nas.user") ?? ""
@@ -20,7 +22,22 @@ final class PlayerModel: ObservableObject {
     @Published var eqOn = false
     @Published var eqGains: [Float] = Array(repeating: 0, count: 10)
     @Published var replayGain = false
-    @Published var followRate = true
+    @Published var followRate = UserDefaults.standard.object(forKey: "dac.followSource") as? Bool
+        ?? UserDefaults.standard.object(forKey: "output.followRate") as? Bool
+        ?? true
+    @Published var dacFixedRate: UInt32 = {
+        let stored = UserDefaults.standard.integer(forKey: "dac.fixedRate")
+        return stored > 0 ? UInt32(stored) : 48_000
+    }()
+    @Published var dacMaxRate: UInt32 = {
+        let stored = UserDefaults.standard.integer(forKey: "dac.maxRate")
+        return stored > 0 ? min(UInt32(stored), 192_000) : 192_000
+    }()
+    @Published var outputDeviceName = "系统输出"
+    @Published var outputPortLabel = "未连接"
+    @Published var usbAudioConnected = false
+    @Published var sessionRate: UInt32 = 48_000
+    @Published var requestedRate: UInt32 = 48_000
     @Published var errorText = ""
     @Published var busy = false
 
@@ -28,14 +45,17 @@ final class PlayerModel: ObservableObject {
     private let audio = AudioOutput()
     private var timer: Timer?
     private var refreshing = false
+    private var applyingRoute = false
+    private var lastAppliedSourceRate: UInt32 = 0
+    private var routeObserver: NSObjectProtocol?
 
     init() {
         configureSession()
         configureRemoteCommands()
+        observeRouteChanges()
+        refreshRouteLabels()
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let rate = AVAudioSession.sharedInstance().sampleRate
-            _ = self.audio.start(sampleRate: rate > 0 ? rate : 48_000)
+            self?.applyOutputRoute(sourcePcm: 0)
         }
         engineQueue.async {
             chifi_set_volume(0.85)
@@ -45,6 +65,12 @@ final class PlayerModel: ObservableObject {
             Task { @MainActor in
                 self?.refresh()
             }
+        }
+    }
+
+    deinit {
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
         }
     }
 
@@ -109,20 +135,24 @@ final class PlayerModel: ObservableObject {
     func play(_ index: Int) {
         busy = true
         errorText = ""
-        let session = AVAudioSession.sharedInstance()
-        try? session.setActive(true)
-        let rate = session.sampleRate > 0 ? session.sampleRate : 48_000
+        try? AVAudioSession.sharedInstance().setActive(true)
         engineQueue.async {
-            _ = chifi_ensure_output(UInt32(rate.rounded()))
-            let result = Engine.play(index)
-            let lyricJSON = Engine.lyrics()
+            let prepared = Engine.prepare(index)
             Task { @MainActor in
-                self.busy = false
-                if result != "ok" {
-                    self.errorText = result
+                let pcm = (Engine.decodeList(prepared) as PrepareInfo?)?.pcmRate ?? 0
+                self.applyOutputRoute(sourcePcm: pcm)
+                self.engineQueue.async {
+                    let result = Engine.play(index)
+                    let lyricJSON = Engine.lyrics()
+                    Task { @MainActor in
+                        self.busy = false
+                        if result != "ok" {
+                            self.errorText = result
+                        }
+                        self.lyrics = Engine.decodeList(lyricJSON) ?? []
+                        self.refresh()
+                    }
                 }
-                self.lyrics = Engine.decodeList(lyricJSON) ?? []
-                self.refresh()
             }
         }
     }
@@ -143,6 +173,7 @@ final class PlayerModel: ObservableObject {
             let lyricJSON = Engine.lyrics()
             Task { @MainActor in
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
+                self.refresh()
             }
         }
     }
@@ -153,6 +184,7 @@ final class PlayerModel: ObservableObject {
             let lyricJSON = Engine.lyrics()
             Task { @MainActor in
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
+                self.refresh()
             }
         }
     }
@@ -182,8 +214,44 @@ final class PlayerModel: ObservableObject {
     }
 
     func applyFollowRate() {
+        applyDacSettings()
+    }
+
+    func applyDacSettings() {
+        if dacFixedRate > dacMaxRate {
+            dacFixedRate = dacMaxRate
+        }
+        saveDacSettings()
+        applyOutputRoute(sourcePcm: status.sourceRate)
         let follow = followRate
         engineQueue.async { chifi_set_follow_source_rate(follow) }
+    }
+
+    func applyOutputRoute(sourcePcm: UInt32) {
+        guard !applyingRoute else { return }
+        applyingRoute = true
+        defer { applyingRoute = false }
+
+        refreshRouteLabels()
+        let session = AVAudioSession.sharedInstance()
+        let sessionHz = UInt32((session.sampleRate > 0 ? session.sampleRate : 48_000).rounded())
+        let requested = chifi_requested_output_rate(
+            usbAudioConnected,
+            sourcePcm,
+            sessionHz,
+            followRate,
+            dacFixedRate,
+            dacMaxRate
+        )
+        requestedRate = requested
+        let actual = audio.apply(requestedRate: Double(requested), usbAudio: usbAudioConnected)
+        sessionRate = UInt32(actual.rounded())
+        lastAppliedSourceRate = sourcePcm
+        let actualHz = sessionRate
+        engineQueue.async {
+            _ = chifi_ensure_output(actualHz)
+            _ = chifi_set_output_rate(actualHz)
+        }
     }
 
     private func refresh() {
@@ -196,9 +264,13 @@ final class PlayerModel: ObservableObject {
                 self.refreshing = false
                 if let decoded: PlayerStatus = Engine.decodeList(statusJSON) {
                     let titleChanged = decoded.title != self.status.title || decoded.path != self.status.path
+                    let sourceChanged = decoded.sourceRate != self.lastAppliedSourceRate && decoded.sourceRate > 0
                     self.status = decoded
                     if titleChanged {
                         self.reloadLyrics()
+                    }
+                    if sourceChanged {
+                        self.applyOutputRoute(sourcePcm: decoded.sourceRate)
                     }
                     self.updateNowPlaying()
                 }
@@ -225,6 +297,29 @@ final class PlayerModel: ObservableObject {
             try session.setActive(true)
         } catch {
             errorText = error.localizedDescription
+        }
+    }
+
+    private func observeRouteChanges() {
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.applyOutputRoute(sourcePcm: self.status.sourceRate)
+            }
+        }
+    }
+
+    private func refreshRouteLabels() {
+        let route = audio.currentRoute()
+        outputDeviceName = route.deviceName
+        outputPortLabel = route.portLabel
+        usbAudioConnected = route.usbAudio
+        if route.sessionRate > 0 {
+            sessionRate = UInt32(route.sessionRate.rounded())
         }
     }
 
@@ -272,5 +367,12 @@ final class PlayerModel: ObservableObject {
         UserDefaults.standard.set(share, forKey: "nas.share")
         UserDefaults.standard.set(user, forKey: "nas.user")
         UserDefaults.standard.set(root, forKey: "nas.root")
+        saveDacSettings()
+    }
+
+    private func saveDacSettings() {
+        UserDefaults.standard.set(followRate, forKey: "dac.followSource")
+        UserDefaults.standard.set(Int(dacFixedRate), forKey: "dac.fixedRate")
+        UserDefaults.standard.set(Int(dacMaxRate), forKey: "dac.maxRate")
     }
 }
