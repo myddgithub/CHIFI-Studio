@@ -90,6 +90,15 @@ pub fn choose_output_rate(
     if allowed.contains(&want) {
         return want;
     }
+    // DSD (and PCM at the same DSD-converted 88.2 kHz rate) has no exact
+    // match on many USB-C DACs. Falling back to 48 kHz throws away most of
+    // that bandwidth; use the highest supported rate within the cap instead
+    // (e.g. 176.4 kHz, or 192 kHz when 176.4 is unavailable).
+    if native_hz == MAC_DSD_PCM_HZ {
+        if let Some(rate) = allowed.iter().copied().max() {
+            return rate;
+        }
+    }
     if let Some(rate) = allowed.iter().copied().filter(|r| *r <= want).max() {
         return rate;
     }
@@ -212,6 +221,24 @@ mod tests {
         assert_eq!(
             choose_output_rate(MAC_DSD_PCM_HZ, 192_000, DAC, 48_000),
             88_200
+        );
+    }
+
+    #[test]
+    fn dsd_falls_back_to_the_highest_rate_within_the_cap() {
+        // The CX31993-style dongle lists 44.1/48/96/192/384 kHz but no 88.2.
+        let usb_dongle = [44_100, 48_000, 96_000, 192_000, 384_000];
+        assert_eq!(
+            choose_output_rate(MAC_DSD_PCM_HZ, 192_000, &usb_dongle, 48_000),
+            192_000
+        );
+        assert_eq!(
+            choose_output_rate(MAC_DSD_PCM_HZ, 96_000, &usb_dongle, 48_000),
+            96_000
+        );
+        assert_eq!(
+            choose_output_rate(MAC_DSD_PCM_HZ, 192_000, &[44_100, 48_000], 48_000),
+            48_000
         );
     }
 

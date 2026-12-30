@@ -464,7 +464,7 @@ fn open_for_pcm(
         0
     };
     let effective_request = if cfg!(target_os = "macos") && requested > 0 {
-        super::output::effective_mac_rate(preferred, requested)
+        super::output::effective_mac_rate(preferred, requested, max_output_rate)
     } else {
         requested
     };
@@ -479,7 +479,7 @@ fn open_for_pcm(
         pcm_sr,
         output_open,
         preferred,
-        requested,
+        effective_request,
         hog,
     ) {
         *pcm_exclusive = snap.lock().exclusive;
@@ -2086,7 +2086,11 @@ impl EngineLoop {
             let requested =
                 mac_requested_rate(self.follow_source_rate, self.max_output_rate, native_rate);
             if requested > 0 {
-                super::output::effective_mac_rate(self.preferred_output.as_deref(), requested)
+                super::output::effective_mac_rate(
+                    self.preferred_output.as_deref(),
+                    requested,
+                    self.max_output_rate,
+                )
             } else {
                 0
             }
@@ -3332,7 +3336,7 @@ fn maybe_start_prime(
     let sr = if cfg!(target_os = "macos") && follow_source_rate {
         let requested = mac_requested_rate(follow_source_rate, max_output_rate, native);
         let want = if requested > 0 {
-            super::output::effective_mac_rate(preferred_output, requested)
+            super::output::effective_mac_rate(preferred_output, requested, max_output_rate)
         } else {
             0
         };

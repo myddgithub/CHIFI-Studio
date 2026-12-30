@@ -772,7 +772,7 @@ fn mac_output_name(preferred: Option<&str>) -> Option<String> {
 /// This mirrors the choice `pick_stream_config` makes, without opening a
 /// stream, so track-to-track decisions can compare effective rates instead of
 /// raw requests (a device that falls back for 88.2k also falls back for 96k).
-pub fn effective_mac_rate(preferred: Option<&str>, requested_rate: u32) -> u32 {
+pub fn effective_mac_rate(preferred: Option<&str>, requested_rate: u32, max_rate: u32) -> u32 {
     if requested_rate == 0 {
         return 0;
     }
@@ -788,7 +788,7 @@ pub fn effective_mac_rate(preferred: Option<&str>, requested_rate: u32) -> u32 {
         let default_hz = super::coreaudio_hal::nominal_rate_for_name(&name).unwrap_or(0);
         super::mac_rate::choose_output_rate(
             requested_rate,
-            super::mac_rate::MAC_DAC_MAX_HZ,
+            super::mac_rate::clamp_max_rate(max_rate),
             &supported,
             default_hz,
         )
@@ -796,6 +796,7 @@ pub fn effective_mac_rate(preferred: Option<&str>, requested_rate: u32) -> u32 {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = preferred;
+        let _ = max_rate;
         requested_rate
     }
 }
