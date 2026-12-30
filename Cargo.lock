@@ -738,11 +738,13 @@ dependencies = [
 
 [[package]]
 name = "chifi_studio"
-version = "0.6.18"
+version = "0.6.19"
 dependencies = [
  "anyhow",
  "base64",
  "cc",
+ "core-foundation-sys",
+ "coreaudio-sys",
  "cpal",
  "crossbeam-channel",
  "dsd2pcm",

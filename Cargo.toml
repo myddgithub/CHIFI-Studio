@@ -1,8 +1,8 @@
 [package]
 name = "chifi_studio"
-version = "0.6.18"
+version = "0.6.19"
 edition = "2021"
-description = "CHIFI Studio (Windows WASAPI exclusive PCM / DoP, optional ASIO 1-bit + macOS CoreAudio shared)"
+description = "CHIFI Studio (Windows WASAPI exclusive PCM / DoP, optional ASIO 1-bit + macOS Core Audio, USB DAC up to 192 kHz)"
 license = "MIT"
 publish = false
 
@@ -48,6 +48,11 @@ walkdir = "2"
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 # SMTC (Windows) / Now Playing (macOS). No dbus — Linux CI uses the stub backend.
 souvlaki = { version = "0.8.3", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Hog mode and nominal sample-rate lists for USB DACs. cpal already links these.
+coreaudio-sys = "0.2.18"
+core-foundation-sys = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

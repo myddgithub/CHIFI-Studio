@@ -24,6 +24,11 @@ pub enum OutputRequest {
         buffer: Arc<Mutex<SharedBuffer>>,
         /// Empty means the OS default render endpoint.
         preferred_name: Option<String>,
+        /// macOS: ask the device for this rate (0 = leave the device default).
+        /// Ignored on Windows, where shared mode stays at the mix rate.
+        requested_rate: u32,
+        /// macOS: try Core Audio hog mode. Ignored on Windows.
+        hog: bool,
         reply: Sender<Result<OpenedInfo, String>>,
     },
     /// WASAPI exclusive PCM. The worker owns the session until the next close/open.
@@ -89,6 +94,17 @@ impl OutputWorker {
         preferred_name: Option<String>,
         timeout: Duration,
     ) -> Result<OpenedInfo, String> {
+        self.open_timeout_ex(buffer, preferred_name, 0, false, timeout)
+    }
+
+    pub fn open_timeout_ex(
+        &self,
+        buffer: Arc<Mutex<SharedBuffer>>,
+        preferred_name: Option<String>,
+        requested_rate: u32,
+        hog: bool,
+        timeout: Duration,
+    ) -> Result<OpenedInfo, String> {
         // Drop any previous stream first so the device is released.
         self.close_timeout(Duration::from_secs(2));
 
@@ -98,6 +114,8 @@ impl OutputWorker {
             .send(OutputRequest::Open {
                 buffer,
                 preferred_name,
+                requested_rate,
+                hog,
                 reply: r_tx,
             })
             .is_err()
@@ -184,13 +202,31 @@ fn output_loop(rx: Receiver<OutputRequest>) {
             OutputRequest::Open {
                 buffer,
                 preferred_name,
+                requested_rate,
+                hog,
                 reply,
             } => {
                 exclusive.stop();
                 hold = None;
                 // Brief settle after close — some WASAPI stacks need it.
                 thread::sleep(Duration::from_millis(80));
-                let result = match OutputDevice::start_shared(buffer, preferred_name.as_deref()) {
+                let opened = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        OutputDevice::start_macos(
+                            buffer,
+                            preferred_name.as_deref(),
+                            requested_rate,
+                            hog,
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = (requested_rate, hog);
+                        OutputDevice::start_shared(buffer, preferred_name.as_deref())
+                    }
+                };
+                let result = match opened {
                     Ok(o) => {
                         let info = OpenedInfo {
                             sample_rate: o.sample_rate,

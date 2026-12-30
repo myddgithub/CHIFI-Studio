@@ -134,7 +134,7 @@ gh release upload hifi-player-v0.2.8 --repo myddgithub/CHIFI-Studio --clobber di
 1. 解压 `CHIFI-Studio-macos-arm64.zip`（Apple Silicon）或 x86_64（Intel）
 2. 打开 `CHIFI Studio.app`；若「已损坏」：`xattr -cr "/解压路径/CHIFI Studio.app"`
 3. 能播本地 PCM；资料库目录：`~/Library/Application Support/HiFiPlayer/`
-4. macOS **没有** WASAPI 独占 / ASIO；输出是 CoreAudio 共享（设计如此）
+4. 设置 → 输出：可选 USB-C 耳放 / DAC；默认跟随源采样率，最高 192 kHz；可勾选 Core Audio 独占（hog）。没有 WASAPI / ASIO / DoP。DSD 转 PCM。设置栏显示实际打开的采样率。
 
 ---
 
