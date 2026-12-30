@@ -38,7 +38,7 @@ struct ConnectView: View {
                 Button(model.busy ? "正在连接…" : "连接") {
                     model.connect()
                 }
-                .disabled(model.host.isEmpty || model.share.isEmpty || model.busy)
+                .disabled(model.host.isEmpty || model.share.isEmpty || model.busy || model.trackLoading)
             }
             if model.connected {
                 Section("浏览") {
@@ -58,7 +58,7 @@ struct ConnectView: View {
                         }
                     }
                     Button("扫描当前文件夹") { model.scanCurrentFolder() }
-                        .disabled(model.busy)
+                        .disabled(model.busy || model.trackLoading)
                 }
             }
             if !model.errorText.isEmpty {

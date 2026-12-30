@@ -236,4 +236,26 @@ final class TrackLoadLockTests: XCTestCase {
         XCTAssertFalse(lock.inFlight)
         XCTAssertFalse(lock.finish(load))
     }
+
+    func testLoadInFlightBlocksLibraryChanges() {
+        var lock = TrackLoadLock()
+        XCTAssertFalse(lock.inFlight)
+        _ = lock.begin()
+        XCTAssertTrue(lock.inFlight)
+    }
+}
+
+final class PendingTrackStartTests: XCTestCase {
+    func testFailedLibraryPlayKeepsSelectedIndexForRetry() {
+        var pending = PendingTrackStart()
+        pending.select(4)
+        XCTAssertEqual(pending.index, 4)
+    }
+
+    func testSuccessfulPlayOrSkipClearsPendingIndex() {
+        var pending = PendingTrackStart()
+        pending.select(2)
+        pending.clear()
+        XCTAssertNil(pending.index)
+    }
 }

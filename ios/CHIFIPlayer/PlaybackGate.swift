@@ -251,3 +251,17 @@ struct TrackLoadLock: Equatable {
         return true
     }
 }
+
+/// Library index of a play that has not opened yet. A retry must reopen that
+/// index, not resume whatever track the decoder still holds.
+struct PendingTrackStart: Equatable {
+    private(set) var index: Int?
+
+    mutating func select(_ index: Int) {
+        self.index = index
+    }
+
+    mutating func clear() {
+        index = nil
+    }
+}

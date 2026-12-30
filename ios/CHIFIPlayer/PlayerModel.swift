@@ -40,6 +40,9 @@ final class PlayerModel: ObservableObject {
     @Published var requestedRate: UInt32 = 48_000
     @Published var errorText = ""
     @Published var busy = false
+    /// True while a track load or skip is in flight. Connect and scan stay
+    /// disabled for that interval without sharing the load lock.
+    @Published var trackLoading = false
 
     private let engineQueue = DispatchQueue(label: "studio.chifi.engine")
     /// Bumped whenever playback must stay stopped. A start queued before that
@@ -57,6 +60,8 @@ final class PlayerModel: ObservableObject {
     private var gate = PlaybackGate()
     /// Track loads and skips use their own lock. Connect and scan keep `busy`.
     private var trackLoad = TrackLoadLock()
+    /// Selected library index waiting for output to open.
+    private var pendingPlay = PendingTrackStart()
     private var routeObserver: NSObjectProtocol?
     private var configObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
@@ -93,6 +98,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func connect() {
+        guard !trackLoad.inFlight else { return }
         busy = true
         errorText = ""
         let host = host, share = share, user = user, password = password, root = root
@@ -134,6 +140,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func scanCurrentFolder() {
+        guard !trackLoad.inFlight else { return }
         busy = true
         let folder = folder
         engineQueue.async {
@@ -155,7 +162,8 @@ final class PlayerModel: ObservableObject {
             errorText = "通话或系统占用音频时无法开始播放"
             return
         }
-        let load = trackLoad.begin()
+        pendingPlay.select(index)
+        let load = beginTrackLoad()
         errorText = ""
         engineQueue.async {
             let prepared = Engine.prepare(index)
@@ -164,11 +172,11 @@ final class PlayerModel: ObservableObject {
                 let pcm = (Engine.decodeList(prepared) as PrepareInfo?)?.pcmRate ?? 0
                 self.intendedPcmRate = pcm
                 guard self.gate.wantsPlayback else {
-                    self.trackLoad.finish(load)
+                    self.finishTrackLoad(load)
                     return
                 }
                 guard self.reopenOutput(), self.gate.allowsDecoderResume(outputOpened: self.audio.isRunning) else {
-                    self.trackLoad.finish(load)
+                    self.finishTrackLoad(load)
                     if self.gate.phase == .starting, self.errorText.isEmpty {
                         self.errorText = "无法重新打开音频输出"
                     }
@@ -183,13 +191,15 @@ final class PlayerModel: ObservableObject {
                     let lyricJSON = Engine.lyrics()
                     let decoderPlaying = chifi_is_playing()
                     Task { @MainActor in
-                        guard self.trackLoad.finish(load) else { return }
+                        guard self.finishTrackLoad(load) else { return }
                         if result != "ok" {
                             self.errorText = result
                             self.gate.playFailed()
+                            self.pendingPlay.clear()
                         } else if self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning {
                             self.gate.markPlaying()
                             self.status.playing = true
+                            self.pendingPlay.clear()
                         } else {
                             self.enqueuePause()
                             self.status.playing = false
@@ -211,9 +221,13 @@ final class PlayerModel: ObservableObject {
             return
         } else if gate.phase == .starting {
             // A failed reopen leaves the gate starting after the load ends.
-            // Play retries and resets the reopen budget.
-            _ = gate.userStartedPlay()
-            finishPendingPlayback()
+            // Retry the selected library track when that start never opened.
+            if let index = pendingPlay.index {
+                play(index)
+            } else {
+                _ = gate.userStartedPlay()
+                finishPendingPlayback()
+            }
         } else if status.title.isEmpty {
             if !tracks.isEmpty { play(0) }
         } else {
@@ -232,7 +246,8 @@ final class PlayerModel: ObservableObject {
     private func skipTrack(_ change: @escaping () -> String) {
         let action = gate.userSkippedTrack()
         guard action != .ignore else { return }
-        let load = trackLoad.begin()
+        pendingPlay.clear()
+        let load = beginTrackLoad()
         if action == .play {
             _ = reopenOutput()
         }
@@ -246,7 +261,7 @@ final class PlayerModel: ObservableObject {
             let statusJSON = Engine.status()
             let decoderPlaying = chifi_is_playing()
             Task { @MainActor in
-                guard self.trackLoad.finish(load) else { return }
+                guard self.finishTrackLoad(load) else { return }
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
                 if action == .play, self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning {
                     self.gate.markPlaying()
@@ -368,6 +383,7 @@ final class PlayerModel: ObservableObject {
     private func pausePlayback(userInitiated: Bool) {
         if userInitiated {
             gate.userPaused()
+            pendingPlay.clear()
         }
         status.playing = false
         enqueuePause()
@@ -413,6 +429,21 @@ final class PlayerModel: ObservableObject {
         engineQueue.async { chifi_pause() }
     }
 
+    private func beginTrackLoad() -> UInt64 {
+        let load = trackLoad.begin()
+        trackLoading = true
+        return load
+    }
+
+    @discardableResult
+    private func finishTrackLoad(_ load: UInt64) -> Bool {
+        let finished = trackLoad.finish(load)
+        if finished {
+            trackLoading = false
+        }
+        return finished
+    }
+
     private func refresh() {
         guard !refreshing else { return }
         refreshing = true
@@ -438,7 +469,7 @@ final class PlayerModel: ObservableObject {
                     }
                     // A load or skip owns the decoder until the new track is
                     // open. Recovery must not resume the track that is still loaded.
-                    if self.gate.wantsPlayback, !self.trackLoad.inFlight {
+                    if self.gate.wantsPlayback, !self.trackLoad.inFlight, self.pendingPlay.index == nil {
                         if rateChanged || self.gate.phase != .playing || !self.audio.isRunning {
                             self.finishPendingPlayback()
                         }
