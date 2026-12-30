@@ -1,4 +1,6 @@
 pub mod asio_dsd;
+#[cfg(target_os = "macos")]
+pub mod coreaudio_hal;
 pub mod decoder;
 pub mod dsd;
 pub mod dsd_out;
@@ -6,6 +8,7 @@ pub mod dsd_out;
 mod dsd_queue_tests;
 pub mod dsp;
 pub mod exclusive_plan;
+pub mod mac_rate;
 pub mod output;
 pub mod output_worker;
 pub mod pitch;

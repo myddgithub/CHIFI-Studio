@@ -62,6 +62,10 @@ pub enum EngineCommand {
     SetPreferExclusive(bool),
     /// Bit-perfect direct output: exclusive at the file rate and no DSP.
     SetDirect(bool),
+    /// macOS: follow the file sample rate, capped by `SetMaxOutputRate`.
+    SetFollowSourceRate(bool),
+    /// macOS: highest output rate. Values above 192 kHz are stored as 192 kHz.
+    SetMaxOutputRate(u32),
     /// `None` plays on this PC. A target is used on the next `LoadAndPlay`.
     SetCast(Option<crate::cast::CastTarget>),
     Shutdown,
@@ -253,6 +257,69 @@ fn publish_open(
     ));
 }
 
+fn mac_native_rate(path: Option<&std::path::Path>, is_dsd: bool) -> u32 {
+    if is_dsd {
+        super::mac_rate::MAC_DSD_PCM_HZ
+    } else {
+        path.map(file_pcm_rate).unwrap_or(0)
+    }
+}
+
+fn mac_requested_rate(follow: bool, max_hz: u32, native: u32) -> u32 {
+    if !follow {
+        return 0;
+    }
+    if native == 0 {
+        return 0;
+    }
+    native.min(super::mac_rate::clamp_max_rate(max_hz))
+}
+
+fn direct_decision(
+    path: Option<&std::path::Path>,
+    direct_out: bool,
+    exclusive: bool,
+    dsd_direct: bool,
+    decoded_sr: u32,
+    opened_sr: u32,
+) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let is_dsd = super::dsd::is_dsd_file(path) || super::dsd::parse_sacd_path(path).is_some();
+    let native = if cfg!(target_os = "macos") {
+        mac_native_rate(Some(path), is_dsd)
+    } else if is_dsd {
+        0
+    } else {
+        file_pcm_rate(path)
+    };
+    super::mac_rate::direct_output_applied(
+        direct_out,
+        exclusive,
+        dsd_direct,
+        is_dsd,
+        native,
+        opened_sr,
+        decoded_sr,
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn store_direct(
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    path: Option<&std::path::Path>,
+    direct_out: bool,
+    exclusive: bool,
+    dsd_direct: bool,
+    decoded_sr: u32,
+    opened_sr: u32,
+) {
+    buffer.lock().direct = direct_decision(
+        path, direct_out, exclusive, dsd_direct, decoded_sr, opened_sr,
+    );
+}
+
 fn reopen_shared(
     worker: &OutputWorker,
     buffer: &Arc<Mutex<SharedBuffer>>,
@@ -260,19 +327,34 @@ fn reopen_shared(
     pcm_sr: &mut u32,
     output_open: &mut bool,
     preferred: Option<&str>,
+    requested_rate: u32,
+    hog: bool,
 ) -> bool {
     *output_open = false;
     buffer.lock().stream_ok.store(false, Ordering::SeqCst);
     snap.lock().status = "正在打开音频设备…".into();
-    match worker.open_timeout(
-        buffer.clone(),
-        preferred.map(str::to_string),
-        Duration::from_secs(8),
-    ) {
+    let opened = if requested_rate == 0 && !hog {
+        worker.open_timeout(
+            buffer.clone(),
+            preferred.map(str::to_string),
+            Duration::from_secs(8),
+        )
+    } else {
+        worker.open_timeout_ex(
+            buffer.clone(),
+            preferred.map(str::to_string),
+            requested_rate,
+            hog,
+            Duration::from_secs(8),
+        )
+    };
+    match opened {
         Ok(info) => {
             publish_open(&info, buffer, snap, pcm_sr, output_open, preferred);
-            // Shared output is never bit-perfect.
-            buffer.lock().direct = false;
+            // Shared output is never bit-perfect. Hog mode on Mac can be.
+            if !info.exclusive {
+                buffer.lock().direct = false;
+            }
             true
         }
         Err(e) => {
@@ -313,10 +395,11 @@ fn open_for_pcm(
     preferred: Option<&str>,
     prefer_exclusive: bool,
     native_rate: u32,
+    follow_source_rate: bool,
+    max_output_rate: u32,
+    mac_open_request: &mut u32,
 ) -> Result<Option<String>, ()> {
     *pcm_exclusive = false;
-    #[cfg(not(windows))]
-    let _ = native_rate;
     #[cfg(windows)]
     let bluetooth = super::wasapi::render_target_is_bluetooth(preferred);
     #[cfg(not(windows))]
@@ -336,15 +419,26 @@ fn open_for_pcm(
             Ok(info) => {
                 publish_open(&info, buffer, snap, pcm_sr, output_open, preferred);
                 *pcm_exclusive = true;
+                *mac_open_request = 0;
                 return Ok(None);
             }
             Err(e) => {
                 let reason = one_line(&e);
                 elog(&format!("exclusive pcm declined: {reason}"));
-                if !reopen_shared(worker, buffer, snap, pcm_sr, output_open, preferred) {
+                if !reopen_shared(
+                    worker,
+                    buffer,
+                    snap,
+                    pcm_sr,
+                    output_open,
+                    preferred,
+                    0,
+                    false,
+                ) {
                     return Err(());
                 }
                 *pcm_exclusive = false;
+                *mac_open_request = 0;
                 if reason.contains("蓝牙音箱保持共享模式") {
                     return Ok(None);
                 }
@@ -355,8 +449,32 @@ fn open_for_pcm(
             }
         }
     }
-    if reopen_shared(worker, buffer, snap, pcm_sr, output_open, preferred) {
-        *pcm_exclusive = false;
+    let requested = if cfg!(target_os = "macos") {
+        mac_requested_rate(follow_source_rate, max_output_rate, native_rate)
+    } else {
+        0
+    };
+    let hog = cfg!(target_os = "macos") && prefer_exclusive && !bluetooth;
+    if hog {
+        snap.lock().status = "正在尝试 Core Audio 独占…".into();
+    }
+    if reopen_shared(
+        worker,
+        buffer,
+        snap,
+        pcm_sr,
+        output_open,
+        preferred,
+        requested,
+        hog,
+    ) {
+        *pcm_exclusive = snap.lock().exclusive;
+        *mac_open_request = requested;
+        if hog && !*pcm_exclusive {
+            let mut s = snap.lock();
+            s.status = format!("独占未打开，改用共享 · {}", s.status);
+            return Ok(Some("hog declined".into()));
+        }
         Ok(None)
     } else {
         Err(())
@@ -370,11 +488,17 @@ fn pcm_play_status(
     fallback: Option<&str>,
 ) -> String {
     if pcm_exclusive {
-        format!("播放中 · WASAPI Exclusive · {sr} Hz")
+        if cfg!(target_os = "macos") {
+            format!("播放中 · CoreAudio Exclusive · {sr} Hz")
+        } else {
+            format!("播放中 · WASAPI Exclusive · {sr} Hz")
+        }
     } else if let Some(reason) = fallback {
         format!("播放中 · 独占未打开（{reason}），改用共享 · {sr} Hz")
     } else if prefer_exclusive {
         format!("播放中 · 共享模式 · {sr} Hz")
+    } else if cfg!(target_os = "macos") {
+        format!("playing · {sr} Hz")
     } else {
         "playing".into()
     }
@@ -463,6 +587,12 @@ fn retarget_output(
     force_playing: bool,
     prefer_exclusive: bool,
     pcm_exclusive: &mut bool,
+    follow_source_rate: bool,
+    max_output_rate: u32,
+    mac_open_request: &mut u32,
+    direct_out: bool,
+    dsd_direct: bool,
+    decoded_sr: &mut u32,
 ) {
     let old_sr = *pcm_sr;
     let (pos, was_playing) = {
@@ -475,7 +605,17 @@ fn retarget_output(
         (pos, (b.playing && !b.finished) || force_playing)
     };
     buffer.lock().playing = false;
-    let native = current_path.as_ref().map(|p| file_pcm_rate(p)).unwrap_or(0);
+    let native = current_path
+        .as_ref()
+        .map(|p| {
+            let dsd = super::dsd::is_dsd_file(p) || super::dsd::parse_sacd_path(p).is_some();
+            if cfg!(target_os = "macos") {
+                mac_native_rate(Some(p), dsd)
+            } else {
+                file_pcm_rate(p)
+            }
+        })
+        .unwrap_or(0);
     let fallback = match open_for_pcm(
         worker,
         buffer,
@@ -486,10 +626,14 @@ fn retarget_output(
         preferred,
         prefer_exclusive,
         native,
+        follow_source_rate,
+        max_output_rate,
+        mac_open_request,
     ) {
         Ok(reason) => reason,
         Err(()) => {
             *shared_needs_reopen = true;
+            buffer.lock().direct = false;
             return;
         }
     };
@@ -505,6 +649,16 @@ fn retarget_output(
             match decoder::decode_file(&path, *pcm_sr) {
                 Ok(decoded) => {
                     *duration = decoded.duration_secs;
+                    *decoded_sr = *pcm_sr;
+                    store_direct(
+                        buffer,
+                        Some(path.as_path()),
+                        direct_out,
+                        *pcm_exclusive,
+                        dsd_direct,
+                        *decoded_sr,
+                        *pcm_sr,
+                    );
                     let frame = (pos.max(0.0) * *pcm_sr as f64) as usize;
                     let dev = snap.lock().device_name.clone();
                     {
@@ -533,7 +687,11 @@ fn retarget_output(
                         _ => format!("{dev_now} · {} Hz", *pcm_sr),
                     };
                     s.status = if *pcm_exclusive {
-                        format!("{base} · WASAPI Exclusive")
+                        if cfg!(target_os = "macos") {
+                            format!("{base} · CoreAudio Exclusive")
+                        } else {
+                            format!("{base} · WASAPI Exclusive")
+                        }
                     } else if let Some(reason) = fallback.as_deref() {
                         format!("独占未打开（{reason}），改用共享 · {base}")
                     } else {
@@ -542,14 +700,30 @@ fn retarget_output(
                 }
                 Err(e) => {
                     elog(&format!("redecode after device switch: {e:#}"));
+                    // Old samples stay in the buffer. They were not decoded
+                    // for the rate now open, so direct must stay off.
+                    buffer.lock().direct = false;
                     let mut s = snap.lock();
                     s.error = Some(format!("{e:#}"));
                     s.status = "decode error".into();
                 }
             }
+        } else {
+            buffer.lock().direct = false;
         }
-    } else if was_playing {
-        buffer.lock().playing = true;
+    } else {
+        store_direct(
+            buffer,
+            current_path.as_deref(),
+            direct_out,
+            *pcm_exclusive,
+            dsd_direct,
+            *decoded_sr,
+            *pcm_sr,
+        );
+        if was_playing {
+            buffer.lock().playing = true;
+        }
     }
     *target_sr = *pcm_sr;
 }
@@ -586,6 +760,14 @@ struct EngineLoop {
     pcm_sr: u32,
     preferred_output: Option<String>,
     prefer_exclusive: bool,
+    follow_source_rate: bool,
+    max_output_rate: u32,
+    /// Rate last asked of the Mac device. Compared with the next request so a
+    /// fallback open is reused instead of reopened for every track.
+    mac_open_request: u32,
+    /// Rate the samples now in the buffer were decoded for. Direct stays off
+    /// when this does not match the rate the stream actually opened.
+    decoded_sr: u32,
     direct_out: bool,
     pcm_exclusive: bool,
     last_default_name: Option<String>,
@@ -629,6 +811,24 @@ struct EngineLoop {
 }
 
 impl EngineLoop {
+    /// Recompute `direct` from the track and the rate the stream actually opened.
+    /// Call after every open, retarget, primed reuse, and gapless swap.
+    fn refresh_direct(&self) {
+        self.refresh_direct_for(self.current_path.as_deref());
+    }
+
+    fn refresh_direct_for(&self, path: Option<&std::path::Path>) {
+        store_direct(
+            &self.buffer,
+            path,
+            self.direct_out,
+            self.pcm_exclusive,
+            self.dsd_direct,
+            self.decoded_sr,
+            self.pcm_sr,
+        );
+    }
+
     fn new(snap: Arc<Mutex<PlayerSnapshot>>) -> Self {
         elog("engine_loop enter");
         let buffer = Arc::new(Mutex::new(SharedBuffer::new(48000.0)));
@@ -648,6 +848,10 @@ impl EngineLoop {
         // Saved render-endpoint name. `None` follows the OS default on each open.
         let preferred_output: Option<String> = None;
         let prefer_exclusive = false;
+        let follow_source_rate = true;
+        let max_output_rate = super::mac_rate::MAC_DAC_MAX_HZ;
+        let mac_open_request = 0;
+        let decoded_sr = 0;
         let direct_out = false;
         let pcm_exclusive = false;
         let last_default_name: Option<String> = None;
@@ -701,6 +905,10 @@ impl EngineLoop {
             pcm_sr,
             preferred_output,
             prefer_exclusive,
+            follow_source_rate,
+            max_output_rate,
+            mac_open_request,
+            decoded_sr,
             direct_out,
             pcm_exclusive,
             last_default_name,
@@ -863,6 +1071,8 @@ impl EngineLoop {
                 EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
                 EngineCommand::SetPreferExclusive(on) => format!("SetPreferExclusive {on}"),
                 EngineCommand::SetDirect(on) => format!("SetDirect {on}"),
+                EngineCommand::SetFollowSourceRate(on) => format!("SetFollowSourceRate {on}"),
+                EngineCommand::SetMaxOutputRate(hz) => format!("SetMaxOutputRate {hz}"),
                 EngineCommand::SetCast(target) => format!(
                     "SetCast {}",
                     target.as_ref().map(|t| t.label()).unwrap_or("local")
@@ -966,6 +1176,12 @@ impl EngineLoop {
                         false,
                         self.prefer_exclusive,
                         &mut self.pcm_exclusive,
+                        self.follow_source_rate,
+                        self.max_output_rate,
+                        &mut self.mac_open_request,
+                        self.direct_out,
+                        self.dsd_direct,
+                        &mut self.decoded_sr,
                     );
                 }
                 EngineCommand::SetPreferExclusive(on) => {
@@ -977,7 +1193,11 @@ impl EngineLoop {
                     }
                     if !self.output_open && self.current_path.is_none() {
                         if on {
-                            self.snap.lock().status = "下次播放优先 WASAPI 独占".into();
+                            self.snap.lock().status = if cfg!(target_os = "macos") {
+                                "下次播放优先 Core Audio 独占".into()
+                            } else {
+                                "下次播放优先 WASAPI 独占".into()
+                            };
                         }
                         continue;
                     }
@@ -1001,13 +1221,94 @@ impl EngineLoop {
                         false,
                         self.prefer_exclusive,
                         &mut self.pcm_exclusive,
+                        self.follow_source_rate,
+                        self.max_output_rate,
+                        &mut self.mac_open_request,
+                        self.direct_out,
+                        self.dsd_direct,
+                        &mut self.decoded_sr,
+                    );
+                }
+                EngineCommand::SetFollowSourceRate(on) => {
+                    self.follow_source_rate = on;
+                    elog(&format!("follow source rate {on}"));
+                    if self.dsd_direct {
+                        self.snap.lock().status = "采样率跟随已记下，下一首生效".into();
+                        continue;
+                    }
+                    if !self.output_open && self.current_path.is_none() {
+                        continue;
+                    }
+                    self.lost_while_playing = false;
+                    retarget_output(
+                        &self.output_worker,
+                        &self.buffer,
+                        &self.snap,
+                        &mut self.pcm_sr,
+                        &mut self.target_sr,
+                        &mut self.output_open,
+                        &mut self.shared_needs_reopen,
+                        self.preferred_output.as_deref(),
+                        &self.current_path,
+                        &mut self.duration,
+                        &mut self.primed_next,
+                        &mut self.prime_rx,
+                        &mut self.current_decode,
+                        &mut self.stall_ticks,
+                        &mut self.stall_cursor,
+                        false,
+                        self.prefer_exclusive,
+                        &mut self.pcm_exclusive,
+                        self.follow_source_rate,
+                        self.max_output_rate,
+                        &mut self.mac_open_request,
+                        self.direct_out,
+                        self.dsd_direct,
+                        &mut self.decoded_sr,
+                    );
+                }
+                EngineCommand::SetMaxOutputRate(hz) => {
+                    self.max_output_rate = super::mac_rate::clamp_max_rate(hz);
+                    elog(&format!("max output rate {}", self.max_output_rate));
+                    if self.dsd_direct {
+                        self.snap.lock().status = "最高采样率已记下，下一首生效".into();
+                        continue;
+                    }
+                    if !self.output_open && self.current_path.is_none() {
+                        continue;
+                    }
+                    self.lost_while_playing = false;
+                    retarget_output(
+                        &self.output_worker,
+                        &self.buffer,
+                        &self.snap,
+                        &mut self.pcm_sr,
+                        &mut self.target_sr,
+                        &mut self.output_open,
+                        &mut self.shared_needs_reopen,
+                        self.preferred_output.as_deref(),
+                        &self.current_path,
+                        &mut self.duration,
+                        &mut self.primed_next,
+                        &mut self.prime_rx,
+                        &mut self.current_decode,
+                        &mut self.stall_ticks,
+                        &mut self.stall_cursor,
+                        false,
+                        self.prefer_exclusive,
+                        &mut self.pcm_exclusive,
+                        self.follow_source_rate,
+                        self.max_output_rate,
+                        &mut self.mac_open_request,
+                        self.direct_out,
+                        self.dsd_direct,
+                        &mut self.decoded_sr,
                     );
                 }
                 EngineCommand::SetDirect(on) => {
                     self.direct_out = on;
-                    let applied =
-                        on && self.pcm_exclusive && !self.dsd_direct && self.current_path.is_some();
-                    self.buffer.lock().direct = applied;
+                    self.refresh_direct();
+                    let applied = self.buffer.lock().direct;
                     elog(&format!("direct {on} applied={applied}"));
                     let mut s = self.snap.lock();
                     s.status = if on && !applied {
@@ -1262,6 +1563,9 @@ impl EngineLoop {
                 self.prefer_exclusive,
                 self.pcm_exclusive,
                 self.pcm_sr,
+                self.follow_source_rate,
+                self.max_output_rate,
+                self.mac_open_request,
             );
             publish_page(
                 &self.buffer,
@@ -1338,6 +1642,12 @@ impl EngineLoop {
                 false,
                 self.prefer_exclusive,
                 &mut self.pcm_exclusive,
+                self.follow_source_rate,
+                self.max_output_rate,
+                &mut self.mac_open_request,
+                self.direct_out,
+                self.dsd_direct,
+                &mut self.decoded_sr,
             );
             return;
         }
@@ -1359,7 +1669,13 @@ impl EngineLoop {
             &names,
         );
         if let super::output::HotplugAction::Reopen { resume_lost } = action {
+            let mac_device_gone = cfg!(target_os = "macos")
+                && resume_lost
+                && open_name.as_deref().is_some_and(|name| {
+                    super::output::resolve_output_name(&names, Some(name)).is_none()
+                });
             if super::exclusive_plan::exclusive_blocks_hotplug(self.dsd_direct, self.pcm_exclusive)
+                && !mac_device_gone
             {
                 self.snap.lock().status = if self.dsd_direct {
                     "输出设备有变化，下一首 PCM 生效".into()
@@ -1389,8 +1705,13 @@ impl EngineLoop {
                 force,
                 self.prefer_exclusive,
                 &mut self.pcm_exclusive,
+                self.follow_source_rate,
+                self.max_output_rate,
+                &mut self.mac_open_request,
+                self.direct_out,
+                self.dsd_direct,
+                &mut self.decoded_sr,
             );
-            self.buffer.lock().direct = self.direct_out && self.pcm_exclusive && !self.dsd_direct;
             self.lost_while_playing = false;
         }
     }
@@ -1445,7 +1766,15 @@ impl EngineLoop {
                     let native = self
                         .current_path
                         .as_ref()
-                        .map(|p| file_pcm_rate(p))
+                        .map(|p| {
+                            let dsd = super::dsd::is_dsd_file(p)
+                                || super::dsd::parse_sacd_path(p).is_some();
+                            if cfg!(target_os = "macos") {
+                                mac_native_rate(Some(p), dsd)
+                            } else {
+                                file_pcm_rate(p)
+                            }
+                        })
                         .unwrap_or(0);
                     if open_for_pcm(
                         &self.output_worker,
@@ -1457,6 +1786,9 @@ impl EngineLoop {
                         self.preferred_output.as_deref(),
                         self.prefer_exclusive,
                         native,
+                        self.follow_source_rate,
+                        self.max_output_rate,
+                        &mut self.mac_open_request,
                     )
                     .is_err()
                     {
@@ -1469,26 +1801,34 @@ impl EngineLoop {
                     self.stall_cursor = usize::MAX;
                     if self.pcm_sr != old_sr {
                         if let Some(path) = self.current_path.clone() {
-                            if let Ok(decoded) = decoder::decode_file(&path, self.pcm_sr) {
-                                self.duration = decoded.duration_secs;
-                                let frame = (pos.max(0.0) * self.pcm_sr as f64) as usize;
-                                {
-                                    let mut b = self.buffer.lock();
-                                    b.samples = decoded.samples;
-                                    b.base_frames = 0;
-                                    b.input_done = true;
-                                    self.current_decode = None;
-                                    let max_c = b.samples.len().saturating_sub(2);
-                                    b.cursor = (frame * 2).min(max_c);
-                                    b.finished = false;
-                                    b.playing = false;
-                                    b.rate_frac = 0.0;
-                                    b.reset_fx();
+                            match decoder::decode_file(&path, self.pcm_sr) {
+                                Ok(decoded) => {
+                                    self.duration = decoded.duration_secs;
+                                    self.decoded_sr = self.pcm_sr;
+                                    self.refresh_direct();
+                                    let frame = (pos.max(0.0) * self.pcm_sr as f64) as usize;
+                                    {
+                                        let mut b = self.buffer.lock();
+                                        b.samples = decoded.samples;
+                                        b.base_frames = 0;
+                                        b.input_done = true;
+                                        self.current_decode = None;
+                                        let max_c = b.samples.len().saturating_sub(2);
+                                        b.cursor = (frame * 2).min(max_c);
+                                        b.finished = false;
+                                        b.playing = false;
+                                        b.rate_frac = 0.0;
+                                        b.reset_fx();
+                                    }
+                                    let mut s = self.snap.lock();
+                                    s.duration_secs = self.duration;
+                                    s.sample_rate = self.pcm_sr;
+                                    s.position_secs = pos;
                                 }
-                                let mut s = self.snap.lock();
-                                s.duration_secs = self.duration;
-                                s.sample_rate = self.pcm_sr;
-                                s.position_secs = pos;
+                                Err(e) => {
+                                    elog(&format!("resume redecode: {e:#}"));
+                                    self.buffer.lock().direct = false;
+                                }
                             }
                         }
                     }
@@ -1496,6 +1836,9 @@ impl EngineLoop {
                     elog("resume: output reopened");
                 }
             }
+            // Decide direct before playback resumes. A failed redecode leaves
+            // samples from the previous rate, so the bypass stays off.
+            self.refresh_direct();
             let need_restart = {
                 let b = self.buffer.lock();
                 !b.samples.is_empty()
@@ -1648,6 +1991,7 @@ impl EngineLoop {
                             b.playing = false;
                             b.reset_fx();
                             self.current_decode = Some(st);
+                            self.decoded_sr = self.target_sr;
                             self.page_shown = None;
                             self.seek_need = None;
                             reopened = true;
@@ -1714,7 +2058,13 @@ impl EngineLoop {
         if self.try_cast_load(&path) {
             return;
         }
-        let native_rate = if is_dsd { 0 } else { file_pcm_rate(&path) };
+        let native_rate = if cfg!(target_os = "macos") {
+            mac_native_rate(Some(&path), is_dsd)
+        } else if is_dsd {
+            0
+        } else {
+            file_pcm_rate(&path)
+        };
         // DoP needs the endpoint free. PCM-mode DSD does not.
         let dop_later = is_dsd && super::dsd_out::dop_possible(&path, self.dsd_mode);
         // Keep a healthy exclusive PCM stream for same-rate PCM and for
@@ -1724,7 +2074,16 @@ impl EngineLoop {
             && self.output_open
             && !stream_dead
             && !was_exclusive
-            && (is_dsd || native_rate == 0 || native_rate == self.pcm_sr);
+            && if cfg!(target_os = "macos") && self.follow_source_rate {
+                native_rate == 0
+                    || mac_requested_rate(
+                        self.follow_source_rate,
+                        self.max_output_rate,
+                        native_rate,
+                    ) == self.mac_open_request
+            } else {
+                is_dsd || native_rate == 0 || native_rate == self.pcm_sr
+            };
         if self.pcm_exclusive && !keep_exclusive {
             self.output_worker.close_timeout(Duration::from_secs(2));
             self.output_open = false;
@@ -1753,8 +2112,10 @@ impl EngineLoop {
             self.current_path = Some(path.clone());
             self.target_sr = self.pcm_sr;
             self.dsd_direct = false;
+            self.decoded_sr = ready.sample_rate;
             self.current_decode = ready.stream;
             self.auto_start = true;
+            self.refresh_direct();
             {
                 let mut b = self.buffer.lock();
                 b.samples = ready.samples;
@@ -1817,7 +2178,18 @@ impl EngineLoop {
                 || was_exclusive
                 || self.shared_needs_reopen
                 || stream_dead
-                || (!self.prefer_exclusive && self.pcm_exclusive);
+                || (!self.prefer_exclusive && self.pcm_exclusive)
+                || (cfg!(target_os = "macos")
+                    && super::mac_rate::mac_needs_rate_reopen(
+                        self.follow_source_rate,
+                        self.output_open,
+                        self.mac_open_request,
+                        mac_requested_rate(
+                            self.follow_source_rate,
+                            self.max_output_rate,
+                            native_rate,
+                        ),
+                    ));
             if need && !asio_will_take {
                 self.shared_needs_reopen = false;
                 match open_for_pcm(
@@ -1830,6 +2202,9 @@ impl EngineLoop {
                     self.preferred_output.as_deref(),
                     self.prefer_exclusive,
                     native_rate,
+                    self.follow_source_rate,
+                    self.max_output_rate,
+                    &mut self.mac_open_request,
                 ) {
                     Ok(reason) => exclusive_fallback = reason,
                     Err(()) => {
@@ -1839,13 +2214,6 @@ impl EngineLoop {
                 }
             }
             self.target_sr = self.pcm_sr;
-            // Direct output only when this stream is exclusive at
-            // the file's own rate; DSD conversion goes through DSP.
-            let direct_applied = self.direct_out && self.pcm_exclusive && !is_dsd;
-            self.buffer.lock().direct = direct_applied;
-            if self.direct_out && !direct_applied {
-                elog("direct requested but not applied (needs exclusive PCM)");
-            }
         }
         let needs_transcode = !is_dsd && crate::transcode::needs_ffmpeg(&path);
         if needs_transcode {
@@ -1886,6 +2254,9 @@ impl EngineLoop {
                 self.preferred_output.as_deref(),
                 self.prefer_exclusive || self.dsd_mode.wants_bitperfect(),
                 0,
+                self.follow_source_rate,
+                self.max_output_rate,
+                &mut self.mac_open_request,
             ) {
                 Ok(reason) => exclusive_fallback = reason,
                 Err(()) => return,
@@ -1925,7 +2296,12 @@ impl EngineLoop {
                     self.current_path = Some(path.clone());
                     self.target_sr = self.pcm_sr;
                     self.dsd_direct = false;
+                    self.decoded_sr = self.pcm_sr;
                     self.auto_start = true;
+                    self.refresh_direct();
+                    if self.direct_out && !self.buffer.lock().direct {
+                        elog("direct requested but not applied (needs exclusive PCM)");
+                    }
                     {
                         let mut b = self.buffer.lock();
                         b.samples = decoded.samples;
@@ -1964,8 +2340,13 @@ impl EngineLoop {
                     self.current_path = Some(path.clone());
                     self.target_sr = self.pcm_sr;
                     self.dsd_direct = false;
+                    self.decoded_sr = self.pcm_sr;
                     self.current_decode = Some(stream);
                     self.auto_start = true;
+                    self.refresh_direct();
+                    if self.direct_out && !self.buffer.lock().direct {
+                        elog("direct requested but not applied (needs exclusive PCM)");
+                    }
                     {
                         let mut b = self.buffer.lock();
                         b.samples.clear();
@@ -2090,6 +2471,8 @@ impl EngineLoop {
                         s.pitch = PitchContour::empty();
                         s.live_spectrogram = SpecGram::empty();
                         s.live_pitch = PitchContour::empty();
+                        drop(s);
+                        self.refresh_direct();
                         return true;
                     }
                     Err(e) => {
@@ -2222,6 +2605,7 @@ impl EngineLoop {
                     s.live_pitch = PitchContour::empty();
                     self.native_dsd = Some(session);
                     self.asio_closed_logged = false;
+                    self.refresh_direct();
                     return true;
                 }
                 None => {
@@ -2298,6 +2682,8 @@ impl EngineLoop {
                             s.pitch = PitchContour::empty();
                             s.live_spectrogram = SpecGram::empty();
                             s.live_pitch = PitchContour::empty();
+                            drop(s);
+                            self.refresh_direct();
                             true
                         }
                         Err(e) => {
@@ -2498,7 +2884,10 @@ impl EngineLoop {
                 let finished_now = self.buffer.lock().finished;
                 if finished_now {
                     if let Some(ready) = self.primed_next.take() {
-                        if self.pcm_exclusive && ready.sample_rate != self.pcm_sr {
+                        if (self.pcm_exclusive
+                            || (cfg!(target_os = "macos") && self.follow_source_rate))
+                            && ready.sample_rate != self.pcm_sr
+                        {
                             let want = ready.sample_rate;
                             if open_for_pcm(
                                 &self.output_worker,
@@ -2510,6 +2899,9 @@ impl EngineLoop {
                                 self.preferred_output.as_deref(),
                                 self.prefer_exclusive,
                                 want,
+                                self.follow_source_rate,
+                                self.max_output_rate,
+                                &mut self.mac_open_request,
                             )
                             .is_err()
                             {
@@ -2521,6 +2913,11 @@ impl EngineLoop {
                         if ready.sample_rate == self.pcm_sr {
                             self.duration = ready.duration_secs.max(0.001);
                             self.current_decode = ready.stream;
+                            self.current_path = Some(path.clone());
+                            self.target_sr = self.pcm_sr;
+                            self.dsd_direct = false;
+                            self.decoded_sr = ready.sample_rate;
+                            self.refresh_direct();
                             {
                                 let mut b = self.buffer.lock();
                                 b.samples = ready.samples;
@@ -2537,6 +2934,11 @@ impl EngineLoop {
                                 Ok(stream) => {
                                     self.duration = stream.duration_secs().max(0.001);
                                     self.current_decode = Some(stream);
+                                    self.current_path = Some(path.clone());
+                                    self.target_sr = self.pcm_sr;
+                                    self.dsd_direct = false;
+                                    self.decoded_sr = self.pcm_sr;
+                                    self.refresh_direct();
                                     let mut b = self.buffer.lock();
                                     b.samples.clear();
                                     b.base_frames = 0;
@@ -2548,6 +2950,13 @@ impl EngineLoop {
                                 }
                                 Err(e) => {
                                     elog(&format!("gapless redecode: {e:#}"));
+                                    // The next track never replaced the buffer.
+                                    // Leave current_path on the samples still
+                                    // held, mark those samples as no longer
+                                    // matching the open rate, and keep direct
+                                    // off until a later successful decode.
+                                    self.decoded_sr = 0;
+                                    self.buffer.lock().direct = false;
                                     return false;
                                 }
                             }
@@ -2566,9 +2975,6 @@ impl EngineLoop {
                                 }
                             }
                         }
-                        self.current_path = Some(path.clone());
-                        self.target_sr = self.pcm_sr;
-                        self.dsd_direct = false;
                         self.auto_start = true;
                         self.page_shown = None;
                         self.page_complete = false;
@@ -2871,6 +3277,9 @@ fn maybe_start_prime(
     prefer_exclusive: bool,
     pcm_exclusive: bool,
     pcm_sr: u32,
+    follow_source_rate: bool,
+    max_output_rate: u32,
+    mac_open_request: u32,
 ) {
     if prime_rx.is_some() || prime_wait.is_none() {
         return;
@@ -2890,11 +3299,28 @@ fn maybe_start_prime(
     let Some(path) = prime_wait.take() else {
         return;
     };
-    let native = decoder::probe_info(&path)
-        .map(|info| info.sample_rate)
-        .unwrap_or(0);
-    let sr =
-        super::exclusive_plan::prime_target_rate(prefer_exclusive, pcm_exclusive, pcm_sr, native);
+    let native = if cfg!(target_os = "macos") {
+        let is_dsd = super::dsd::is_dsd_file(&path) || super::dsd::parse_sacd_path(&path).is_some();
+        mac_native_rate(Some(&path), is_dsd)
+    } else {
+        decoder::probe_info(&path)
+            .map(|info| info.sample_rate)
+            .unwrap_or(0)
+    };
+    let sr = if cfg!(target_os = "macos") && follow_source_rate {
+        let want = mac_requested_rate(follow_source_rate, max_output_rate, native);
+        if want > 0 && want == mac_open_request {
+            // Same request as the open stream. Prime at the rate that actually
+            // opened, so a device fallback still gapless-swaps.
+            pcm_sr.max(1)
+        } else if want > 0 {
+            want
+        } else {
+            pcm_sr.max(1)
+        }
+    } else {
+        super::exclusive_plan::prime_target_rate(prefer_exclusive, pcm_exclusive, pcm_sr, native)
+    };
     let (tx, rx) = unbounded();
     let path_bg = path.clone();
     thread::Builder::new()

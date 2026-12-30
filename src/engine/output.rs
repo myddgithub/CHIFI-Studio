@@ -92,6 +92,9 @@ pub struct OutputDevice {
     pub backend: String,
     /// Preference was set but no endpoint had that name, so the OS default was opened.
     pub fell_back: bool,
+    /// Held for the life of the stream. Dropping it releases Core Audio hog mode.
+    #[cfg(target_os = "macos")]
+    _hog: Option<super::coreaudio_hal::HogGuard>,
 }
 
 impl OutputDevice {
@@ -112,13 +115,41 @@ impl OutputDevice {
         } else {
             "Shared"
         };
-        Self::start_host(cpal::default_host(), buffer, backend, false, preferred)
+        Self::start_host(
+            cpal::default_host(),
+            buffer,
+            backend,
+            false,
+            preferred,
+            0,
+            false,
+        )
+    }
+
+    /// macOS: open `preferred` at `requested_rate` when the device lists it.
+    /// `hog` asks Core Audio for exclusive access; failure falls back to shared.
+    #[cfg(target_os = "macos")]
+    pub fn start_macos(
+        buffer: Arc<Mutex<SharedBuffer>>,
+        preferred: Option<&str>,
+        requested_rate: u32,
+        hog: bool,
+    ) -> Result<Self> {
+        Self::start_host(
+            cpal::default_host(),
+            buffer,
+            "CoreAudio",
+            false,
+            preferred,
+            requested_rate,
+            hog,
+        )
     }
 
     #[cfg(all(windows, feature = "asio"))]
     fn start_asio(buffer: Arc<Mutex<SharedBuffer>>) -> Result<Self> {
         let host = cpal::host_from_id(cpal::HostId::Asio).map_err(|e| anyhow!("ASIO host: {e}"))?;
-        Self::start_host(host, buffer, "ASIO", true, None)
+        Self::start_host(host, buffer, "ASIO", true, None, 0, false)
     }
 
     fn start_host(
@@ -127,12 +158,43 @@ impl OutputDevice {
         backend: &str,
         exclusive: bool,
         preferred: Option<&str>,
+        requested_rate: u32,
+        hog: bool,
     ) -> Result<Self> {
         let (device, fell_back) = pick_device(&host, preferred)
             .ok_or_else(|| anyhow!("no output device on {backend}"))?;
         let name = device.name().unwrap_or_else(|_| backend.into());
-        let config = device.default_output_config().context("output config")?;
-        let sample_rate = config.sample_rate().0;
+        #[cfg(target_os = "macos")]
+        let hog_guard = if hog {
+            match super::coreaudio_hal::HogGuard::acquire_named(&name) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    eprintln!("Core Audio hog mode failed ({e:#}); staying shared");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = hog;
+        let default = device.default_output_config().context("output config")?;
+        let (config, sample_rate) = pick_stream_config(&device, &default, requested_rate);
+        let exclusive = exclusive || {
+            #[cfg(target_os = "macos")]
+            {
+                hog_guard.is_some()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        };
+        let backend = if exclusive && cfg!(target_os = "macos") && backend == "CoreAudio" {
+            "CoreAudio Exclusive"
+        } else {
+            backend
+        };
         let stream_ok = {
             let mut b = buffer.lock();
             // Reopen must keep volume / EQ. A fresh chain would snap back to defaults.
@@ -143,40 +205,158 @@ impl OutputDevice {
             b.stream_ok.clone()
         };
 
-        let buffer_err = buffer.clone();
-        let stream_ok_err = stream_ok.clone();
-        let err_fn = move |e| {
-            eprintln!("output stream error: {e}");
-            // HDMI/DP sinks disappear when the monitor sleeps; mark the stream dead so
-            // Resume / LoadAndPlay will reopen WASAPI instead of a silent "playing" state.
-            stream_ok_err.store(false, Ordering::SeqCst);
-            if let Some(mut g) = buffer_err.try_lock() {
-                g.playing = false;
-            }
-        };
-        let stream = match config.sample_format() {
-            SampleFormat::F32 => {
-                build_stream::<f32>(&device, &config.into(), buffer.clone(), err_fn)?
-            }
-            SampleFormat::I16 => {
-                build_stream::<i16>(&device, &config.into(), buffer.clone(), err_fn)?
-            }
-            SampleFormat::U16 => {
-                build_stream::<u16>(&device, &config.into(), buffer.clone(), err_fn)?
-            }
-            _ => return Err(anyhow!("unsupported sample format")),
-        };
+        let (stream, built_rate) = build_with_fallback(
+            &device,
+            &config,
+            &default,
+            buffer.clone(),
+            stream_ok.clone(),
+        )?;
         stream.play()?;
+        // Decode at the rate the stream was built with. A refused request
+        // falls back inside build_with_fallback; the device default is not
+        // the callback rate.
+        if built_rate != sample_rate {
+            let mut b = buffer.lock();
+            let settings = b.dsp.settings().clone();
+            b.dsp = DspChain::new(built_rate as f32);
+            b.dsp.set_settings(settings);
+        }
         let _ = stream_ok; // kept alive via SharedBuffer + err_fn
         Ok(Self {
-            sample_rate,
+            sample_rate: built_rate,
             _stream: stream,
             buffer,
             device_name: name,
             exclusive,
             backend: backend.into(),
             fell_back,
+            #[cfg(target_os = "macos")]
+            _hog: hog_guard,
         })
+    }
+}
+
+fn pick_stream_config(
+    device: &cpal::Device,
+    default: &cpal::SupportedStreamConfig,
+    requested_rate: u32,
+) -> (cpal::SupportedStreamConfig, u32) {
+    if requested_rate == 0 {
+        return (default.clone(), default.sample_rate().0);
+    }
+    let supported = supported_rates(device);
+    let chosen = super::mac_rate::choose_output_rate(
+        requested_rate,
+        super::mac_rate::MAC_DAC_MAX_HZ,
+        &supported,
+        default.sample_rate().0,
+    );
+    if chosen == default.sample_rate().0 {
+        return (default.clone(), chosen);
+    }
+    (with_sample_rate(default.clone(), chosen), chosen)
+}
+
+fn with_sample_rate(
+    config: cpal::SupportedStreamConfig,
+    sample_rate: u32,
+) -> cpal::SupportedStreamConfig {
+    cpal::SupportedStreamConfig::new(
+        config.channels(),
+        cpal::SampleRate(sample_rate),
+        *config.buffer_size(),
+        config.sample_format(),
+    )
+}
+
+fn supported_rates(device: &cpal::Device) -> Vec<u32> {
+    let mut rates = Vec::new();
+    if let Ok(configs) = device.supported_output_configs() {
+        for cfg in configs {
+            rates.push(cfg.min_sample_rate().0);
+            rates.push(cfg.max_sample_rate().0);
+            for &choice in super::mac_rate::MAC_RATE_CHOICES {
+                if choice >= cfg.min_sample_rate().0 && choice <= cfg.max_sample_rate().0 {
+                    rates.push(choice);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(name) = device.name() {
+        for rate in super::coreaudio_hal::supported_rates_for_name(&name) {
+            rates.push(rate);
+        }
+    }
+    rates.retain(|r| super::exclusive_plan::plausible_pcm_rate(*r));
+    rates.sort_unstable();
+    rates.dedup();
+    rates
+}
+
+fn stream_err_fn(
+    buffer: Arc<Mutex<SharedBuffer>>,
+    stream_ok: Arc<AtomicBool>,
+) -> impl FnMut(cpal::StreamError) + Send + 'static {
+    move |e| {
+        eprintln!("output stream error: {e}");
+        // HDMI/DP sinks disappear when the monitor sleeps; mark the stream dead so
+        // Resume / LoadAndPlay will reopen WASAPI instead of a silent "playing" state.
+        stream_ok.store(false, Ordering::SeqCst);
+        if let Some(mut g) = buffer.try_lock() {
+            g.playing = false;
+        }
+    }
+}
+
+fn build_with_fallback(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    default: &cpal::SupportedStreamConfig,
+    buffer: Arc<Mutex<SharedBuffer>>,
+    stream_ok: Arc<AtomicBool>,
+) -> Result<(Stream, u32)> {
+    match try_build(
+        device,
+        config,
+        buffer.clone(),
+        stream_err_fn(buffer.clone(), stream_ok.clone()),
+    ) {
+        Ok(stream) => Ok((stream, config.sample_rate().0)),
+        Err(first) => {
+            if config.sample_rate() == default.sample_rate()
+                && config.sample_format() == default.sample_format()
+            {
+                return Err(first);
+            }
+            eprintln!(
+                "output rate {} Hz refused ({first:#}); falling back to {} Hz",
+                config.sample_rate().0,
+                default.sample_rate().0
+            );
+            let stream = try_build(
+                device,
+                default,
+                buffer.clone(),
+                stream_err_fn(buffer, stream_ok),
+            )?;
+            Ok((stream, default.sample_rate().0))
+        }
+    }
+}
+
+fn try_build(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    buffer: Arc<Mutex<SharedBuffer>>,
+    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
+) -> Result<Stream> {
+    match config.sample_format() {
+        SampleFormat::F32 => build_stream::<f32>(device, &config.clone().into(), buffer, err_fn),
+        SampleFormat::I16 => build_stream::<i16>(device, &config.clone().into(), buffer, err_fn),
+        SampleFormat::U16 => build_stream::<u16>(device, &config.clone().into(), buffer, err_fn),
+        _ => Err(anyhow!("unsupported sample format")),
     }
 }
 
@@ -694,6 +874,24 @@ mod tests {
         assert!(arriving_bluetooth(&next, &next, &bt).is_none());
         assert!(arriving_bluetooth(&prev, &next, &[]).is_none());
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_opens_default_device_and_reports_a_pcm_rate() {
+        use super::{OutputDevice, SharedBuffer};
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        let buffer = Arc::new(Mutex::new(SharedBuffer::new(48_000.0)));
+        let opened = OutputDevice::start_macos(buffer, None, 96_000, false)
+            .expect("default Core Audio output");
+        assert!(
+            opened.sample_rate >= 44_100 && opened.sample_rate <= 192_000,
+            "opened rate {}",
+            opened.sample_rate
+        );
+        assert!(!opened.device_name.is_empty());
+        drop(opened);
+    }
+
     #[test]
     fn trim_consumed_keeps_a_window_behind_the_playhead() {
         let sr = 48_000.0f64;

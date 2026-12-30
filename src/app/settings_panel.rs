@@ -51,7 +51,14 @@ impl HiFiApp {
             );
 
             fold_section(ui, "settings_output", bright(&tr.t("output")), true, |ui| {
-            ui.label(bright(&tr.t("output_hint")).small());
+            ui.label(
+                bright(&tr.t(if cfg!(target_os = "macos") {
+                    "mac_output_hint"
+                } else {
+                    "output_hint"
+                }))
+                .small(),
+            );
             if self.output_dev_names.is_none() && self.output_dev_rx.is_none() {
                 self.refresh_output_devices();
             }
@@ -101,6 +108,61 @@ impl HiFiApp {
                 self.refresh_output_devices();
             }
             ui.label(bright(&format!("{snap_device} · {snap_rate} Hz")).small());
+            #[cfg(target_os = "macos")]
+            {
+                let mut follow = self.follow_source_rate;
+                if ui
+                    .checkbox(&mut follow, bright(&tr.t("mac_follow_rate")))
+                    .on_hover_text(tr.t("mac_follow_rate_tip"))
+                    .changed()
+                {
+                    self.active_profile.clear();
+                    self.follow_source_rate = follow;
+                    self.engine
+                        .send(EngineCommand::SetFollowSourceRate(follow));
+                    self.mark_settings();
+                }
+                ui.label(bright(&tr.t("mac_max_rate")).small())
+                    .on_hover_text(tr.t("mac_max_rate_tip"));
+                ui.horizontal_wrapped(|ui| {
+                    for &hz in crate::engine::mac_rate::MAC_RATE_CHOICES {
+                        let selected = self.max_output_rate == hz;
+                        let label = if hz % 1000 == 0 {
+                            format!("{} kHz", hz / 1000)
+                        } else {
+                            format!("{:.1} kHz", hz as f32 / 1000.0)
+                        };
+                        if ui.selectable_label(selected, bright(&label)).clicked() && !selected {
+                            self.active_profile.clear();
+                            self.max_output_rate = hz;
+                            self.engine.send(EngineCommand::SetMaxOutputRate(hz));
+                            self.mark_settings();
+                        }
+                    }
+                });
+                let mut hog = self.prefer_exclusive;
+                if ui
+                    .checkbox(&mut hog, bright(&tr.t("mac_hog")))
+                    .on_hover_text(tr.t("mac_hog_tip"))
+                    .changed()
+                {
+                    self.active_profile.clear();
+                    self.prefer_exclusive = hog;
+                    self.engine.send(EngineCommand::SetPreferExclusive(hog));
+                    self.mark_settings();
+                }
+                let mut want_direct = self.direct;
+                if ui
+                    .checkbox(&mut want_direct, bright(&tr.t("direct_output")))
+                    .on_hover_text(tr.t("direct_tip"))
+                    .changed()
+                {
+                    self.active_profile.clear();
+                    self.direct = want_direct;
+                    self.engine.send(EngineCommand::SetDirect(want_direct));
+                    self.mark_settings();
+                }
+            }
             #[cfg(windows)]
             {
                 let note = self.exclusive_note();

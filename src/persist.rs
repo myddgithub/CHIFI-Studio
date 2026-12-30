@@ -71,6 +71,17 @@ pub struct AppState {
     /// Bit-perfect direct output: exclusive at the file rate with DSP bypassed.
     #[serde(default)]
     pub direct: bool,
+    /// macOS: open the device at the file sample rate, capped by `max_output_rate`.
+    /// Missing in older saves, which then follow the source (the new default).
+    #[serde(default = "default_true")]
+    pub follow_source_rate: bool,
+    /// macOS: highest output rate in Hz. 0 or missing means 192 kHz.
+    #[serde(default = "default_max_output_rate")]
+    pub max_output_rate: u32,
+    /// macOS: try Core Audio hog mode. Missing stays off so an older Windows
+    /// `prefer_exclusive` flag does not take exclusive access on a Mac.
+    #[serde(default)]
+    pub mac_hog_mode: bool,
     /// Empty plays on this PC. `upnp\tlocation\tname` or `cc\thost\tport\tname`.
     #[serde(default)]
     pub cast_target: String,
@@ -186,6 +197,15 @@ pub struct ListenProfile {
     pub output_device: String,
     #[serde(default)]
     pub prefer_exclusive: bool,
+    /// macOS: follow the file sample rate. Missing in older profiles means on.
+    #[serde(default = "default_true")]
+    pub follow_source_rate: bool,
+    /// macOS: highest output rate. Missing means 192 kHz.
+    #[serde(default = "default_max_output_rate")]
+    pub max_output_rate: u32,
+    /// macOS hog mode. Separate from Windows `prefer_exclusive`.
+    #[serde(default)]
+    pub mac_hog_mode: bool,
     #[serde(default)]
     pub dsd_mode: DsdModePersist,
 }
@@ -196,6 +216,10 @@ fn default_cache_limit_gb() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_output_rate() -> u32 {
+    crate::engine::mac_rate::MAC_DAC_MAX_HZ
 }
 
 fn default_lyrics_font_size() -> f32 {
@@ -985,6 +1009,9 @@ mod tests {
             prefer_exclusive: false,
             exclusive_migrated: true,
             direct: false,
+            follow_source_rate: true,
+            max_output_rate: 192_000,
+            mac_hog_mode: false,
             cast_target: String::new(),
             profiles: Vec::new(),
             active_profile: String::new(),
@@ -1051,6 +1078,9 @@ mod tests {
             prefer_exclusive: true,
             exclusive_migrated: true,
             direct: false,
+            follow_source_rate: true,
+            max_output_rate: 192_000,
+            mac_hog_mode: false,
             cast_target: String::new(),
             profiles: vec![ListenProfile {
                 name: "night".into(),
@@ -1058,6 +1088,9 @@ mod tests {
                 eq_preset: None,
                 output_device: String::new(),
                 prefer_exclusive: false,
+                follow_source_rate: true,
+                max_output_rate: 192_000,
+                mac_hog_mode: false,
                 dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
             }],
             active_profile: "night".into(),
@@ -1094,6 +1127,9 @@ mod tests {
         let mut value = serde_json::to_value(&state).unwrap();
         let obj = value.as_object_mut().unwrap();
         obj.remove("prefer_exclusive");
+        obj.remove("follow_source_rate");
+        obj.remove("max_output_rate");
+        obj.remove("mac_hog_mode");
         obj.remove("profiles");
         obj.remove("active_profile");
         obj.remove("f0_min_hz");
@@ -1101,11 +1137,39 @@ mod tests {
         obj.remove("spec_range");
         let back: AppState = serde_json::from_value(value).unwrap();
         assert!(!back.prefer_exclusive);
+        assert!(back.follow_source_rate);
+        assert_eq!(back.max_output_rate, 192_000);
+        assert!(!back.mac_hog_mode);
         assert!(back.profiles.is_empty());
         assert!(back.active_profile.is_empty());
         assert_eq!(back.f0_min_hz, 80.0);
         assert_eq!(back.f0_max_hz, 1600.0);
         assert_eq!(back.spec_range, SpecRangePersist::Auto);
+    }
+
+    #[test]
+    fn old_listen_profile_keeps_windows_exclusive_and_defaults_mac_rate() {
+        let profile = ListenProfile {
+            name: "desk".into(),
+            dsp: crate::engine::dsp::DspSettings::default(),
+            eq_preset: None,
+            output_device: String::new(),
+            prefer_exclusive: true,
+            follow_source_rate: true,
+            max_output_rate: 192_000,
+            mac_hog_mode: false,
+            dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
+        };
+        let mut value = serde_json::to_value(&profile).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("follow_source_rate");
+        obj.remove("max_output_rate");
+        obj.remove("mac_hog_mode");
+        let back: ListenProfile = serde_json::from_value(value).unwrap();
+        assert!(back.prefer_exclusive);
+        assert!(back.follow_source_rate);
+        assert_eq!(back.max_output_rate, 192_000);
+        assert!(!back.mac_hog_mode);
     }
 
     /// The save path streams to a temp file, syncs, then rotates the previous

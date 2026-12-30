@@ -356,6 +356,14 @@ pub struct HiFiApp {
     ab_b: Option<f64>,
     status_line: String,
     prefer_exclusive: bool,
+    /// Windows WASAPI exclusive flag, kept when this Mac build saves settings.
+    prefer_exclusive_windows: bool,
+    /// Saved Mac hog flag, kept when a Windows build saves settings.
+    mac_hog_mode: bool,
+    /// macOS: follow the file sample rate up to `max_output_rate`.
+    follow_source_rate: bool,
+    /// macOS: highest output sample rate, never above 192 kHz.
+    max_output_rate: u32,
     /// Bit-perfect direct output (exclusive + bypass DSP).
     direct: bool,
     cast_target: Option<crate::cast::CastTarget>,
@@ -730,7 +738,20 @@ impl HiFiApp {
             .as_ref()
             .map(|s| s.output_device.trim().to_string())
             .unwrap_or_default();
-        let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(true);
+        let prefer_exclusive_windows = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(true);
+        let mac_hog_mode = saved.as_ref().map(|s| s.mac_hog_mode).unwrap_or(false);
+        let prefer_exclusive = if cfg!(target_os = "macos") {
+            mac_hog_mode
+        } else {
+            prefer_exclusive_windows
+        };
+        let follow_source_rate = saved.as_ref().map(|s| s.follow_source_rate).unwrap_or(true);
+        let max_output_rate = crate::engine::mac_rate::clamp_max_rate(
+            saved
+                .as_ref()
+                .map(|s| s.max_output_rate)
+                .unwrap_or(crate::engine::mac_rate::MAC_DAC_MAX_HZ),
+        );
         let direct = saved.as_ref().map(|s| s.direct).unwrap_or(false);
         let spec_range = saved.as_ref().map(|s| s.spec_range).unwrap_or_default();
         let staff_notes = saved.as_ref().map(|s| s.staff_notes).unwrap_or(false);
@@ -1060,6 +1081,8 @@ impl HiFiApp {
             engine.send(EngineCommand::SetOutputDevice(Some(output_device.clone())));
         }
         engine.send(EngineCommand::SetPreferExclusive(prefer_exclusive));
+        engine.send(EngineCommand::SetFollowSourceRate(follow_source_rate));
+        engine.send(EngineCommand::SetMaxOutputRate(max_output_rate));
         engine.send(EngineCommand::SetDirect(direct));
         if let Some(ref target) = cast_target {
             engine.send(EngineCommand::SetCast(Some(target.clone())));
@@ -1146,6 +1169,10 @@ impl HiFiApp {
             ab_b: None,
             status_line,
             prefer_exclusive,
+            prefer_exclusive_windows,
+            mac_hog_mode,
+            follow_source_rate,
+            max_output_rate,
             direct,
             cast_target,
             profiles,
@@ -1579,7 +1606,19 @@ impl HiFiApp {
             cache_limit_gb: self.cache_limit_gb,
             settings_split: true,
             cue_ratings: self.cue_ratings.clone(),
-            prefer_exclusive: self.prefer_exclusive,
+            prefer_exclusive: if cfg!(target_os = "macos") {
+                // Keep the Windows exclusive flag untouched when a Mac writes settings.
+                self.prefer_exclusive_windows
+            } else {
+                self.prefer_exclusive
+            },
+            follow_source_rate: self.follow_source_rate,
+            max_output_rate: self.max_output_rate,
+            mac_hog_mode: if cfg!(target_os = "macos") {
+                self.prefer_exclusive
+            } else {
+                self.mac_hog_mode
+            },
             direct: self.direct,
             exclusive_migrated: true,
             cast_target: self
@@ -3549,7 +3588,18 @@ impl HiFiApp {
             dsp: self.dsp.clone(),
             eq_preset: self.eq_preset.map(|s| s.to_string()),
             output_device: self.output_device.clone(),
-            prefer_exclusive: self.prefer_exclusive,
+            prefer_exclusive: if cfg!(target_os = "macos") {
+                self.prefer_exclusive_windows
+            } else {
+                self.prefer_exclusive
+            },
+            follow_source_rate: self.follow_source_rate,
+            max_output_rate: self.max_output_rate,
+            mac_hog_mode: if cfg!(target_os = "macos") {
+                self.prefer_exclusive
+            } else {
+                self.mac_hog_mode
+            },
             dsd_mode: self.dsd_mode.into(),
         };
         if let Some(slot) = self.profiles.iter_mut().find(|p| p.name == name) {
@@ -3572,10 +3622,27 @@ impl HiFiApp {
         self.dsp = profile.dsp.clone();
         self.eq_preset = profile.eq_preset.as_deref().and_then(eq_preset_key);
         self.apply_dsp();
-        if self.prefer_exclusive != profile.prefer_exclusive {
-            self.prefer_exclusive = profile.prefer_exclusive;
+        let want_exclusive = if cfg!(target_os = "macos") {
+            profile.mac_hog_mode
+        } else {
+            profile.prefer_exclusive
+        };
+        if self.prefer_exclusive != want_exclusive {
+            self.prefer_exclusive = want_exclusive;
             self.engine
-                .send(EngineCommand::SetPreferExclusive(profile.prefer_exclusive));
+                .send(EngineCommand::SetPreferExclusive(want_exclusive));
+        }
+        if cfg!(target_os = "macos") {
+            let follow = profile.follow_source_rate;
+            let max_hz = crate::engine::mac_rate::clamp_max_rate(profile.max_output_rate);
+            if self.follow_source_rate != follow {
+                self.follow_source_rate = follow;
+                self.engine.send(EngineCommand::SetFollowSourceRate(follow));
+            }
+            if self.max_output_rate != max_hz {
+                self.max_output_rate = max_hz;
+                self.engine.send(EngineCommand::SetMaxOutputRate(max_hz));
+            }
         }
         let mode = crate::engine::dsd_out::DsdOutputMode::from(profile.dsd_mode);
         if self.dsd_mode != mode {
