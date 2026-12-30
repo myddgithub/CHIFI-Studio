@@ -114,6 +114,32 @@ pub fn mac_direct_ok(exclusive: bool, is_dsd: bool, native_hz: u32, opened_hz: u
     exclusive && !is_dsd && native_hz > 0 && opened_hz == native_hz
 }
 
+/// Whether PCM direct output may bypass DSP for the track now playing.
+///
+/// `requested` is the user's direct-out setting. A 1-bit session (`dsd_direct`)
+/// is not this PCM path. When `require_native_rate` is true, the stream must
+/// have opened at the file's own rate; a cap or a device fallback resamples.
+/// Windows exclusive keeps the previous rule and passes `require_native_rate`
+/// as false.
+pub fn direct_output_applied(
+    requested: bool,
+    exclusive: bool,
+    dsd_direct: bool,
+    is_dsd: bool,
+    native_hz: u32,
+    opened_hz: u32,
+    require_native_rate: bool,
+) -> bool {
+    if !requested || !exclusive || dsd_direct || is_dsd {
+        return false;
+    }
+    if require_native_rate {
+        mac_direct_ok(exclusive, is_dsd, native_hz, opened_hz)
+    } else {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +228,41 @@ mod tests {
         assert!(!mac_direct_ok(true, false, 192_000, 96_000));
         assert!(!mac_direct_ok(true, true, 88_200, 88_200));
         assert!(!mac_direct_ok(false, false, 96_000, 96_000));
+    }
+
+    #[test]
+    fn direct_follows_the_track_and_the_opened_rate() {
+        // Exclusive PCM at the file rate may bypass DSP.
+        assert!(direct_output_applied(
+            true, true, false, false, 96_000, 96_000, true
+        ));
+        // A retarget that caps or falls back leaves the file resampled.
+        assert!(!direct_output_applied(
+            true, true, false, false, 96_000, 48_000, true
+        ));
+        assert!(!direct_output_applied(
+            true, true, false, false, 192_000, 96_000, true
+        ));
+        // Primed reuse of a same-request open must drop direct for DSD
+        // converted to PCM, even when the previous track was bit-perfect.
+        assert!(!direct_output_applied(
+            true, true, false, true, 88_200, 88_200, true
+        ));
+        assert!(!direct_output_applied(
+            true, true, true, false, 96_000, 96_000, true
+        ));
+        assert!(!direct_output_applied(
+            false, true, false, false, 96_000, 96_000, true
+        ));
+        assert!(!direct_output_applied(
+            true, false, false, false, 96_000, 96_000, true
+        ));
+        // Windows exclusive still applies without re-checking the opened rate.
+        assert!(direct_output_applied(
+            true, true, false, false, 96_000, 48_000, false
+        ));
+        assert!(!direct_output_applied(
+            true, true, false, true, 88_200, 88_200, false
+        ));
     }
 }

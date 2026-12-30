@@ -733,24 +733,38 @@ struct EngineLoop {
 }
 
 impl EngineLoop {
-    fn direct_allowed_now(&self) -> bool {
-        if !self.direct_out || !self.pcm_exclusive || self.dsd_direct {
-            return false;
-        }
-        let Some(path) = self.current_path.as_ref() else {
+    /// Recompute `direct` from the track and the rate the stream actually opened.
+    /// Call after every open, retarget, primed reuse, and gapless swap.
+    fn refresh_direct(&self) {
+        self.refresh_direct_for(self.current_path.as_deref());
+    }
+
+    fn refresh_direct_for(&self, path: Option<&std::path::Path>) {
+        let applied = self.direct_allowed_for(path);
+        self.buffer.lock().direct = applied;
+    }
+
+    fn direct_allowed_for(&self, path: Option<&std::path::Path>) -> bool {
+        let Some(path) = path else {
             return false;
         };
-        if cfg!(target_os = "macos") {
-            let dsd = super::dsd::is_dsd_file(path) || super::dsd::parse_sacd_path(path).is_some();
-            super::mac_rate::mac_direct_ok(
-                self.pcm_exclusive,
-                dsd,
-                mac_native_rate(Some(path), dsd),
-                self.pcm_sr,
-            )
+        let is_dsd = super::dsd::is_dsd_file(path) || super::dsd::parse_sacd_path(path).is_some();
+        let native = if cfg!(target_os = "macos") {
+            mac_native_rate(Some(path), is_dsd)
+        } else if is_dsd {
+            0
         } else {
-            true
-        }
+            file_pcm_rate(path)
+        };
+        super::mac_rate::direct_output_applied(
+            self.direct_out,
+            self.pcm_exclusive,
+            self.dsd_direct,
+            is_dsd,
+            native,
+            self.pcm_sr,
+            cfg!(target_os = "macos"),
+        )
     }
 
     fn new(snap: Arc<Mutex<PlayerSnapshot>>) -> Self {
@@ -1102,6 +1116,7 @@ impl EngineLoop {
                         self.max_output_rate,
                         &mut self.mac_open_request,
                     );
+                    self.refresh_direct();
                 }
                 EngineCommand::SetPreferExclusive(on) => {
                     self.prefer_exclusive = on;
@@ -1144,6 +1159,7 @@ impl EngineLoop {
                         self.max_output_rate,
                         &mut self.mac_open_request,
                     );
+                    self.refresh_direct();
                 }
                 EngineCommand::SetFollowSourceRate(on) => {
                     self.follow_source_rate = on;
@@ -1179,6 +1195,7 @@ impl EngineLoop {
                         self.max_output_rate,
                         &mut self.mac_open_request,
                     );
+                    self.refresh_direct();
                 }
                 EngineCommand::SetMaxOutputRate(hz) => {
                     self.max_output_rate = super::mac_rate::clamp_max_rate(hz);
@@ -1214,27 +1231,12 @@ impl EngineLoop {
                         self.max_output_rate,
                         &mut self.mac_open_request,
                     );
+                    self.refresh_direct();
                 }
                 EngineCommand::SetDirect(on) => {
                     self.direct_out = on;
-                    let applied = on
-                        && self.pcm_exclusive
-                        && !self.dsd_direct
-                        && self.current_path.as_ref().is_some_and(|path| {
-                            if cfg!(target_os = "macos") {
-                                let dsd = super::dsd::is_dsd_file(path)
-                                    || super::dsd::parse_sacd_path(path).is_some();
-                                super::mac_rate::mac_direct_ok(
-                                    self.pcm_exclusive,
-                                    dsd,
-                                    mac_native_rate(Some(path), dsd),
-                                    self.pcm_sr,
-                                )
-                            } else {
-                                true
-                            }
-                        });
-                    self.buffer.lock().direct = applied;
+                    self.refresh_direct();
+                    let applied = self.buffer.lock().direct;
                     elog(&format!("direct {on} applied={applied}"));
                     let mut s = self.snap.lock();
                     s.status = if on && !applied {
@@ -1572,6 +1574,7 @@ impl EngineLoop {
                 self.max_output_rate,
                 &mut self.mac_open_request,
             );
+            self.refresh_direct();
             return;
         }
         let open_name = {
@@ -1632,7 +1635,7 @@ impl EngineLoop {
                 self.max_output_rate,
                 &mut self.mac_open_request,
             );
-            self.buffer.lock().direct = self.direct_allowed_now();
+            self.refresh_direct();
             self.lost_while_playing = false;
         }
     }
@@ -1746,7 +1749,7 @@ impl EngineLoop {
                         }
                     }
                     self.target_sr = self.pcm_sr;
-                    self.buffer.lock().direct = self.direct_allowed_now();
+                    self.refresh_direct();
                     elog("resume: output reopened");
                 }
             }
@@ -2058,6 +2061,7 @@ impl EngineLoop {
                 s.live_wave.clear();
                 s.live_window_secs = 0.0;
             }
+            self.refresh_direct();
             return;
         }
 
@@ -2124,19 +2128,8 @@ impl EngineLoop {
             self.target_sr = self.pcm_sr;
             // Direct output only when this stream is exclusive at
             // the file's own rate; DSD conversion goes through DSP.
-            let direct_applied = if cfg!(target_os = "macos") {
-                self.direct_out
-                    && super::mac_rate::mac_direct_ok(
-                        self.pcm_exclusive,
-                        is_dsd,
-                        native_rate,
-                        self.pcm_sr,
-                    )
-            } else {
-                self.direct_out && self.pcm_exclusive && !is_dsd
-            };
-            self.buffer.lock().direct = direct_applied;
-            if self.direct_out && !direct_applied {
+            self.refresh_direct_for(Some(path.as_path()));
+            if self.direct_out && !self.buffer.lock().direct {
                 elog("direct requested but not applied (needs exclusive PCM)");
             }
         }
@@ -2187,6 +2180,7 @@ impl EngineLoop {
                 Err(()) => return,
             }
             self.target_sr = self.pcm_sr;
+            self.refresh_direct_for(Some(path.as_path()));
         }
 
         if is_dsd {
@@ -2386,6 +2380,8 @@ impl EngineLoop {
                         s.pitch = PitchContour::empty();
                         s.live_spectrogram = SpecGram::empty();
                         s.live_pitch = PitchContour::empty();
+                        drop(s);
+                        self.refresh_direct();
                         return true;
                     }
                     Err(e) => {
@@ -2518,6 +2514,7 @@ impl EngineLoop {
                     s.live_pitch = PitchContour::empty();
                     self.native_dsd = Some(session);
                     self.asio_closed_logged = false;
+                    self.refresh_direct();
                     return true;
                 }
                 None => {
@@ -2594,6 +2591,8 @@ impl EngineLoop {
                             s.pitch = PitchContour::empty();
                             s.live_spectrogram = SpecGram::empty();
                             s.live_pitch = PitchContour::empty();
+                            drop(s);
+                            self.refresh_direct();
                             true
                         }
                         Err(e) => {
@@ -2871,9 +2870,7 @@ impl EngineLoop {
                         self.current_path = Some(path.clone());
                         self.target_sr = self.pcm_sr;
                         self.dsd_direct = false;
-                        if cfg!(target_os = "macos") {
-                            self.buffer.lock().direct = self.direct_allowed_now();
-                        }
+                        self.refresh_direct();
                         self.auto_start = true;
                         self.page_shown = None;
                         self.page_complete = false;
