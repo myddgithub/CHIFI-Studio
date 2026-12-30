@@ -54,6 +54,15 @@ final class AudioOutput {
     /// Rate the engine last opened. Zero until the first successful start.
     var openedRate: Double { startedRate }
 
+    /// Silence the mixer while a rate switch is in flight. The decoder may
+    /// still hold PCM produced for the previous rate; muting guarantees that
+    /// buffer is never rendered at the new hardware rate.
+    func setMuted(_ muted: Bool) {
+        #if !targetEnvironment(simulator)
+        engine.mainMixerNode.outputVolume = muted ? 0 : 1
+        #endif
+    }
+
     /// Ask iOS for `requestedRate` on a USB DAC, then start at the rate the
     /// session actually opened. Speaker and Bluetooth ignore the request.
     /// `started` is false when the engine could not be opened after a retry.

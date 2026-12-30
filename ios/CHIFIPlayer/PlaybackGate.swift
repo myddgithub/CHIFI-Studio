@@ -259,19 +259,22 @@ struct PendingTrackStart: Equatable {
     private(set) var index: Int?
     private(set) var path: String?
     private(set) var trackId: String?
+    private(set) var cueStart: Double?
 
     var isPending: Bool { path != nil && trackId != nil }
 
-    mutating func select(index: Int, path: String, trackId: String) {
+    mutating func select(index: Int, path: String, trackId: String, cueStart: Double? = nil) {
         self.index = index
         self.path = path
         self.trackId = trackId
+        self.cueStart = cueStart
     }
 
     mutating func clear() {
         index = nil
         path = nil
         trackId = nil
+        cueStart = nil
     }
 
     /// Index of the selected track in the current library. A reused index is
@@ -279,9 +282,12 @@ struct PendingTrackStart: Equatable {
     func resolvedIndex(in tracks: [LibraryTrack]) -> Int? {
         guard let path, let trackId else { return nil }
         if let index, tracks.indices.contains(index),
-           tracks[index].path == path, tracks[index].trackId == trackId {
+           tracks[index].path == path, tracks[index].trackId == trackId,
+           tracks[index].cueStart == cueStart {
             return index
         }
-        return tracks.firstIndex { $0.path == path && $0.trackId == trackId }
+        return tracks.firstIndex {
+            $0.path == path && $0.trackId == trackId && $0.cueStart == cueStart
+        }
     }
 }

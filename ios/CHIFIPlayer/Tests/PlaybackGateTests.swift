@@ -275,6 +275,34 @@ final class PendingTrackStartTests: XCTestCase {
         XCTAssertNil(pending.resolvedIndex(in: library(["Album/c.flac"])))
     }
 
+    func testCueTracksWithTheSamePathAndTrackIdAreDistinguishedByCueStart() {
+        var pending = PendingTrackStart()
+        pending.select(index: 1, path: "Album/disc.cue", trackId: "1", cueStart: 120)
+        let tracks = [
+            cueTrack(start: 0),
+            cueTrack(start: 120),
+        ]
+        XCTAssertEqual(pending.resolvedIndex(in: tracks), 1)
+        // Reordering the CUE tracks must follow cue_start, not the old slot.
+        XCTAssertEqual(pending.resolvedIndex(in: [tracks[1], tracks[0]]), 0)
+        // The old slot now holds a different CUE track; fall back to the real one.
+        pending.select(index: 0, path: "Album/disc.cue", trackId: "1", cueStart: 120)
+        XCTAssertEqual(pending.resolvedIndex(in: tracks), 1)
+    }
+
+    private func cueTrack(start: Double) -> LibraryTrack {
+        LibraryTrack(
+            path: "Album/disc.cue",
+            trackId: "1",
+            title: "CUE \(start)",
+            artist: "",
+            album: "",
+            durationSecs: 0,
+            cueStart: start,
+            cueEnd: nil
+        )
+    }
+
     private func library(_ paths: [String]) -> [LibraryTrack] {
         paths.map {
             LibraryTrack(

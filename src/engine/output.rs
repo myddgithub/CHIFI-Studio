@@ -180,6 +180,28 @@ impl OutputDevice {
         let _ = hog;
         let default = device.default_output_config().context("output config")?;
         let (config, sample_rate) = pick_stream_config(&device, &default, requested_rate);
+        #[cfg(target_os = "macos")]
+        let mut build_default = default.clone();
+        #[cfg(target_os = "macos")]
+        let mut hal_rate_changed = false;
+        // cpal 0.15 cannot set a rate that the device reports inside a
+        // min..max range (it only accepts ranges whose endpoints are equal).
+        // Put the device on the chosen nominal rate through the HAL first;
+        // cpal then sees the device already at the target and skips its own
+        // range check.
+        #[cfg(target_os = "macos")]
+        if sample_rate != default.sample_rate().0 {
+            match super::coreaudio_hal::set_nominal_rate_for_name(&name, sample_rate) {
+                Ok(true) => {
+                    hal_rate_changed = true;
+                    build_default = device
+                        .default_output_config()
+                        .unwrap_or_else(|_| default.clone());
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("Core Audio nominal rate change failed ({e:#})"),
+            }
+        }
         let exclusive = exclusive || {
             #[cfg(target_os = "macos")]
             {
@@ -205,13 +227,44 @@ impl OutputDevice {
             b.stream_ok.clone()
         };
 
-        let (stream, built_rate) = build_with_fallback(
+        #[cfg(target_os = "macos")]
+        let build_default_for_fallback = build_default;
+        #[cfg(not(target_os = "macos"))]
+        let build_default_for_fallback = default.clone();
+        let built = build_with_fallback(
             &device,
             &config,
-            &default,
+            &build_default_for_fallback,
             buffer.clone(),
             stream_ok.clone(),
-        )?;
+        );
+        let (stream, built_rate) = match built {
+            Ok(ok) => ok,
+            Err(first) => {
+                #[cfg(target_os = "macos")]
+                if hal_rate_changed {
+                    // Restore the device's previous rate and retry at it, so
+                    // a failed chosen-rate build does not leave the DAC moved.
+                    if let Err(e) = super::coreaudio_hal::set_nominal_rate_for_name(
+                        &name,
+                        default.sample_rate().0,
+                    ) {
+                        eprintln!("Core Audio rate restore failed ({e:#})");
+                    }
+                    build_with_fallback(
+                        &device,
+                        &default,
+                        &default,
+                        buffer.clone(),
+                        stream_ok.clone(),
+                    )?
+                } else {
+                    return Err(first);
+                }
+                #[cfg(not(target_os = "macos"))]
+                return Err(first);
+            }
+        };
         stream.play()?;
         // Decode at the rate the stream was built with. A refused request
         // falls back inside build_with_fallback; the device default is not
@@ -620,6 +673,79 @@ pub fn default_output_name() -> Option<String> {
         .and_then(|device| device.name().ok())
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
+}
+
+/// Name of the output device that a request will open: an explicitly
+/// preferred name when it exists, otherwise the OS default.
+#[cfg(target_os = "macos")]
+fn mac_output_name(preferred: Option<&str>) -> Option<String> {
+    let names = list_output_devices();
+    resolve_output_name(&names, preferred)
+        .or_else(default_output_name)
+        .or_else(|| {
+            preferred
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// The rate the named Mac output device will really open for `requested_rate`
+/// when its supported-rate list is known. 0 means "leave the device default".
+/// This mirrors the choice `pick_stream_config` makes, without opening a
+/// stream, so track-to-track decisions can compare effective rates instead of
+/// raw requests (a device that falls back for 88.2k also falls back for 96k).
+pub fn effective_mac_rate(preferred: Option<&str>, requested_rate: u32) -> u32 {
+    if requested_rate == 0 {
+        return 0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(name) = mac_output_name(preferred) else {
+            return requested_rate;
+        };
+        let supported = super::coreaudio_hal::supported_rates_for_name(&name);
+        if supported.is_empty() {
+            return requested_rate;
+        }
+        let default_hz = super::coreaudio_hal::nominal_rate_for_name(&name).unwrap_or(0);
+        super::mac_rate::choose_output_rate(
+            requested_rate,
+            super::mac_rate::MAC_DAC_MAX_HZ,
+            &supported,
+            default_hz,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = preferred;
+        requested_rate
+    }
+}
+
+/// Current nominal rate of the output device the request would open. 0 when
+/// the device cannot be identified.
+pub fn current_mac_rate(preferred: Option<&str>) -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        mac_output_name(preferred)
+            .and_then(|name| super::coreaudio_hal::nominal_rate_for_name(&name))
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = preferred;
+        0
+    }
+}
+
+/// Device name and current nominal rate of the Mac output that a request
+/// would open. Used to remember what to restore when the app quits.
+#[cfg(target_os = "macos")]
+pub fn current_mac_output(preferred: Option<&str>) -> Option<(String, u32)> {
+    let name = mac_output_name(preferred)?;
+    let rate = super::coreaudio_hal::nominal_rate_for_name(&name)?;
+    Some((name, rate))
 }
 
 /// What to do when the render-endpoint list or the OS default changes.

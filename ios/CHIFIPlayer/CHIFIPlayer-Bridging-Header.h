@@ -25,6 +25,7 @@ void chifi_set_replaygain(bool enabled);
 void chifi_set_follow_source_rate(bool follow);
 uint32_t chifi_ensure_output(uint32_t preferred_rate);
 uint32_t chifi_set_output_rate(uint32_t rate);
+uint32_t chifi_set_output_rate_deferred(uint32_t rate);
 uint32_t chifi_requested_output_rate(bool usb_audio, uint32_t source_pcm_rate, uint32_t session_rate, bool follow_source, uint32_t fixed_rate, uint32_t max_rate);
 void chifi_render(float *out, uint32_t frames);
 void chifi_string_free(char *ptr);

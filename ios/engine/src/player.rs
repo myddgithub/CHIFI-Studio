@@ -30,6 +30,10 @@ pub struct Player {
     follow_source_rate: bool,
     current_duration: f64,
     manual_output: bool,
+    /// Saved track position (seconds from cue start) when a rate change
+    /// stopped the decoder but the restart itself failed. The next resume
+    /// reopens the current track at this position instead of playing silence.
+    restart_position: Option<f64>,
     lyrics_cache: Mutex<(String, Vec<LyricLine>)>,
 }
 
@@ -86,6 +90,7 @@ impl Player {
             follow_source_rate: true,
             current_duration: 0.0,
             manual_output: false,
+            restart_position: None,
             lyrics_cache: Mutex::new((String::new(), Vec::new())),
         }
     }
@@ -159,21 +164,57 @@ impl Player {
     /// Apply the rate iOS actually opened. If a track is already decoding,
     /// restart it at the current position so the resampler matches.
     pub fn set_output_rate(&mut self, rate: u32) -> Result<u32> {
+        self.set_output_rate_with_restart(rate, true)
+    }
+
+    /// Apply a new rate without restarting the current track. Used right
+    /// before `play`/`next` opens a different track; the old buffer is
+    /// silenced so it can never be rendered at the new rate.
+    pub fn set_output_rate_deferred(&mut self, rate: u32) -> Result<u32> {
+        self.set_output_rate_with_restart(rate, false)
+    }
+
+    fn set_output_rate_with_restart(&mut self, rate: u32, restart: bool) -> Result<u32> {
         let rate = if rate == 0 { 48_000 } else { rate };
         if self.output_rate == rate {
             return Ok(self.output_rate);
         }
         let playing = self.shared.playing.load(Ordering::SeqCst);
-        let has_track = self.current_track().is_ok();
-        let position = self.status().position_secs;
+        let track = self.current_track().ok().cloned();
+        let position = self.restart_position.unwrap_or_else(|| {
+            let old_rate = self.shared.sample_rate.load(Ordering::SeqCst).max(1);
+            let absolute =
+                self.shared.position_frames.load(Ordering::SeqCst) as f64 / old_rate as f64;
+            let cue_start = track.as_ref().and_then(|t| t.cue_start).unwrap_or(0.0);
+            (absolute - cue_start).max(0.0)
+        });
+        // Silence the renderer before the hardware has a chance to pull
+        // samples that were decoded at the previous rate.
+        self.shared.playing.store(false, Ordering::SeqCst);
+        self.shared.samples.lock().clear();
+        *self.shared.cursor.lock() = 0;
         self.output_rate = rate;
         self.shared.sample_rate.store(rate as u64, Ordering::SeqCst);
-        if has_track && (playing || self.current_duration > 0.0) {
-            let track = self.current_track()?.clone();
-            let start = track.cue_start.unwrap_or(0.0) + position.max(0.0);
-            self.start_track(&track, start)?;
-            if !playing {
-                self.pause();
+        self.restart_position = None;
+        if let Some(track) = track {
+            let should_restart = restart && (playing || self.current_duration > 0.0);
+            if should_restart {
+                let start = track.cue_start.unwrap_or(0.0) + position.max(0.0);
+                if let Err(err) = self.start_track(&track, start) {
+                    self.shared.playing.store(false, Ordering::SeqCst);
+                    self.shared.samples.lock().clear();
+                    *self.shared.cursor.lock() = 0;
+                    self.restart_position = Some(position);
+                    return Err(err);
+                }
+                if !playing {
+                    self.pause();
+                }
+            } else if playing || self.current_duration > 0.0 {
+                // `play`/`next` will open a track next and clear this on
+                // success. Keep it so a failed new start can still recover
+                // the track that was playing before the rate change.
+                self.restart_position = Some(position);
             }
         }
         Ok(self.output_rate)
@@ -219,6 +260,21 @@ impl Player {
     }
 
     pub fn resume(&mut self) {
+        if let Some(position) = self.restart_position {
+            let Ok(track) = self.current_track().cloned() else {
+                self.shared.playing.store(false, Ordering::SeqCst);
+                return;
+            };
+            let start = track.cue_start.unwrap_or(0.0) + position.max(0.0);
+            if let Err(err) = self.start_track(&track, start) {
+                self.shared.playing.store(false, Ordering::SeqCst);
+                self.shared.samples.lock().clear();
+                *self.shared.cursor.lock() = 0;
+                self.restart_position = Some(position);
+                self.status = format!("恢复播放失败: {err:#}");
+            }
+            return;
+        }
         if !self.shared.samples.lock().is_empty() || self.current_duration > 0.0 {
             self.shared.playing.store(true, Ordering::SeqCst);
         }
@@ -227,6 +283,7 @@ impl Player {
     pub fn stop(&mut self) {
         self.halt_decode();
         self.shared.playing.store(false, Ordering::SeqCst);
+        self.restart_position = None;
         self.shared.samples.lock().clear();
         *self.shared.cursor.lock() = 0;
     }
@@ -391,6 +448,7 @@ impl Player {
             .store((start_secs * actual as f64) as u64, Ordering::SeqCst);
         self.shared.finished.store(false, Ordering::SeqCst);
         self.shared.playing.store(true, Ordering::SeqCst);
+        self.restart_position = None;
         self.spawn_decode(opened, track.cue_end, start_secs);
         let _ = self.cached_lyrics(&track);
         self.status = "正在播放".into();

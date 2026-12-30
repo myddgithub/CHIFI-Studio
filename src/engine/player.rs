@@ -450,9 +450,23 @@ fn open_for_pcm(
         }
     }
     let requested = if cfg!(target_os = "macos") {
-        mac_requested_rate(follow_source_rate, max_output_rate, native_rate)
+        let requested = mac_requested_rate(follow_source_rate, max_output_rate, native_rate);
+        if requested > 0 {
+            requested
+        } else {
+            // Follow off, or the source rate is unknown: keep the device's
+            // current nominal rate, but never bypass the user/product cap.
+            let cap = super::mac_rate::clamp_max_rate(max_output_rate);
+            let current = super::output::current_mac_rate(preferred);
+            (if current > 0 { current } else { 48_000 }).min(cap)
+        }
     } else {
         0
+    };
+    let effective_request = if cfg!(target_os = "macos") && requested > 0 {
+        super::output::effective_mac_rate(preferred, requested)
+    } else {
+        requested
     };
     let hog = cfg!(target_os = "macos") && prefer_exclusive && !bluetooth;
     if hog {
@@ -469,7 +483,7 @@ fn open_for_pcm(
         hog,
     ) {
         *pcm_exclusive = snap.lock().exclusive;
-        *mac_open_request = requested;
+        *mac_open_request = effective_request;
         if hog && !*pcm_exclusive {
             let mut s = snap.lock();
             s.status = format!("独占未打开，改用共享 · {}", s.status);
@@ -1563,6 +1577,7 @@ impl EngineLoop {
                 self.prefer_exclusive,
                 self.pcm_exclusive,
                 self.pcm_sr,
+                self.preferred_output.as_deref(),
                 self.follow_source_rate,
                 self.max_output_rate,
                 self.mac_open_request,
@@ -2067,6 +2082,17 @@ impl EngineLoop {
         };
         // DoP needs the endpoint free. PCM-mode DSD does not.
         let dop_later = is_dsd && super::dsd_out::dop_possible(&path, self.dsd_mode);
+        let mac_want = if cfg!(target_os = "macos") {
+            let requested =
+                mac_requested_rate(self.follow_source_rate, self.max_output_rate, native_rate);
+            if requested > 0 {
+                super::output::effective_mac_rate(self.preferred_output.as_deref(), requested)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         // Keep a healthy exclusive PCM stream for same-rate PCM and for
         // DSD that will be converted to PCM. A DoP file must release it.
         let keep_exclusive = self.pcm_exclusive
@@ -2075,12 +2101,7 @@ impl EngineLoop {
             && !stream_dead
             && !was_exclusive
             && if cfg!(target_os = "macos") && self.follow_source_rate {
-                native_rate == 0
-                    || mac_requested_rate(
-                        self.follow_source_rate,
-                        self.max_output_rate,
-                        native_rate,
-                    ) == self.mac_open_request
+                native_rate == 0 || mac_want == self.mac_open_request
             } else {
                 is_dsd || native_rate == 0 || native_rate == self.pcm_sr
             };
@@ -2184,11 +2205,7 @@ impl EngineLoop {
                         self.follow_source_rate,
                         self.output_open,
                         self.mac_open_request,
-                        mac_requested_rate(
-                            self.follow_source_rate,
-                            self.max_output_rate,
-                            native_rate,
-                        ),
+                        mac_want,
                     ));
             if need && !asio_will_take {
                 self.shared_needs_reopen = false;
@@ -2253,7 +2270,11 @@ impl EngineLoop {
                 &mut self.pcm_exclusive,
                 self.preferred_output.as_deref(),
                 self.prefer_exclusive || self.dsd_mode.wants_bitperfect(),
-                0,
+                if cfg!(target_os = "macos") {
+                    native_rate
+                } else {
+                    0
+                },
                 self.follow_source_rate,
                 self.max_output_rate,
                 &mut self.mac_open_request,
@@ -3277,6 +3298,7 @@ fn maybe_start_prime(
     prefer_exclusive: bool,
     pcm_exclusive: bool,
     pcm_sr: u32,
+    preferred_output: Option<&str>,
     follow_source_rate: bool,
     max_output_rate: u32,
     mac_open_request: u32,
@@ -3308,7 +3330,12 @@ fn maybe_start_prime(
             .unwrap_or(0)
     };
     let sr = if cfg!(target_os = "macos") && follow_source_rate {
-        let want = mac_requested_rate(follow_source_rate, max_output_rate, native);
+        let requested = mac_requested_rate(follow_source_rate, max_output_rate, native);
+        let want = if requested > 0 {
+            super::output::effective_mac_rate(preferred_output, requested)
+        } else {
+            0
+        };
         if want > 0 && want == mac_open_request {
             // Same request as the open stream. Prime at the rate that actually
             // opened, so a device fallback still gapless-swaps.

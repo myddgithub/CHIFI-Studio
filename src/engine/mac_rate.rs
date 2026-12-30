@@ -48,8 +48,11 @@ pub fn expand_rate_ranges(ranges: &[(f64, f64)]) -> Vec<u32> {
 ///
 /// `native_hz` is the file rate, or [`MAC_DSD_PCM_HZ`] for DSD converted to PCM.
 /// `0` means unknown: keep `device_default_hz`.
-/// The result never exceeds `max_hz` or [`MAC_DAC_MAX_HZ`]. When `supported` is
-/// non-empty, the pick is a rate the device actually lists.
+/// The result never exceeds `max_hz` or [`MAC_DAC_MAX_HZ`] when the device
+/// lists any rate at or below the cap. If the device's lowest listed rate is
+/// already above the cap, the smallest listed rate is returned instead: asking
+/// for an unsupported rate would make cpal reject it and fall back to an
+/// uncapped default. The opened-rate UI then shows the rate that really ran.
 pub fn choose_output_rate(
     native_hz: u32,
     max_hz: u32,
@@ -82,7 +85,6 @@ pub fn choose_output_rate(
             .filter(|r| *r > 0)
             .min()
             .unwrap_or(want)
-            .min(cap)
             .max(1);
     }
     if allowed.contains(&want) {
@@ -170,6 +172,20 @@ mod tests {
     fn respects_a_lower_user_cap() {
         assert_eq!(choose_output_rate(192_000, 48_000, DAC, 48_000), 48_000);
         assert_eq!(choose_output_rate(96_000, 48_000, DAC, 44_100), 48_000);
+    }
+
+    #[test]
+    fn cap_below_device_minimum_uses_the_listed_minimum_not_an_unlisted_rate() {
+        // A 48 kHz-only device cannot honor a 44.1 kHz cap. Return 48 kHz,
+        // which it can actually open, instead of inventing 44.1 kHz.
+        assert_eq!(
+            choose_output_rate(96_000, 44_100, &[48_000], 48_000),
+            48_000
+        );
+        assert_eq!(
+            choose_output_rate(192_000, 44_100, &[96_000], 96_000),
+            96_000
+        );
     }
 
     #[test]

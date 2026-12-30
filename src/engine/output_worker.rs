@@ -170,11 +170,36 @@ fn output_loop(rx: Receiver<OutputRequest>) {
     // Must keep OutputDevice alive — dropping it stops the cpal stream.
     let mut hold: Option<OutputDevice> = None;
     let mut exclusive = ExclusiveHold::new();
+    // The device rate from before this worker changed it. Restored on
+    // shutdown so quitting the player does not leave the DAC at the last
+    // track's rate.
+    #[cfg(target_os = "macos")]
+    let mut mac_restore_rate: Option<(String, u32)> = None;
     while let Ok(req) = rx.recv() {
         match req {
             OutputRequest::Shutdown => {
                 exclusive.stop();
+                #[cfg(target_os = "macos")]
+                let last = hold
+                    .as_ref()
+                    .map(|device| (device.device_name.clone(), device.sample_rate));
                 hold = None;
+                #[cfg(target_os = "macos")]
+                if let (Some((name, original)), Some((opened_name, opened_rate))) =
+                    (mac_restore_rate.take(), last)
+                {
+                    if name.eq_ignore_ascii_case(&opened_name) {
+                        if let Some((_, now)) = super::output::current_mac_output(Some(&name)) {
+                            if now == opened_rate && original != opened_rate {
+                                if let Err(e) =
+                                    super::coreaudio_hal::set_nominal_rate_for_name(&name, original)
+                                {
+                                    eprintln!("Core Audio rate restore failed ({e:#})");
+                                }
+                            }
+                        }
+                    }
+                }
                 break;
             }
             OutputRequest::Close { reply } => {
@@ -206,6 +231,16 @@ fn output_loop(rx: Receiver<OutputRequest>) {
                 hog,
                 reply,
             } => {
+                #[cfg(target_os = "macos")]
+                if mac_restore_rate.is_none() {
+                    if let Some((name, rate)) =
+                        super::output::current_mac_output(preferred_name.as_deref())
+                    {
+                        if rate > 0 {
+                            mac_restore_rate = Some((name, rate));
+                        }
+                    }
+                }
                 exclusive.stop();
                 hold = None;
                 // Brief settle after close — some WASAPI stacks need it.

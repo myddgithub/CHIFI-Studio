@@ -226,6 +226,11 @@ pub extern "C" fn chifi_set_output_rate(rate: u32) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn chifi_set_output_rate_deferred(rate: u32) -> u32 {
+    with_player(|player| player.set_output_rate_deferred(rate).unwrap_or(0)).unwrap_or(0)
+}
+
+#[no_mangle]
 pub extern "C" fn chifi_requested_output_rate(
     usb_audio: bool,
     source_pcm_rate: u32,

@@ -52,6 +52,12 @@ final class PlayerModel: ObservableObject {
     private var timer: Timer?
     private var refreshing = false
     private var applyingRoute = false
+    /// Generation of the latest queued rate operation; an older completion
+    /// must not unmute or report a failure over a newer one.
+    private var rateOpGeneration: UInt64 = 0
+    /// Generation of the latest mixer mute; only the newest rate switch that
+    /// muted the mixer is allowed to unmute it.
+    private var muteGeneration: UInt64 = 0
     /// PCM rate of the track we intend to play. Recovery uses this, not a
     /// possibly stale status snapshot from the previous track.
     private var intendedPcmRate: UInt32 = 0
@@ -161,13 +167,22 @@ final class PlayerModel: ObservableObject {
     }
 
     func play(_ index: Int) {
+        guard !busy else {
+            errorText = "正在扫描或连接，请稍候"
+            return
+        }
         guard gate.userStartedPlay() else {
             errorText = "通话或系统占用音频时无法开始播放"
             return
         }
         if tracks.indices.contains(index) {
             let track = tracks[index]
-            pendingPlay.select(index: index, path: track.path, trackId: track.trackId)
+            pendingPlay.select(
+                index: index,
+                path: track.path,
+                trackId: track.trackId,
+                cueStart: track.cueStart
+            )
         } else {
             pendingPlay.clear()
         }
@@ -183,7 +198,8 @@ final class PlayerModel: ObservableObject {
                     self.finishTrackLoad(load)
                     return
                 }
-                guard self.reopenOutput(), self.gate.allowsDecoderResume(outputOpened: self.audio.isRunning) else {
+                guard self.reopenOutput(restartCurrent: false),
+                      self.gate.allowsDecoderResume(outputOpened: self.audio.isRunning) else {
                     self.finishTrackLoad(load)
                     if self.gate.phase == .starting, self.errorText.isEmpty {
                         self.errorText = "无法重新打开音频输出"
@@ -251,12 +267,16 @@ final class PlayerModel: ObservableObject {
     }
 
     private func skipTrack(_ change: @escaping () -> String) {
+        guard !busy else {
+            errorText = "正在扫描或连接，请稍候"
+            return
+        }
         let action = gate.userSkippedTrack()
         guard action != .ignore else { return }
         pendingPlay.clear()
         let load = beginTrackLoad()
         if action == .play {
-            _ = reopenOutput()
+            _ = reopenOutput(restartCurrent: false)
         }
         let epoch = commandEpoch.current()
         engineQueue.async {
@@ -346,7 +366,7 @@ final class PlayerModel: ObservableObject {
     /// Reopen output for `intendedPcmRate` and tell the decoder the rate the
     /// engine actually opened. Every recovery path uses this check.
     @discardableResult
-    func reopenOutput() -> Bool {
+    func reopenOutput(restartCurrent: Bool = true) -> Bool {
         syncRoute()
         guard gate.allowsReopen(engineRunning: audio.isRunning) else { return false }
         guard !applyingRoute else { return audio.isRunning }
@@ -364,9 +384,26 @@ final class PlayerModel: ObservableObject {
             dacMaxRate
         )
         requestedRate = requested
+        rateOpGeneration &+= 1
+        let op = rateOpGeneration
+        let wasRunning = audio.isRunning
+        let oldRate = audio.openedRate
+        let mutes = wasRunning && (
+            abs(Double(requested) - oldRate) >= 1 ||
+            abs(Double(sessionHz) - oldRate) >= 1
+        )
+        var muteToken: UInt64 = 0
+        if mutes {
+            muteGeneration &+= 1
+            muteToken = muteGeneration
+            audio.setMuted(true)
+        }
         let applied = audio.apply(requestedRate: Double(requested), usbAudio: usbAudioConnected)
         sessionRate = UInt32(applied.rate.rounded())
         guard applied.started else {
+            if mutes, muteGeneration == muteToken {
+                audio.setMuted(false)
+            }
             gate.noteReopenFailure()
             errorText = "无法重新打开音频输出"
             return false
@@ -379,12 +416,35 @@ final class PlayerModel: ObservableObject {
         let epoch = commandEpoch.current()
         let keepPaused = gate.keepsDecoderPaused
         engineQueue.async {
-            _ = chifi_set_output_rate(actualHz)
+            let changed = restartCurrent
+                ? chifi_set_output_rate(actualHz)
+                : chifi_set_output_rate_deferred(actualHz)
             if keepPaused || self.commandEpoch.current() != epoch {
                 chifi_pause()
             }
+            let failed = changed == 0
+            if mutes || failed {
+                DispatchQueue.main.async {
+                    if mutes, self.muteGeneration == muteToken {
+                        self.audio.setMuted(false)
+                    }
+                    if failed, self.rateOpGeneration == op {
+                        self.handleRateSwitchFailure()
+                    }
+                }
+            }
         }
         return true
+    }
+
+    /// The decoder was stopped for a rate change and the restart failed (for
+    /// example a transient SMB error). Rust keeps the saved position; leaving
+    /// the gate paused makes the next Play retry the current track instead of
+    /// claiming to play silence.
+    private func handleRateSwitchFailure() {
+        status.playing = false
+        gate.userPaused()
+        errorText = "切换采样率失败，请重试"
     }
 
     private func pausePlayback(userInitiated: Bool) {

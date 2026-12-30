@@ -8,6 +8,7 @@ settings:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    DEVELOPMENT_TEAM: 74XWUZ8AHT
 targets:
   CHIFIPlayer:
     type: application
@@ -26,6 +27,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: studio.chifi.player
         INFOPLIST_FILE: Info.plist
         SWIFT_OBJC_BRIDGING_HEADER: CHIFIPlayer-Bridging-Header.h
+        # Rust 引擎静态库目录（真机 / 模拟器分别对应不同的 target 三元组）
+        CHIFI_ENGINE_LIB: $(SRCROOT)/../engine/target/aarch64-apple-ios/release
+        "CHIFI_ENGINE_LIB[sdk=iphonesimulator*]": $(SRCROOT)/../engine/target/aarch64-apple-ios-sim/release
         LIBRARY_SEARCH_PATHS:
           - $(inherited)
           - $(CHIFI_ENGINE_LIB)

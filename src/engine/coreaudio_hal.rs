@@ -11,7 +11,8 @@ use core_foundation_sys::string::{
 };
 use coreaudio_sys::{
     kAudioDevicePropertyAvailableNominalSampleRates, kAudioDevicePropertyDeviceNameCFString,
-    kAudioDevicePropertyHogMode, kAudioDevicePropertyScopeOutput, kAudioHardwarePropertyDevices,
+    kAudioDevicePropertyHogMode, kAudioDevicePropertyNominalSampleRate,
+    kAudioDevicePropertyScopeOutput, kAudioHardwarePropertyDevices,
     kAudioObjectPropertyElementMaster, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
     pid_t, AudioDeviceID, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
     AudioObjectID, AudioObjectPropertyAddress, AudioObjectSetPropertyData, AudioValueRange,
@@ -141,8 +142,7 @@ pub fn device_id_named(want: &str) -> Option<AudioDeviceID> {
     })
 }
 
-/// Discrete nominal rates the device lists for output.
-pub fn nominal_rates(id: AudioDeviceID) -> Vec<u32> {
+fn nominal_rate_ranges(id: AudioDeviceID) -> Vec<(f64, f64)> {
     let addr = address(
         kAudioDevicePropertyAvailableNominalSampleRates,
         kAudioObjectPropertyScopeGlobal,
@@ -173,8 +173,71 @@ pub fn nominal_rates(id: AudioDeviceID) -> Vec<u32> {
     if status != 0 {
         return Vec::new();
     }
-    let pairs: Vec<(f64, f64)> = ranges.iter().map(|r| (r.mMinimum, r.mMaximum)).collect();
+    ranges.iter().map(|r| (r.mMinimum, r.mMaximum)).collect()
+}
+
+/// Discrete nominal rates the device lists for output.
+pub fn nominal_rates(id: AudioDeviceID) -> Vec<u32> {
+    let pairs = nominal_rate_ranges(id);
     super::mac_rate::expand_rate_ranges(&pairs)
+}
+
+/// Current nominal rate of the named output device.
+pub fn nominal_rate_for_name(name: &str) -> Option<u32> {
+    let id = device_id_named(name)?;
+    let rate: f64 = get_pod(
+        id,
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+    )
+    .ok()?;
+    if rate.is_finite() && rate > 0.0 {
+        Some(rate.round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Set `kAudioDevicePropertyNominalSampleRate` directly, accepting any rate
+/// inside a range the device lists. cpal 0.15 rejects ranges whose minimum
+/// and maximum differ, so this path is used before handing the device to cpal.
+/// Returning `Ok(false)` means the device is missing or does not list the rate.
+pub fn set_nominal_rate_for_name(name: &str, rate: u32) -> Result<bool> {
+    let Some(id) = device_id_named(name) else {
+        return Ok(false);
+    };
+    let target = rate as f64;
+    let ranges = nominal_rate_ranges(id);
+    if ranges.is_empty()
+        || !ranges
+            .iter()
+            .any(|(lo, hi)| target >= *lo - 0.5 && target <= *hi + 0.5)
+    {
+        return Ok(false);
+    }
+    let addr = address(
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            id,
+            &addr,
+            0,
+            null(),
+            mem::size_of::<f64>() as u32,
+            &target as *const f64 as *const _,
+        )
+    };
+    if status != 0 {
+        return Err(anyhow!("Core Audio set nominal rate failed ({status})"));
+    }
+    let now: f64 = get_pod(
+        id,
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+    )?;
+    Ok((now - target).abs() < 1.0)
 }
 
 pub fn supported_rates_for_name(name: &str) -> Vec<u32> {
