@@ -5,7 +5,7 @@ mod decode;
 mod dsp;
 mod ffi;
 mod library;
-mod lyrics;
+pub mod lyrics;
 mod output;
 mod player;
 mod rate;

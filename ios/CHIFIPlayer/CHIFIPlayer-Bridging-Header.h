@@ -18,6 +18,7 @@ char *chifi_previous(void);
 char *chifi_seek(double secs);
 char *chifi_status(void);
 char *chifi_lyrics(void);
+char *chifi_parse_lrc(const char *text);
 void chifi_set_volume(float volume);
 void chifi_set_eq(bool enabled, const float *gains);
 void chifi_set_replaygain(bool enabled);
