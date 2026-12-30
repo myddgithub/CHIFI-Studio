@@ -666,6 +666,7 @@ fn retarget_output(
     *shared_needs_reopen = false;
     *stall_ticks = 0;
     *stall_cursor = usize::MAX;
+    let paused_for_rate_change = cfg!(target_os = "macos") && was_playing && *pcm_sr != old_sr;
     if *pcm_sr != old_sr {
         *primed_next = None;
         *prime_rx = None;
@@ -693,6 +694,7 @@ fn retarget_output(
                     );
                     let frame = (pos.max(0.0) * *pcm_sr as f64) as usize;
                     let dev = snap.lock().device_name.clone();
+                    let resume_playing = was_playing && !paused_for_rate_change;
                     {
                         let mut b = buffer.lock();
                         b.samples = decoded.samples;
@@ -701,14 +703,14 @@ fn retarget_output(
                         let max_c = b.samples.len().saturating_sub(2);
                         b.cursor = (frame * 2).min(max_c);
                         b.finished = false;
-                        b.playing = was_playing;
+                        b.playing = resume_playing;
                         b.rate_frac = 0.0;
                         b.reset_fx();
                     }
                     let mut s = snap.lock();
                     s.duration_secs = *duration;
                     s.sample_rate = *pcm_sr;
-                    s.playing = was_playing;
+                    s.playing = resume_playing;
                     s.finished = false;
                     s.position_secs = pos;
                     let dev_now = dev;
@@ -718,7 +720,7 @@ fn retarget_output(
                         }
                         _ => format!("{dev_now} · {} Hz", *pcm_sr),
                     };
-                    s.status = if *pcm_exclusive {
+                    let mut status = if *pcm_exclusive {
                         if cfg!(target_os = "macos") {
                             format!("{base} · CoreAudio Exclusive")
                         } else {
@@ -729,6 +731,10 @@ fn retarget_output(
                     } else {
                         base
                     };
+                    if paused_for_rate_change {
+                        status.push_str(" · 采样率已切换，点播放继续");
+                    }
+                    s.status = status;
                 }
                 Err(e) => {
                     elog(&format!("redecode after device switch: {e:#}"));
@@ -737,6 +743,7 @@ fn retarget_output(
                     buffer.lock().direct = false;
                     let mut s = snap.lock();
                     s.error = Some(format!("{e:#}"));
+                    s.playing = false;
                     s.status = "decode error".into();
                 }
             }
