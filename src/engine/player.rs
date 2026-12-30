@@ -2910,12 +2910,12 @@ impl EngineLoop {
                             }
                         }
                         let path = ready.path.clone();
-                        self.current_path = Some(path.clone());
-                        self.target_sr = self.pcm_sr;
-                        self.dsd_direct = false;
                         if ready.sample_rate == self.pcm_sr {
                             self.duration = ready.duration_secs.max(0.001);
                             self.current_decode = ready.stream;
+                            self.current_path = Some(path.clone());
+                            self.target_sr = self.pcm_sr;
+                            self.dsd_direct = false;
                             self.decoded_sr = ready.sample_rate;
                             self.refresh_direct();
                             {
@@ -2934,6 +2934,9 @@ impl EngineLoop {
                                 Ok(stream) => {
                                     self.duration = stream.duration_secs().max(0.001);
                                     self.current_decode = Some(stream);
+                                    self.current_path = Some(path.clone());
+                                    self.target_sr = self.pcm_sr;
+                                    self.dsd_direct = false;
                                     self.decoded_sr = self.pcm_sr;
                                     self.refresh_direct();
                                     let mut b = self.buffer.lock();
@@ -2947,6 +2950,12 @@ impl EngineLoop {
                                 }
                                 Err(e) => {
                                     elog(&format!("gapless redecode: {e:#}"));
+                                    // The next track never replaced the buffer.
+                                    // Leave current_path on the samples still
+                                    // held, mark those samples as no longer
+                                    // matching the open rate, and keep direct
+                                    // off until a later successful decode.
+                                    self.decoded_sr = 0;
                                     self.buffer.lock().direct = false;
                                     return false;
                                 }

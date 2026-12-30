@@ -271,6 +271,15 @@ mod tests {
         assert!(!direct_output_applied(
             true, true, false, false, 96_000, 96_000, 0, true
         ));
+        // A failed gapless redecode must clear the previous track rate. If that
+        // stale rate still equals the open rate, a later refresh would treat
+        // the leftover buffer as bit-perfect for the next file.
+        assert!(direct_output_applied(
+            true, true, false, false, 96_000, 96_000, 96_000, true
+        ));
+        assert!(!direct_output_applied(
+            true, true, false, false, 96_000, 96_000, 0, true
+        ));
         // Windows exclusive still applies without re-checking the file rate,
         // but the buffered samples must still match the open rate.
         assert!(direct_output_applied(
@@ -278,6 +287,15 @@ mod tests {
         ));
         assert!(!direct_output_applied(
             true, true, false, false, 96_000, 48_000, 96_000, false
+        ));
+        // Same gapless failure on Windows exclusive: the previous track rate
+        // can equal the open rate even when the next file does not. Clearing
+        // the decoded rate is what keeps a later refresh from turning direct on.
+        assert!(direct_output_applied(
+            true, true, false, false, 96_000, 48_000, 48_000, false
+        ));
+        assert!(!direct_output_applied(
+            true, true, false, false, 96_000, 48_000, 0, false
         ));
         assert!(!direct_output_applied(
             true, true, false, true, 88_200, 88_200, 88_200, false
