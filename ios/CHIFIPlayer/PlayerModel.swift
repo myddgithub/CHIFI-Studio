@@ -46,9 +46,18 @@ final class PlayerModel: ObservableObject {
     private var timer: Timer?
     private var refreshing = false
     private var applyingRoute = false
-    private var lastAppliedPcmRate: UInt32 = 0
+    /// PCM rate of the track we intend to play. Recovery uses this, not a
+    /// possibly stale status snapshot from the previous track.
+    private var intendedPcmRate: UInt32 = 0
+    private var userPaused = false
+    private var interrupted = false
+    private var resumeAfterInterruption = false
+    private var routePaused = false
+    private var outputRetries = 0
+    private let maxOutputRetries = 3
     private var routeObserver: NSObjectProtocol?
     private var configObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
 
     init() {
         configureSession()
@@ -56,7 +65,7 @@ final class PlayerModel: ObservableObject {
         observeRouteChanges()
         refreshRouteLabels()
         DispatchQueue.main.async { [weak self] in
-            self?.applyOutputRoute(sourcePcm: 0)
+            self?.reopenOutput()
         }
         engineQueue.async {
             chifi_set_volume(0.85)
@@ -75,6 +84,9 @@ final class PlayerModel: ObservableObject {
         }
         if let configObserver {
             NotificationCenter.default.removeObserver(configObserver)
+        }
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
         }
     }
 
@@ -139,12 +151,15 @@ final class PlayerModel: ObservableObject {
     func play(_ index: Int) {
         busy = true
         errorText = ""
-        try? AVAudioSession.sharedInstance().setActive(true)
+        userPaused = false
+        routePaused = false
+        outputRetries = 0
         engineQueue.async {
             let prepared = Engine.prepare(index)
             Task { @MainActor in
                 let pcm = (Engine.decodeList(prepared) as PrepareInfo?)?.pcmRate ?? 0
-                self.applyOutputRoute(sourcePcm: pcm)
+                self.intendedPcmRate = pcm
+                self.reopenOutput()
                 guard self.audio.isRunning else {
                     self.busy = false
                     return
@@ -167,11 +182,11 @@ final class PlayerModel: ObservableObject {
 
     func togglePlay() {
         if status.playing {
-            engineQueue.async { chifi_pause() }
+            pausePlayback(userInitiated: true)
         } else if status.title.isEmpty {
             if !tracks.isEmpty { play(0) }
         } else {
-            engineQueue.async { chifi_resume() }
+            resumePlayback()
         }
     }
 
@@ -230,12 +245,20 @@ final class PlayerModel: ObservableObject {
             dacFixedRate = dacMaxRate
         }
         saveDacSettings()
-        applyOutputRoute(sourcePcm: currentPcmRate)
+        outputRetries = 0
+        reopenOutput()
         let follow = followRate
         engineQueue.async { chifi_set_follow_source_rate(follow) }
     }
 
-    func applyOutputRoute(sourcePcm: UInt32) {
+    /// Reopen output for `intendedPcmRate` and tell the decoder the rate the
+    /// engine actually opened. Does nothing while interrupted, user-paused
+    /// with a stopped engine, or after headphones were unplugged.
+    func reopenOutput() {
+        guard !interrupted else { return }
+        if (userPaused || routePaused) && !audio.isRunning && !busy {
+            return
+        }
         guard !applyingRoute else { return }
         applyingRoute = true
         defer { applyingRoute = false }
@@ -245,7 +268,7 @@ final class PlayerModel: ObservableObject {
         let sessionHz = UInt32((session.sampleRate > 0 ? session.sampleRate : 48_000).rounded())
         let requested = chifi_requested_output_rate(
             usbAudioConnected,
-            sourcePcm,
+            intendedPcmRate,
             sessionHz,
             followRate,
             dacFixedRate,
@@ -255,25 +278,39 @@ final class PlayerModel: ObservableObject {
         let applied = audio.apply(requestedRate: Double(requested), usbAudio: usbAudioConnected)
         sessionRate = UInt32(applied.rate.rounded())
         guard applied.started else {
+            outputRetries += 1
             errorText = "无法重新打开音频输出"
-            lastAppliedPcmRate = 0
             return
         }
+        outputRetries = 0
         if errorText == "无法重新打开音频输出" {
             errorText = ""
         }
-        lastAppliedPcmRate = sourcePcm
         let actualHz = sessionRate
         engineQueue.async {
             _ = chifi_set_output_rate(actualHz)
         }
     }
 
-    private var currentPcmRate: UInt32 {
-        if status.pcmRate > 0 {
-            return status.pcmRate
+    private var canAutoRecover: Bool {
+        !interrupted && !userPaused && !routePaused && outputRetries < maxOutputRetries
+    }
+
+    private func pausePlayback(userInitiated: Bool) {
+        if userInitiated {
+            userPaused = true
         }
-        return 0
+        engineQueue.async { chifi_pause() }
+    }
+
+    private func resumePlayback() {
+        userPaused = false
+        routePaused = false
+        outputRetries = 0
+        if !audio.isRunning {
+            reopenOutput()
+        }
+        engineQueue.async { chifi_resume() }
     }
 
     private func refresh() {
@@ -286,13 +323,17 @@ final class PlayerModel: ObservableObject {
                 self.refreshing = false
                 if let decoded: PlayerStatus = Engine.decodeList(statusJSON) {
                     let titleChanged = decoded.title != self.status.title || decoded.path != self.status.path
-                    let pcmChanged = decoded.pcmRate != self.lastAppliedPcmRate && decoded.pcmRate > 0
                     self.status = decoded
                     if titleChanged {
                         self.reloadLyrics()
                     }
-                    if pcmChanged || !self.audio.isRunning {
-                        self.applyOutputRoute(sourcePcm: decoded.pcmRate)
+                    if !self.busy, decoded.pcmRate > 0, decoded.pcmRate != self.intendedPcmRate {
+                        self.intendedPcmRate = decoded.pcmRate
+                        if self.canAutoRecover || self.audio.isRunning {
+                            self.reopenOutput()
+                        }
+                    } else if !self.audio.isRunning, self.canAutoRecover {
+                        self.reopenOutput()
                     }
                     self.updateNowPlaying()
                 }
@@ -327,10 +368,27 @@ final class PlayerModel: ObservableObject {
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(),
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
             Task { @MainActor in
                 guard let self else { return }
-                self.applyOutputRoute(sourcePcm: self.currentPcmRate)
+                let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                let reason = reasonValue.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+                if reason == .oldDeviceUnavailable {
+                    // Headphones or a USB DAC unplugged. Pause so playback
+                    // does not jump to the speaker.
+                    self.routePaused = true
+                    self.pausePlayback(userInitiated: false)
+                    self.audio.stop()
+                    self.refreshRouteLabels()
+                    return
+                }
+                self.routePaused = false
+                self.outputRetries = 0
+                if self.canAutoRecover || self.busy {
+                    self.reopenOutput()
+                } else {
+                    self.refreshRouteLabels()
+                }
             }
         }
         configObserver = NotificationCenter.default.addObserver(
@@ -340,8 +398,44 @@ final class PlayerModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.applyOutputRoute(sourcePcm: self.currentPcmRate)
+                guard self.canAutoRecover || self.busy else { return }
+                self.reopenOutput()
             }
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor in
+                self?.handleInterruption(notification)
+            }
+        }
+    }
+
+    private func handleInterruption(_ notification: Notification) {
+        let typeValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+        guard let typeValue, let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
+        switch type {
+        case .began:
+            interrupted = true
+            resumeAfterInterruption = status.playing && !userPaused && !routePaused
+            if status.playing {
+                pausePlayback(userInitiated: false)
+            }
+            audio.stop()
+        case .ended:
+            interrupted = false
+            let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            let shouldResume = optionsValue.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
+            if shouldResume && resumeAfterInterruption && !userPaused && !routePaused {
+                outputRetries = 0
+                reopenOutput()
+                engineQueue.async { chifi_resume() }
+            }
+            resumeAfterInterruption = false
+        @unknown default:
+            break
         }
     }
 
@@ -363,7 +457,7 @@ final class PlayerModel: ObservableObject {
         }
         center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
-                self?.engineQueue.async { chifi_pause() }
+                self?.pausePlayback(userInitiated: true)
             }
             return .success
         }

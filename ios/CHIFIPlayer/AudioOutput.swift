@@ -51,21 +51,34 @@ final class AudioOutput {
         #endif
     }
 
+    /// Rate the engine last opened. Zero until the first successful start.
+    var openedRate: Double { startedRate }
+
     /// Ask iOS for `requestedRate` on a USB DAC, then start at the rate the
     /// session actually opened. Speaker and Bluetooth ignore the request.
     /// `started` is false when the engine could not be opened after a retry.
+    /// `rate` is the rate `start` actually opened, including after a retry.
     func apply(requestedRate: Double, usbAudio: Bool) -> (rate: Double, started: Bool) {
         let session = AVAudioSession.sharedInstance()
         if usbAudio, requestedRate > 0 {
             try? session.setPreferredSampleRate(requestedRate)
         }
         try? session.setActive(true)
-        let actual = session.sampleRate > 0 ? session.sampleRate : (requestedRate > 0 ? requestedRate : 48_000)
-        var started = start(sampleRate: actual)
+        var started = start(sampleRate: requestedRate)
         if !started {
-            started = start(sampleRate: actual)
+            started = start(sampleRate: requestedRate)
         }
-        return (actual, started)
+        let opened = startedRate > 0 ? startedRate : (session.sampleRate > 0 ? session.sampleRate : 48_000)
+        return (opened, started)
+    }
+
+    func stop() {
+        #if targetEnvironment(simulator)
+        silentTimer?.invalidate()
+        silentTimer = nil
+        #else
+        engine.stop()
+        #endif
     }
 
     func start(sampleRate: Double) -> Bool {
@@ -76,6 +89,7 @@ final class AudioOutput {
         // RemoteIO initialize aborts after its RPC timeout. Pull decoded
         // frames on a timer so the clock, lyrics and DSP still run.
         startSilentClock(sampleRate: rate)
+        startedRate = rate
         return true
         #else
         if engine.isRunning && abs(startedRate - rate) < 1 {
