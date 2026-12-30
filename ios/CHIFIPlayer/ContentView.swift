@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var model: PlayerModel
@@ -36,6 +37,7 @@ struct ConnectView: View {
             }
             Section {
                 Button(model.busy ? "正在连接…" : "连接") {
+                    hideKeyboard()
                     model.connect()
                 }
                 .disabled(model.host.isEmpty || model.share.isEmpty || model.busy || model.trackLoading)
@@ -57,7 +59,10 @@ struct ConnectView: View {
                             Text(item.name).foregroundStyle(.secondary)
                         }
                     }
-                    Button("扫描当前文件夹") { model.scanCurrentFolder() }
+                    Button("扫描当前文件夹") {
+                        hideKeyboard()
+                        model.scanCurrentFolder()
+                    }
                         .disabled(model.busy || model.trackLoading)
                 }
             }
@@ -65,6 +70,7 @@ struct ConnectView: View {
                 Section { Text(model.errorText).foregroundStyle(.red) }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -81,8 +87,21 @@ struct ConnectView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("CHIFI")
             }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { hideKeyboard() }
+            }
         }
     }
+}
+
+private func hideKeyboard() {
+    UIApplication.shared.sendAction(
+        #selector(UIResponder.resignFirstResponder),
+        to: nil,
+        from: nil,
+        for: nil
+    )
 }
 
 struct LibraryView: View {

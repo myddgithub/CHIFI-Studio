@@ -28,7 +28,15 @@ pub struct LibraryTrack {
 
 pub fn scan(nas: &Nas, folder: &str) -> Result<Vec<LibraryTrack>> {
     let mut files = Vec::new();
-    walk(nas, folder, &mut files)?;
+    // The requested folder must be readable, but one unreadable subfolder
+    // must not discard an entire scan of a large NAS share.
+    for item in nas.list(folder)? {
+        if item.is_dir {
+            walk(nas, &item.path, &mut files);
+        } else {
+            files.push(item.path);
+        }
+    }
     let mut tracks = Vec::new();
     let cues: Vec<String> = files
         .iter()
@@ -41,10 +49,18 @@ pub fn scan(nas: &Nas, folder: &str) -> Result<Vec<LibraryTrack>> {
             continue;
         }
         if kind == "iso" {
-            tracks.extend(iso_tracks(nas, path)?);
+            // A music share can contain video or data ISOs. Only SACD ISOs have
+            // audio tracks; skip anything that cannot be listed as audio.
+            if let Ok(iso) = iso_tracks(nas, path) {
+                tracks.extend(iso);
+            }
             continue;
         }
-        if let Some(cue_tracks) = cue_for(nas, path, &cues)? {
+        let cue_tracks = match cue_for(nas, path, &cues) {
+            Ok(tracks) => tracks,
+            Err(_) => None,
+        };
+        if let Some(cue_tracks) = cue_tracks {
             tracks.extend(cue_tracks);
             continue;
         }
@@ -133,15 +149,17 @@ fn cue_for(nas: &Nas, audio: &str, cues: &[String]) -> Result<Option<Vec<Library
     Ok(None)
 }
 
-fn walk(nas: &Nas, folder: &str, out: &mut Vec<String>) -> Result<()> {
-    for item in nas.list(folder)? {
+fn walk(nas: &Nas, folder: &str, out: &mut Vec<String>) {
+    let Ok(items) = nas.list(folder) else {
+        return;
+    };
+    for item in items {
         if item.is_dir {
-            walk(nas, &item.path, out)?;
+            walk(nas, &item.path, out);
         } else {
             out.push(item.path);
         }
     }
-    Ok(())
 }
 
 fn ext(path: &str) -> String {
