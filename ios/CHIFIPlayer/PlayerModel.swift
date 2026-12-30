@@ -200,8 +200,12 @@ final class PlayerModel: ObservableObject {
     }
 
     func togglePlay() {
-        if gate.wantsPlayback {
+        if gate.phase == .playing || status.playing {
             pausePlayback(userInitiated: true)
+        } else if gate.phase == .starting {
+            // The play button still shows Play while a start is loading.
+            // A second tap must not cancel that start. Pause is a separate command.
+            return
         } else if status.title.isEmpty {
             if !tracks.isEmpty { play(0) }
         } else {
@@ -220,6 +224,7 @@ final class PlayerModel: ObservableObject {
     private func skipTrack(_ change: @escaping () -> String) {
         let action = gate.userSkippedTrack()
         guard action != .ignore else { return }
+        busy = true
         if action == .play {
             _ = reopenOutput()
         }
@@ -233,6 +238,7 @@ final class PlayerModel: ObservableObject {
             let statusJSON = Engine.status()
             let decoderPlaying = chifi_is_playing()
             Task { @MainActor in
+                self.busy = false
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
                 if action == .play, self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning {
                     self.gate.markPlaying()
@@ -414,14 +420,21 @@ final class PlayerModel: ObservableObject {
                         self.reloadLyrics()
                     }
                     self.syncRoute()
+                    var rateChanged = false
                     if !self.busy, decoded.pcmRate > 0, decoded.pcmRate != self.intendedPcmRate {
                         self.intendedPcmRate = decoded.pcmRate
+                        rateChanged = true
                     }
-                    if self.gate.wantsPlayback {
-                        if self.gate.phase != .playing || !self.audio.isRunning {
+                    if rateChanged {
+                        self.reopenOutput()
+                    }
+                    // A load or skip owns the decoder until the new track is
+                    // open. Recovery must not resume the track that is still loaded.
+                    if self.gate.wantsPlayback, !self.busy {
+                        if rateChanged || self.gate.phase != .playing || !self.audio.isRunning {
                             self.finishPendingPlayback()
                         }
-                    } else {
+                    } else if !self.gate.wantsPlayback {
                         self.reopenOutput()
                     }
                     self.updateNowPlaying()
