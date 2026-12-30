@@ -117,10 +117,12 @@ pub fn mac_direct_ok(exclusive: bool, is_dsd: bool, native_hz: u32, opened_hz: u
 /// Whether PCM direct output may bypass DSP for the track now playing.
 ///
 /// `requested` is the user's direct-out setting. A 1-bit session (`dsd_direct`)
-/// is not this PCM path. When `require_native_rate` is true, the stream must
-/// have opened at the file's own rate; a cap or a device fallback resamples.
-/// Windows exclusive keeps the previous rule and passes `require_native_rate`
-/// as false.
+/// is not this PCM path. `decoded_hz` is the rate the buffered samples were
+/// decoded for; it must match the rate now open, or a failed redecode could
+/// bypass DSP on audio meant for another rate. When `require_native_rate` is
+/// true, the stream must also have opened at the file's own rate; a cap or a
+/// device fallback resamples. Windows exclusive keeps the previous rule and
+/// passes `require_native_rate` as false.
 pub fn direct_output_applied(
     requested: bool,
     exclusive: bool,
@@ -128,9 +130,13 @@ pub fn direct_output_applied(
     is_dsd: bool,
     native_hz: u32,
     opened_hz: u32,
+    decoded_hz: u32,
     require_native_rate: bool,
 ) -> bool {
     if !requested || !exclusive || dsd_direct || is_dsd {
+        return false;
+    }
+    if decoded_hz == 0 || opened_hz == 0 || decoded_hz != opened_hz {
         return false;
     }
     if require_native_rate {
@@ -234,35 +240,47 @@ mod tests {
     fn direct_follows_the_track_and_the_opened_rate() {
         // Exclusive PCM at the file rate may bypass DSP.
         assert!(direct_output_applied(
-            true, true, false, false, 96_000, 96_000, true
+            true, true, false, false, 96_000, 96_000, 96_000, true
         ));
         // A retarget that caps or falls back leaves the file resampled.
         assert!(!direct_output_applied(
-            true, true, false, false, 96_000, 48_000, true
+            true, true, false, false, 96_000, 48_000, 48_000, true
         ));
         assert!(!direct_output_applied(
-            true, true, false, false, 192_000, 96_000, true
+            true, true, false, false, 192_000, 96_000, 96_000, true
         ));
         // Primed reuse of a same-request open must drop direct for DSD
         // converted to PCM, even when the previous track was bit-perfect.
         assert!(!direct_output_applied(
-            true, true, false, true, 88_200, 88_200, true
+            true, true, false, true, 88_200, 88_200, 88_200, true
         ));
         assert!(!direct_output_applied(
-            true, true, true, false, 96_000, 96_000, true
+            true, true, true, false, 96_000, 96_000, 96_000, true
         ));
         assert!(!direct_output_applied(
-            false, true, false, false, 96_000, 96_000, true
+            false, true, false, false, 96_000, 96_000, 96_000, true
         ));
         assert!(!direct_output_applied(
-            true, false, false, false, 96_000, 96_000, true
+            true, false, false, false, 96_000, 96_000, 96_000, true
         ));
-        // Windows exclusive still applies without re-checking the opened rate.
+        // A failed redecode leaves samples from the previous rate. Direct stays
+        // off even when the newly opened rate matches the file.
+        assert!(!direct_output_applied(
+            true, true, false, false, 96_000, 96_000, 48_000, true
+        ));
+        assert!(!direct_output_applied(
+            true, true, false, false, 96_000, 96_000, 0, true
+        ));
+        // Windows exclusive still applies without re-checking the file rate,
+        // but the buffered samples must still match the open rate.
         assert!(direct_output_applied(
-            true, true, false, false, 96_000, 48_000, false
+            true, true, false, false, 96_000, 48_000, 48_000, false
         ));
         assert!(!direct_output_applied(
-            true, true, false, true, 88_200, 88_200, false
+            true, true, false, false, 96_000, 48_000, 96_000, false
+        ));
+        assert!(!direct_output_applied(
+            true, true, false, true, 88_200, 88_200, 88_200, false
         ));
     }
 }

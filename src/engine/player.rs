@@ -275,6 +275,51 @@ fn mac_requested_rate(follow: bool, max_hz: u32, native: u32) -> u32 {
     native.min(super::mac_rate::clamp_max_rate(max_hz))
 }
 
+fn direct_decision(
+    path: Option<&std::path::Path>,
+    direct_out: bool,
+    exclusive: bool,
+    dsd_direct: bool,
+    decoded_sr: u32,
+    opened_sr: u32,
+) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let is_dsd = super::dsd::is_dsd_file(path) || super::dsd::parse_sacd_path(path).is_some();
+    let native = if cfg!(target_os = "macos") {
+        mac_native_rate(Some(path), is_dsd)
+    } else if is_dsd {
+        0
+    } else {
+        file_pcm_rate(path)
+    };
+    super::mac_rate::direct_output_applied(
+        direct_out,
+        exclusive,
+        dsd_direct,
+        is_dsd,
+        native,
+        opened_sr,
+        decoded_sr,
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn store_direct(
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    path: Option<&std::path::Path>,
+    direct_out: bool,
+    exclusive: bool,
+    dsd_direct: bool,
+    decoded_sr: u32,
+    opened_sr: u32,
+) {
+    buffer.lock().direct = direct_decision(
+        path, direct_out, exclusive, dsd_direct, decoded_sr, opened_sr,
+    );
+}
+
 fn reopen_shared(
     worker: &OutputWorker,
     buffer: &Arc<Mutex<SharedBuffer>>,
@@ -545,6 +590,9 @@ fn retarget_output(
     follow_source_rate: bool,
     max_output_rate: u32,
     mac_open_request: &mut u32,
+    direct_out: bool,
+    dsd_direct: bool,
+    decoded_sr: &mut u32,
 ) {
     let old_sr = *pcm_sr;
     let (pos, was_playing) = {
@@ -585,6 +633,7 @@ fn retarget_output(
         Ok(reason) => reason,
         Err(()) => {
             *shared_needs_reopen = true;
+            buffer.lock().direct = false;
             return;
         }
     };
@@ -600,6 +649,16 @@ fn retarget_output(
             match decoder::decode_file(&path, *pcm_sr) {
                 Ok(decoded) => {
                     *duration = decoded.duration_secs;
+                    *decoded_sr = *pcm_sr;
+                    store_direct(
+                        buffer,
+                        Some(path.as_path()),
+                        direct_out,
+                        *pcm_exclusive,
+                        dsd_direct,
+                        *decoded_sr,
+                        *pcm_sr,
+                    );
                     let frame = (pos.max(0.0) * *pcm_sr as f64) as usize;
                     let dev = snap.lock().device_name.clone();
                     {
@@ -641,14 +700,30 @@ fn retarget_output(
                 }
                 Err(e) => {
                     elog(&format!("redecode after device switch: {e:#}"));
+                    // Old samples stay in the buffer. They were not decoded
+                    // for the rate now open, so direct must stay off.
+                    buffer.lock().direct = false;
                     let mut s = snap.lock();
                     s.error = Some(format!("{e:#}"));
                     s.status = "decode error".into();
                 }
             }
+        } else {
+            buffer.lock().direct = false;
         }
-    } else if was_playing {
-        buffer.lock().playing = true;
+    } else {
+        store_direct(
+            buffer,
+            current_path.as_deref(),
+            direct_out,
+            *pcm_exclusive,
+            dsd_direct,
+            *decoded_sr,
+            *pcm_sr,
+        );
+        if was_playing {
+            buffer.lock().playing = true;
+        }
     }
     *target_sr = *pcm_sr;
 }
@@ -690,6 +765,9 @@ struct EngineLoop {
     /// Rate last asked of the Mac device. Compared with the next request so a
     /// fallback open is reused instead of reopened for every track.
     mac_open_request: u32,
+    /// Rate the samples now in the buffer were decoded for. Direct stays off
+    /// when this does not match the rate the stream actually opened.
+    decoded_sr: u32,
     direct_out: bool,
     pcm_exclusive: bool,
     last_default_name: Option<String>,
@@ -740,31 +818,15 @@ impl EngineLoop {
     }
 
     fn refresh_direct_for(&self, path: Option<&std::path::Path>) {
-        let applied = self.direct_allowed_for(path);
-        self.buffer.lock().direct = applied;
-    }
-
-    fn direct_allowed_for(&self, path: Option<&std::path::Path>) -> bool {
-        let Some(path) = path else {
-            return false;
-        };
-        let is_dsd = super::dsd::is_dsd_file(path) || super::dsd::parse_sacd_path(path).is_some();
-        let native = if cfg!(target_os = "macos") {
-            mac_native_rate(Some(path), is_dsd)
-        } else if is_dsd {
-            0
-        } else {
-            file_pcm_rate(path)
-        };
-        super::mac_rate::direct_output_applied(
+        store_direct(
+            &self.buffer,
+            path,
             self.direct_out,
             self.pcm_exclusive,
             self.dsd_direct,
-            is_dsd,
-            native,
+            self.decoded_sr,
             self.pcm_sr,
-            cfg!(target_os = "macos"),
-        )
+        );
     }
 
     fn new(snap: Arc<Mutex<PlayerSnapshot>>) -> Self {
@@ -789,6 +851,7 @@ impl EngineLoop {
         let follow_source_rate = true;
         let max_output_rate = super::mac_rate::MAC_DAC_MAX_HZ;
         let mac_open_request = 0;
+        let decoded_sr = 0;
         let direct_out = false;
         let pcm_exclusive = false;
         let last_default_name: Option<String> = None;
@@ -845,6 +908,7 @@ impl EngineLoop {
             follow_source_rate,
             max_output_rate,
             mac_open_request,
+            decoded_sr,
             direct_out,
             pcm_exclusive,
             last_default_name,
@@ -1115,8 +1179,10 @@ impl EngineLoop {
                         self.follow_source_rate,
                         self.max_output_rate,
                         &mut self.mac_open_request,
+                        self.direct_out,
+                        self.dsd_direct,
+                        &mut self.decoded_sr,
                     );
-                    self.refresh_direct();
                 }
                 EngineCommand::SetPreferExclusive(on) => {
                     self.prefer_exclusive = on;
@@ -1158,8 +1224,10 @@ impl EngineLoop {
                         self.follow_source_rate,
                         self.max_output_rate,
                         &mut self.mac_open_request,
+                        self.direct_out,
+                        self.dsd_direct,
+                        &mut self.decoded_sr,
                     );
-                    self.refresh_direct();
                 }
                 EngineCommand::SetFollowSourceRate(on) => {
                     self.follow_source_rate = on;
@@ -1194,8 +1262,10 @@ impl EngineLoop {
                         self.follow_source_rate,
                         self.max_output_rate,
                         &mut self.mac_open_request,
+                        self.direct_out,
+                        self.dsd_direct,
+                        &mut self.decoded_sr,
                     );
-                    self.refresh_direct();
                 }
                 EngineCommand::SetMaxOutputRate(hz) => {
                     self.max_output_rate = super::mac_rate::clamp_max_rate(hz);
@@ -1230,8 +1300,10 @@ impl EngineLoop {
                         self.follow_source_rate,
                         self.max_output_rate,
                         &mut self.mac_open_request,
+                        self.direct_out,
+                        self.dsd_direct,
+                        &mut self.decoded_sr,
                     );
-                    self.refresh_direct();
                 }
                 EngineCommand::SetDirect(on) => {
                     self.direct_out = on;
@@ -1573,8 +1645,10 @@ impl EngineLoop {
                 self.follow_source_rate,
                 self.max_output_rate,
                 &mut self.mac_open_request,
+                self.direct_out,
+                self.dsd_direct,
+                &mut self.decoded_sr,
             );
-            self.refresh_direct();
             return;
         }
         let open_name = {
@@ -1634,8 +1708,10 @@ impl EngineLoop {
                 self.follow_source_rate,
                 self.max_output_rate,
                 &mut self.mac_open_request,
+                self.direct_out,
+                self.dsd_direct,
+                &mut self.decoded_sr,
             );
-            self.refresh_direct();
             self.lost_while_playing = false;
         }
     }
@@ -1725,34 +1801,44 @@ impl EngineLoop {
                     self.stall_cursor = usize::MAX;
                     if self.pcm_sr != old_sr {
                         if let Some(path) = self.current_path.clone() {
-                            if let Ok(decoded) = decoder::decode_file(&path, self.pcm_sr) {
-                                self.duration = decoded.duration_secs;
-                                let frame = (pos.max(0.0) * self.pcm_sr as f64) as usize;
-                                {
-                                    let mut b = self.buffer.lock();
-                                    b.samples = decoded.samples;
-                                    b.base_frames = 0;
-                                    b.input_done = true;
-                                    self.current_decode = None;
-                                    let max_c = b.samples.len().saturating_sub(2);
-                                    b.cursor = (frame * 2).min(max_c);
-                                    b.finished = false;
-                                    b.playing = false;
-                                    b.rate_frac = 0.0;
-                                    b.reset_fx();
+                            match decoder::decode_file(&path, self.pcm_sr) {
+                                Ok(decoded) => {
+                                    self.duration = decoded.duration_secs;
+                                    self.decoded_sr = self.pcm_sr;
+                                    self.refresh_direct();
+                                    let frame = (pos.max(0.0) * self.pcm_sr as f64) as usize;
+                                    {
+                                        let mut b = self.buffer.lock();
+                                        b.samples = decoded.samples;
+                                        b.base_frames = 0;
+                                        b.input_done = true;
+                                        self.current_decode = None;
+                                        let max_c = b.samples.len().saturating_sub(2);
+                                        b.cursor = (frame * 2).min(max_c);
+                                        b.finished = false;
+                                        b.playing = false;
+                                        b.rate_frac = 0.0;
+                                        b.reset_fx();
+                                    }
+                                    let mut s = self.snap.lock();
+                                    s.duration_secs = self.duration;
+                                    s.sample_rate = self.pcm_sr;
+                                    s.position_secs = pos;
                                 }
-                                let mut s = self.snap.lock();
-                                s.duration_secs = self.duration;
-                                s.sample_rate = self.pcm_sr;
-                                s.position_secs = pos;
+                                Err(e) => {
+                                    elog(&format!("resume redecode: {e:#}"));
+                                    self.buffer.lock().direct = false;
+                                }
                             }
                         }
                     }
                     self.target_sr = self.pcm_sr;
-                    self.refresh_direct();
                     elog("resume: output reopened");
                 }
             }
+            // Decide direct before playback resumes. A failed redecode leaves
+            // samples from the previous rate, so the bypass stays off.
+            self.refresh_direct();
             let need_restart = {
                 let b = self.buffer.lock();
                 !b.samples.is_empty()
@@ -1905,6 +1991,7 @@ impl EngineLoop {
                             b.playing = false;
                             b.reset_fx();
                             self.current_decode = Some(st);
+                            self.decoded_sr = self.target_sr;
                             self.page_shown = None;
                             self.seek_need = None;
                             reopened = true;
@@ -2025,8 +2112,10 @@ impl EngineLoop {
             self.current_path = Some(path.clone());
             self.target_sr = self.pcm_sr;
             self.dsd_direct = false;
+            self.decoded_sr = ready.sample_rate;
             self.current_decode = ready.stream;
             self.auto_start = true;
+            self.refresh_direct();
             {
                 let mut b = self.buffer.lock();
                 b.samples = ready.samples;
@@ -2061,7 +2150,6 @@ impl EngineLoop {
                 s.live_wave.clear();
                 s.live_window_secs = 0.0;
             }
-            self.refresh_direct();
             return;
         }
 
@@ -2126,12 +2214,6 @@ impl EngineLoop {
                 }
             }
             self.target_sr = self.pcm_sr;
-            // Direct output only when this stream is exclusive at
-            // the file's own rate; DSD conversion goes through DSP.
-            self.refresh_direct_for(Some(path.as_path()));
-            if self.direct_out && !self.buffer.lock().direct {
-                elog("direct requested but not applied (needs exclusive PCM)");
-            }
         }
         let needs_transcode = !is_dsd && crate::transcode::needs_ffmpeg(&path);
         if needs_transcode {
@@ -2180,7 +2262,6 @@ impl EngineLoop {
                 Err(()) => return,
             }
             self.target_sr = self.pcm_sr;
-            self.refresh_direct_for(Some(path.as_path()));
         }
 
         if is_dsd {
@@ -2215,7 +2296,12 @@ impl EngineLoop {
                     self.current_path = Some(path.clone());
                     self.target_sr = self.pcm_sr;
                     self.dsd_direct = false;
+                    self.decoded_sr = self.pcm_sr;
                     self.auto_start = true;
+                    self.refresh_direct();
+                    if self.direct_out && !self.buffer.lock().direct {
+                        elog("direct requested but not applied (needs exclusive PCM)");
+                    }
                     {
                         let mut b = self.buffer.lock();
                         b.samples = decoded.samples;
@@ -2254,8 +2340,13 @@ impl EngineLoop {
                     self.current_path = Some(path.clone());
                     self.target_sr = self.pcm_sr;
                     self.dsd_direct = false;
+                    self.decoded_sr = self.pcm_sr;
                     self.current_decode = Some(stream);
                     self.auto_start = true;
+                    self.refresh_direct();
+                    if self.direct_out && !self.buffer.lock().direct {
+                        elog("direct requested but not applied (needs exclusive PCM)");
+                    }
                     {
                         let mut b = self.buffer.lock();
                         b.samples.clear();
@@ -2819,9 +2910,14 @@ impl EngineLoop {
                             }
                         }
                         let path = ready.path.clone();
+                        self.current_path = Some(path.clone());
+                        self.target_sr = self.pcm_sr;
+                        self.dsd_direct = false;
                         if ready.sample_rate == self.pcm_sr {
                             self.duration = ready.duration_secs.max(0.001);
                             self.current_decode = ready.stream;
+                            self.decoded_sr = ready.sample_rate;
+                            self.refresh_direct();
                             {
                                 let mut b = self.buffer.lock();
                                 b.samples = ready.samples;
@@ -2838,6 +2934,8 @@ impl EngineLoop {
                                 Ok(stream) => {
                                     self.duration = stream.duration_secs().max(0.001);
                                     self.current_decode = Some(stream);
+                                    self.decoded_sr = self.pcm_sr;
+                                    self.refresh_direct();
                                     let mut b = self.buffer.lock();
                                     b.samples.clear();
                                     b.base_frames = 0;
@@ -2849,6 +2947,7 @@ impl EngineLoop {
                                 }
                                 Err(e) => {
                                     elog(&format!("gapless redecode: {e:#}"));
+                                    self.buffer.lock().direct = false;
                                     return false;
                                 }
                             }
@@ -2867,10 +2966,6 @@ impl EngineLoop {
                                 }
                             }
                         }
-                        self.current_path = Some(path.clone());
-                        self.target_sr = self.pcm_sr;
-                        self.dsd_direct = false;
-                        self.refresh_direct();
                         self.auto_start = true;
                         self.page_shown = None;
                         self.page_complete = false;
