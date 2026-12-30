@@ -147,10 +147,8 @@ struct NowPlayingView: View {
                         Text(model.status.lyric.isEmpty ? "没有歌词" : model.status.lyric)
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(model.lyrics) { line in
-                        Text(line.text)
-                            .foregroundStyle(line.text == model.status.lyric ? Color.primary : Color.secondary)
-                            .fontWeight(line.text == model.status.lyric ? .semibold : .regular)
+                    ForEach(Array(model.lyrics.enumerated()), id: \.element.id) { index, line in
+                        lyricLine(line, active: index == activeLyricIndex)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -161,6 +159,62 @@ struct NowPlayingView: View {
         }
         .padding()
         .navigationTitle("正在播放")
+    }
+
+    private var playbackPosition: Double {
+        dragging ? scrub : model.status.positionSecs
+    }
+
+    private var activeLyricIndex: Int? {
+        var best: Int?
+        for (index, line) in model.lyrics.enumerated() where line.time <= playbackPosition + 0.05 {
+            best = index
+        }
+        return best
+    }
+
+    @ViewBuilder
+    private func lyricLine(_ line: LyricLine, active: Bool) -> some View {
+        if active && !line.words.isEmpty {
+            Text(highlightedWords(line))
+        } else {
+            Text(line.text)
+                .foregroundStyle(active ? Color.primary : Color.secondary)
+                .fontWeight(active ? .semibold : .regular)
+        }
+    }
+
+    private func highlightedWords(_ line: LyricLine) -> AttributedString {
+        var output = AttributedString()
+        let current = activeWordIndex(line)
+        for (index, word) in line.words.enumerated() {
+            var piece = AttributedString(word.text)
+            if current == index {
+                piece.foregroundColor = Color.accentColor
+                piece.font = .body.weight(.bold)
+            } else if word.time <= playbackPosition + 0.02 {
+                piece.foregroundColor = Color.primary
+                piece.font = .body.weight(.semibold)
+            } else {
+                piece.foregroundColor = Color.secondary
+                piece.font = .body
+            }
+            output += piece
+        }
+        return output
+    }
+
+    private func activeWordIndex(_ line: LyricLine) -> Int? {
+        guard !line.words.isEmpty else { return nil }
+        var best = 0
+        for (index, word) in line.words.enumerated() {
+            if word.time <= playbackPosition + 0.02 {
+                best = index
+            } else {
+                break
+            }
+        }
+        return best
     }
 
     private func clock(_ secs: Double) -> String {

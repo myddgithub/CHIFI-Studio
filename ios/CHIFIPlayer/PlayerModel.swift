@@ -78,11 +78,14 @@ final class PlayerModel: ObservableObject {
             chifi_set_volume(0.85)
             chifi_set_follow_source_rate(true)
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refresh()
             }
         }
+        #if DEBUG
+        loadDemoLyricsIfRequested()
+        #endif
     }
 
     deinit {
@@ -466,6 +469,11 @@ final class PlayerModel: ObservableObject {
     }
 
     private func refresh() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-demoLyrics") {
+            return
+        }
+        #endif
         guard !refreshing else { return }
         refreshing = true
         engineQueue.async {
@@ -507,6 +515,11 @@ final class PlayerModel: ObservableObject {
     }
 
     private func reloadLyrics() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-demoLyrics") {
+            return
+        }
+        #endif
         engineQueue.async {
             let json = Engine.lyrics()
             Task { @MainActor in
@@ -514,6 +527,26 @@ final class PlayerModel: ObservableObject {
             }
         }
     }
+
+    #if DEBUG
+    private func loadDemoLyricsIfRequested() {
+        guard ProcessInfo.processInfo.arguments.contains("-demoLyrics") else { return }
+        let sample = """
+        [ti:Demo]
+        [00:00.00]<00:00.00>你<00:00.40>好<00:00.80>世<00:01.20>界
+        [00:02.00]Hello[00:02.50]karaoke[00:03.10]line
+        [00:04.00]普通行歌词，没有词时间戳
+        """
+        lyrics = Engine.decodeList(Engine.parseLrc(sample)) ?? []
+        status.title = "歌词示例"
+        status.lyric = lyrics.first?.text ?? ""
+        status.playing = true
+        status.durationSecs = 8
+        status.positionSecs = 0.9
+        status.sourceRate = 96_000
+        status.outputRate = 48_000
+    }
+    #endif
 
     private func configureSession() {
         let session = AVAudioSession.sharedInstance()

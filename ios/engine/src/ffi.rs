@@ -173,6 +173,12 @@ pub extern "C" fn chifi_lyrics() -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn chifi_parse_lrc(text: *const c_char) -> *mut c_char {
+    let parsed = crate::lyrics::parse_lrc(&cstr(text));
+    out_string(serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".into()))
+}
+
+#[no_mangle]
 pub extern "C" fn chifi_set_volume(volume: f32) {
     let _ = with_player(|player| player.set_volume(volume));
 }

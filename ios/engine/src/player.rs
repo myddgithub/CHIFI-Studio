@@ -539,6 +539,9 @@ impl Player {
                 if let Some(start) = track.cue_start {
                     for line in &mut lines {
                         line.time -= start;
+                        for word in &mut line.words {
+                            word.time -= start;
+                        }
                     }
                     lines.retain(|line| line.time >= -0.05);
                 }

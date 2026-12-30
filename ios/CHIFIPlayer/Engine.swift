@@ -114,10 +114,33 @@ struct PlayerStatus: Codable {
     )
 }
 
+struct LyricWord: Codable, Hashable {
+    var time: Double
+    var text: String
+}
+
 struct LyricLine: Codable, Identifiable {
     var time: Double
     var text: String
+    var words: [LyricWord]
     var id: String { "\(time)-\(text)" }
+
+    enum CodingKeys: String, CodingKey {
+        case time, text, words
+    }
+
+    init(time: Double, text: String, words: [LyricWord] = []) {
+        self.time = time
+        self.text = text
+        self.words = words
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        time = try container.decode(Double.self, forKey: .time)
+        text = try container.decode(String.self, forKey: .text)
+        words = try container.decodeIfPresent([LyricWord].self, forKey: .words) ?? []
+    }
 }
 
 struct PrepareInfo: Codable {
@@ -170,6 +193,10 @@ enum Engine {
     static func seek(_ secs: Double) -> String { take(chifi_seek(secs)) }
     static func status() -> String { take(chifi_status()) }
     static func lyrics() -> String { take(chifi_lyrics()) }
+
+    static func parseLrc(_ text: String) -> String {
+        text.withCString { take(chifi_parse_lrc($0)) }
+    }
 
     static func decodeList<T: Decodable>(_ json: String) -> T? {
         guard let data = json.data(using: .utf8) else { return nil }
