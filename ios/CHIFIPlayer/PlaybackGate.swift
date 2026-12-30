@@ -54,7 +54,8 @@ enum SkipAction: Equatable {
 }
 
 /// One source of truth for whether output may reopen and whether the decoder
-/// may resume. Pause holds always win over an in-flight play.
+/// may resume. Pause holds always win over an in-flight play. The gate is
+/// marked playing only after output has opened and the decoder has resumed.
 struct PlaybackGate: Equatable {
     private(set) var phase: PlaybackPhase = .idle
     private(set) var retries = 0
@@ -66,13 +67,18 @@ struct PlaybackGate: Equatable {
         return false
     }
 
-    var keepsDecoderPaused: Bool {
+    /// True while the gate still intends to play once output is open.
+    var wantsPlayback: Bool {
         switch phase {
-        case .pausedByUser, .pausedByRoute, .pausedAfterInterruption, .interrupted:
+        case .starting, .playing:
             return true
-        case .idle, .starting, .playing:
+        case .idle, .pausedByUser, .pausedByRoute, .pausedAfterInterruption, .interrupted:
             return false
         }
+    }
+
+    var keepsDecoderPaused: Bool {
+        !wantsPlayback && phase != .idle
     }
 
     /// Reopen is refused while interrupted, after an unplug, or after an
@@ -109,9 +115,17 @@ struct PlaybackGate: Equatable {
         retries = 0
     }
 
+    /// A pause command keeps an unplug hold. During an interruption it
+    /// cancels the pending resume.
     mutating func userPaused() {
-        if case .interrupted = phase { return }
-        phase = .pausedByUser
+        switch phase {
+        case .interrupted:
+            phase = .interrupted(resumeIfAllowed: false, prior: .pausedByUser)
+        case .pausedByRoute:
+            break
+        case .idle, .starting, .playing, .pausedByUser, .pausedAfterInterruption:
+            phase = .pausedByUser
+        }
     }
 
     /// User asked to play. Returns false while an interruption is active.
@@ -122,35 +136,60 @@ struct PlaybackGate: Equatable {
         return true
     }
 
-    mutating func playSucceeded() {
+    /// Call only after output has opened and the decoder has resumed.
+    mutating func markPlaying() {
         if phase == .starting {
             phase = .playing
         }
     }
 
+    mutating func playSucceeded() {
+        markPlaying()
+    }
+
+    /// A failed start stays recoverable only while the gate still wants
+    /// playback. Holds are left unchanged.
     mutating func playFailed() {
         if phase == .starting {
             phase = .idle
         }
     }
 
-    mutating func interruptionBegan(decoderPlaying: Bool) {
+    /// Interruption resume follows the gate, not a transient decoder flag.
+    /// Starting or playing means a resume is allowed if the system asks.
+    mutating func interruptionBegan() {
         let prior = InterruptedPrior.from(phase)
-        phase = .interrupted(resumeIfAllowed: decoderPlaying, prior: prior)
+        let resumeIfAllowed: Bool
+        switch phase {
+        case .starting, .playing:
+            resumeIfAllowed = true
+        case .interrupted(let allowed, _):
+            resumeIfAllowed = allowed
+        case .idle, .pausedByUser, .pausedByRoute, .pausedAfterInterruption:
+            resumeIfAllowed = false
+        }
+        phase = .interrupted(resumeIfAllowed: resumeIfAllowed, prior: prior)
         retries = 0
     }
 
-    /// Returns true when output should reopen and only then resume the decoder.
+    /// Returns true when recovery should reopen output and then resume.
+    /// The gate stays `.starting` until that resume actually finishes.
     mutating func interruptionEnded(shouldResume: Bool) -> Bool {
         guard case .interrupted(let resumeIfAllowed, let prior) = phase else {
             return false
         }
         if shouldResume && resumeIfAllowed {
-            phase = .playing
+            phase = .starting
             retries = 0
             return true
         }
-        phase = resumeIfAllowed ? .pausedAfterInterruption : prior.phase
+        if resumeIfAllowed {
+            phase = .pausedAfterInterruption
+        } else {
+            phase = prior.phase == .starting || prior.phase == .playing
+                ? .pausedAfterInterruption
+                : prior.phase
+        }
         return false
     }
 
@@ -167,7 +206,8 @@ struct PlaybackGate: Equatable {
     }
 
     /// Skip is a play request, except after an unplug, where playback stays
-    /// paused so audio does not jump to the speaker.
+    /// paused so audio does not jump to the speaker. The gate stays
+    /// `.starting` until output opens and the decoder is running.
     mutating func userSkippedTrack() -> SkipAction {
         switch phase {
         case .interrupted:
@@ -175,7 +215,7 @@ struct PlaybackGate: Equatable {
         case .pausedByRoute:
             return .stayPaused
         case .pausedByUser, .pausedAfterInterruption, .idle, .starting, .playing:
-            phase = .playing
+            phase = .starting
             retries = 0
             return .play
         }
@@ -187,12 +227,6 @@ struct PlaybackGate: Equatable {
 
     /// The decoder may resume only after the engine actually opened.
     func allowsDecoderResume(outputOpened: Bool) -> Bool {
-        guard outputOpened else { return false }
-        switch phase {
-        case .starting, .playing:
-            return true
-        case .idle, .pausedByUser, .pausedByRoute, .pausedAfterInterruption, .interrupted:
-            return false
-        }
+        outputOpened && wantsPlayback
     }
 }

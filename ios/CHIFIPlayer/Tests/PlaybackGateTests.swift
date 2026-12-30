@@ -20,7 +20,7 @@ final class PlaybackGateTests: XCTestCase {
     func testUnplugIsDetectedBeforeReopen() {
         var gate = PlaybackGate()
         XCTAssertTrue(gate.userStartedPlay())
-        gate.playSucceeded()
+        gate.markPlaying()
         XCTAssertFalse(gate.noteRoute(.external))
         XCTAssertTrue(gate.noteRoute(.builtIn))
         XCTAssertEqual(gate.phase, .pausedByRoute)
@@ -30,7 +30,7 @@ final class PlaybackGateTests: XCTestCase {
     func testUnrelatedRouteDoesNotClearUnplugPause() {
         var gate = PlaybackGate()
         XCTAssertTrue(gate.userStartedPlay())
-        gate.playSucceeded()
+        gate.markPlaying()
         XCTAssertFalse(gate.noteRoute(.external))
         XCTAssertTrue(gate.noteRoute(.builtIn))
         XCTAssertEqual(gate.phase, .pausedByRoute)
@@ -60,31 +60,104 @@ final class PlaybackGateTests: XCTestCase {
         XCTAssertTrue(gate.allowsDecoderResume(outputOpened: true))
         gate.noteReopenFailure()
         XCTAssertFalse(gate.allowsDecoderResume(outputOpened: false))
+        XCTAssertEqual(gate.phase, .starting)
+        XCTAssertTrue(gate.wantsPlayback)
     }
 
-    func testInterruptionUsesDecoderPlayingFlag() {
+    func testInterruptionResumeUsesGateState() {
         var gate = PlaybackGate()
         gate.userStartedPlay()
-        gate.playSucceeded()
-        gate.interruptionBegan(decoderPlaying: true)
+        gate.markPlaying()
+        gate.interruptionBegan()
         XCTAssertFalse(gate.allowsReopen(engineRunning: false))
         XCTAssertTrue(gate.interruptionEnded(shouldResume: true))
+        XCTAssertEqual(gate.phase, .starting)
+        XCTAssertTrue(gate.allowsDecoderResume(outputOpened: true))
+        gate.markPlaying()
         XCTAssertEqual(gate.phase, .playing)
 
-        gate.interruptionBegan(decoderPlaying: true)
+        gate.interruptionBegan()
         XCTAssertFalse(gate.interruptionEnded(shouldResume: false))
         XCTAssertEqual(gate.phase, .pausedAfterInterruption)
         XCTAssertFalse(gate.allowsReopen(engineRunning: false))
 
         var idle = PlaybackGate()
-        idle.interruptionBegan(decoderPlaying: false)
+        idle.interruptionBegan()
         XCTAssertFalse(idle.interruptionEnded(shouldResume: true))
         XCTAssertEqual(idle.phase, .idle)
     }
 
+    func testInterruptedStartResumesFromGateNotDecoderFlag() {
+        var gate = PlaybackGate()
+        XCTAssertTrue(gate.userStartedPlay())
+        XCTAssertEqual(gate.phase, .starting)
+        gate.interruptionBegan()
+        XCTAssertTrue(gate.interruptionEnded(shouldResume: true))
+        XCTAssertEqual(gate.phase, .starting)
+        XCTAssertTrue(gate.wantsPlayback)
+
+        var paused = PlaybackGate()
+        paused.userPaused()
+        paused.interruptionBegan()
+        XCTAssertFalse(paused.interruptionEnded(shouldResume: true))
+        XCTAssertEqual(paused.phase, .pausedByUser)
+        XCTAssertFalse(paused.wantsPlayback)
+    }
+
+    func testFailedInterruptionResumeStaysRecoverable() {
+        var gate = PlaybackGate()
+        gate.userStartedPlay()
+        gate.markPlaying()
+        gate.interruptionBegan()
+        XCTAssertTrue(gate.interruptionEnded(shouldResume: true))
+        XCTAssertEqual(gate.phase, .starting)
+        gate.noteReopenFailure()
+        XCTAssertEqual(gate.phase, .starting)
+        XCTAssertTrue(gate.allowsReopen(engineRunning: false))
+        XCTAssertTrue(gate.allowsDecoderResume(outputOpened: true))
+        gate.markPlaying()
+        XCTAssertEqual(gate.phase, .playing)
+    }
+
+    func testUserPauseDuringInterruptionCancelsResume() {
+        var gate = PlaybackGate()
+        gate.userStartedPlay()
+        gate.markPlaying()
+        gate.interruptionBegan()
+        gate.userPaused()
+        XCTAssertFalse(gate.interruptionEnded(shouldResume: true))
+        XCTAssertEqual(gate.phase, .pausedByUser)
+        XCTAssertFalse(gate.allowsReopen(engineRunning: false))
+        XCTAssertFalse(gate.wantsPlayback)
+    }
+
+    func testPauseCommandKeepsUnplugHold() {
+        var gate = PlaybackGate()
+        gate.enterRoutePause()
+        gate.userPaused()
+        XCTAssertEqual(gate.phase, .pausedByRoute)
+        XCTAssertEqual(gate.userSkippedTrack(), .stayPaused)
+        XCTAssertEqual(gate.phase, .pausedByRoute)
+        XCTAssertFalse(gate.allowsReopen(engineRunning: false))
+    }
+
+    func testSkipWithoutOutputStaysRecoverable() {
+        var gate = PlaybackGate()
+        gate.userPaused()
+        XCTAssertEqual(gate.userSkippedTrack(), .play)
+        XCTAssertEqual(gate.phase, .starting)
+        XCTAssertTrue(gate.allowsReopen(engineRunning: false))
+        gate.noteReopenFailure()
+        XCTAssertEqual(gate.phase, .starting)
+        XCTAssertTrue(gate.wantsPlayback)
+        XCTAssertTrue(gate.allowsDecoderResume(outputOpened: true))
+        gate.markPlaying()
+        XCTAssertEqual(gate.phase, .playing)
+    }
+
     func testPlayDuringInterruptionIsRejected() {
         var gate = PlaybackGate()
-        gate.interruptionBegan(decoderPlaying: false)
+        gate.interruptionBegan()
         XCTAssertFalse(gate.userStartedPlay())
         XCTAssertTrue(gate.isInterrupted)
     }
@@ -101,19 +174,30 @@ final class PlaybackGateTests: XCTestCase {
         var gate = PlaybackGate()
         gate.userPaused()
         XCTAssertEqual(gate.userSkippedTrack(), .play)
-        XCTAssertEqual(gate.phase, .playing)
+        XCTAssertEqual(gate.phase, .starting)
         XCTAssertTrue(gate.allowsReopen(engineRunning: false))
+        gate.markPlaying()
+        XCTAssertEqual(gate.phase, .playing)
     }
 
     func testRetriesAreBounded() {
         var gate = PlaybackGate()
         gate.userStartedPlay()
-        gate.playSucceeded()
+        gate.markPlaying()
         for _ in 0..<PlaybackGate.maxRetries {
             XCTAssertTrue(gate.allowsReopen(engineRunning: false))
             gate.noteReopenFailure()
         }
         XCTAssertFalse(gate.allowsReopen(engineRunning: false))
         XCTAssertTrue(gate.allowsReopen(engineRunning: true))
+    }
+
+    func testGateIsPlayingOnlyAfterResume() {
+        var gate = PlaybackGate()
+        XCTAssertTrue(gate.userStartedPlay())
+        XCTAssertEqual(gate.phase, .starting)
+        XCTAssertFalse(gate.phase == .playing)
+        gate.markPlaying()
+        XCTAssertEqual(gate.phase, .playing)
     }
 }

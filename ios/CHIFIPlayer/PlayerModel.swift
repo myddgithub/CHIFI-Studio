@@ -42,6 +42,9 @@ final class PlayerModel: ObservableObject {
     @Published var busy = false
 
     private let engineQueue = DispatchQueue(label: "studio.chifi.engine")
+    /// Bumped whenever playback must stay stopped. A start queued before that
+    /// bump pauses itself if it lands afterward.
+    private let commandEpoch = CommandEpoch()
     private let audio = AudioOutput()
     private var timer: Timer?
     private var refreshing = false
@@ -157,29 +160,36 @@ final class PlayerModel: ObservableObject {
             Task { @MainActor in
                 let pcm = (Engine.decodeList(prepared) as PrepareInfo?)?.pcmRate ?? 0
                 self.intendedPcmRate = pcm
+                guard self.gate.wantsPlayback else {
+                    self.busy = false
+                    return
+                }
                 guard self.reopenOutput(), self.gate.allowsDecoderResume(outputOpened: self.audio.isRunning) else {
                     self.busy = false
-                    if self.gate.phase == .starting {
-                        self.gate.playFailed()
-                        if self.errorText.isEmpty {
-                            self.errorText = "无法重新打开音频输出"
-                        }
+                    if self.gate.phase == .starting, self.errorText.isEmpty {
+                        self.errorText = "无法重新打开音频输出"
                     }
                     return
                 }
+                let epoch = self.commandEpoch.current()
                 self.engineQueue.async {
                     let result = Engine.play(index)
+                    if self.commandEpoch.current() != epoch {
+                        chifi_pause()
+                    }
                     let lyricJSON = Engine.lyrics()
+                    let decoderPlaying = chifi_is_playing()
                     Task { @MainActor in
                         self.busy = false
                         if result != "ok" {
                             self.errorText = result
                             self.gate.playFailed()
-                        } else if self.gate.keepsDecoderPaused {
-                            self.engineQueue.async { chifi_pause() }
-                        } else {
-                            self.gate.playSucceeded()
+                        } else if self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning {
+                            self.gate.markPlaying()
                             self.status.playing = true
+                        } else {
+                            self.enqueuePause()
+                            self.status.playing = false
                         }
                         self.lyrics = Engine.decodeList(lyricJSON) ?? []
                         self.refresh()
@@ -190,7 +200,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func togglePlay() {
-        if chifi_is_playing() {
+        if gate.wantsPlayback {
             pausePlayback(userInitiated: true)
         } else if status.title.isEmpty {
             if !tracks.isEmpty { play(0) }
@@ -213,20 +223,22 @@ final class PlayerModel: ObservableObject {
         if action == .play {
             _ = reopenOutput()
         }
+        let epoch = commandEpoch.current()
         engineQueue.async {
             _ = change()
-            if action != .play {
+            if action != .play || self.commandEpoch.current() != epoch {
                 chifi_pause()
             }
             let lyricJSON = Engine.lyrics()
             let statusJSON = Engine.status()
+            let decoderPlaying = chifi_is_playing()
             Task { @MainActor in
                 self.lyrics = Engine.decodeList(lyricJSON) ?? []
-                let opened = self.audio.isRunning
-                if action == .play, self.gate.allowsDecoderResume(outputOpened: opened) {
+                if action == .play, self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning {
+                    self.gate.markPlaying()
                     self.status.playing = true
                 } else {
-                    self.engineQueue.async { chifi_pause() }
+                    self.enqueuePause()
                     self.status.playing = false
                 }
                 self.adoptTrackRate(from: statusJSON)
@@ -245,14 +257,15 @@ final class PlayerModel: ObservableObject {
 
     func seek(_ secs: Double) {
         let keepPaused = gate.seekKeepsPause()
+        let epoch = commandEpoch.current()
         engineQueue.async {
             _ = Engine.seek(secs)
-            if keepPaused {
+            if keepPaused || self.commandEpoch.current() != epoch {
                 chifi_pause()
             }
             Task { @MainActor in
                 if self.gate.seekKeepsPause() {
-                    self.engineQueue.async { chifi_pause() }
+                    self.enqueuePause()
                     self.status.playing = false
                 }
             }
@@ -327,8 +340,13 @@ final class PlayerModel: ObservableObject {
             errorText = ""
         }
         let actualHz = sessionRate
+        let epoch = commandEpoch.current()
+        let keepPaused = gate.keepsDecoderPaused
         engineQueue.async {
             _ = chifi_set_output_rate(actualHz)
+            if keepPaused || self.commandEpoch.current() != epoch {
+                chifi_pause()
+            }
         }
         return true
     }
@@ -338,7 +356,7 @@ final class PlayerModel: ObservableObject {
             gate.userPaused()
         }
         status.playing = false
-        engineQueue.async { chifi_pause() }
+        enqueuePause()
     }
 
     private func resumePlayback() {
@@ -346,19 +364,39 @@ final class PlayerModel: ObservableObject {
             errorText = "通话或系统占用音频时无法开始播放"
             return
         }
-        let opened = reopenOutput()
-        guard gate.allowsDecoderResume(outputOpened: opened && audio.isRunning) else {
-            if gate.phase == .starting {
-                gate.playFailed()
-                if errorText.isEmpty {
-                    errorText = "无法重新打开音频输出"
-                }
-            }
-            return
+        finishPendingPlayback()
+        if gate.phase == .starting, errorText.isEmpty, !audio.isRunning {
+            errorText = "无法重新打开音频输出"
         }
-        gate.playSucceeded()
-        status.playing = true
-        engineQueue.async { chifi_resume() }
+    }
+
+    /// Reopen output if needed, resume the decoder, and only then mark the
+    /// gate playing. A failed reopen leaves `.starting` so recovery can finish.
+    private func finishPendingPlayback() {
+        guard gate.wantsPlayback else { return }
+        let opened = audio.isRunning || reopenOutput()
+        guard gate.allowsDecoderResume(outputOpened: opened && audio.isRunning) else { return }
+        let epoch = commandEpoch.current()
+        engineQueue.async {
+            if !chifi_is_playing() {
+                chifi_resume()
+            }
+            if self.commandEpoch.current() != epoch {
+                chifi_pause()
+                return
+            }
+            let decoderPlaying = chifi_is_playing()
+            Task { @MainActor in
+                guard self.gate.wantsPlayback, decoderPlaying, self.audio.isRunning else { return }
+                self.gate.markPlaying()
+                self.status.playing = true
+            }
+        }
+    }
+
+    private func enqueuePause() {
+        commandEpoch.bump()
+        engineQueue.async { chifi_pause() }
     }
 
     private func refresh() {
@@ -378,8 +416,12 @@ final class PlayerModel: ObservableObject {
                     self.syncRoute()
                     if !self.busy, decoded.pcmRate > 0, decoded.pcmRate != self.intendedPcmRate {
                         self.intendedPcmRate = decoded.pcmRate
-                        self.reopenOutput()
-                    } else if !self.audio.isRunning {
+                    }
+                    if self.gate.wantsPlayback {
+                        if self.gate.phase != .playing || !self.audio.isRunning {
+                            self.finishPendingPlayback()
+                        }
+                    } else {
                         self.reopenOutput()
                     }
                     self.updateNowPlaying()
@@ -463,24 +505,17 @@ final class PlayerModel: ObservableObject {
         guard let typeValue, let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
         switch type {
         case .began:
-            let decoderPlaying = chifi_is_playing()
-            gate.interruptionBegan(decoderPlaying: decoderPlaying)
-            if decoderPlaying {
-                pausePlayback(userInitiated: false)
-            }
+            gate.interruptionBegan()
+            pausePlayback(userInitiated: false)
             audio.stop()
         case .ended:
             let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
             let shouldResume = optionsValue.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
             if gate.interruptionEnded(shouldResume: shouldResume) {
-                let opened = reopenOutput()
-                if gate.allowsDecoderResume(outputOpened: opened && audio.isRunning) {
-                    status.playing = true
-                    engineQueue.async { chifi_resume() }
-                } else {
-                    status.playing = false
-                    engineQueue.async { chifi_pause() }
-                }
+                finishPendingPlayback()
+            } else {
+                status.playing = false
+                enqueuePause()
             }
         @unknown default:
             break
@@ -563,5 +598,24 @@ final class PlayerModel: ObservableObject {
         UserDefaults.standard.set(followRate, forKey: "dac.followSource")
         UserDefaults.standard.set(Int(dacFixedRate), forKey: "dac.fixedRate")
         UserDefaults.standard.set(Int(dacMaxRate), forKey: "dac.maxRate")
+    }
+}
+
+/// Serial token for engine commands. Pause, interruption, and unplug bump it
+/// so a start that was already queued cannot keep the decoder running.
+private final class CommandEpoch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    func current() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func bump() {
+        lock.lock()
+        value += 1
+        lock.unlock()
     }
 }
