@@ -608,7 +608,14 @@ fn retarget_output(
     dsd_direct: bool,
     decoded_sr: &mut u32,
 ) {
-    let old_sr = *pcm_sr;
+    // The buffer may have been decoded for a rate that differs from the
+    // stream's nominal rate after a failed/repeated retarget. Use the actual
+    // decoded rate for both the position and the redecode decision.
+    let old_sr = if *decoded_sr > 0 {
+        *decoded_sr
+    } else {
+        *pcm_sr
+    };
     let (pos, was_playing) = {
         let b = buffer.lock();
         let pos = if old_sr == 0 {
@@ -619,6 +626,11 @@ fn retarget_output(
         (pos, (b.playing && !b.finished) || force_playing)
     };
     buffer.lock().playing = false;
+    // Let the still-running old stream feed silence for a few device periods
+    // before the hardware nominal rate changes. Without this, samples already
+    // queued in the DAC/CoreAudio pipeline can be rendered at the new rate and
+    // produce a short pitch-shifted burst.
+    thread::sleep(Duration::from_millis(150));
     let native = current_path
         .as_ref()
         .map(|p| {
@@ -662,6 +674,12 @@ fn retarget_output(
             snap.lock().status = "正在按新设备采样率重解码…".into();
             match decoder::decode_file(&path, *pcm_sr) {
                 Ok(decoded) => {
+                    elog(&format!(
+                        "retarget redecoded sr={} frames={} pos={:.2}",
+                        *pcm_sr,
+                        decoded.samples.len() / 2,
+                        pos
+                    ));
                     *duration = decoded.duration_secs;
                     *decoded_sr = *pcm_sr;
                     store_direct(
