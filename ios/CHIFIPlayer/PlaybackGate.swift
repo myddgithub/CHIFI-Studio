@@ -230,3 +230,24 @@ struct PlaybackGate: Equatable {
         outputOpened && wantsPlayback
     }
 }
+
+/// Owns one in-flight track load or skip. A later load invalidates an earlier
+/// completion, so that completion cannot release the lock or resume the old track.
+struct TrackLoadLock: Equatable {
+    private(set) var token: UInt64 = 0
+    private(set) var inFlight = false
+
+    mutating func begin() -> UInt64 {
+        token += 1
+        inFlight = true
+        return token
+    }
+
+    /// Returns true only when this completion still owns the current load.
+    @discardableResult
+    mutating func finish(_ started: UInt64) -> Bool {
+        guard inFlight, started == token else { return false }
+        inFlight = false
+        return true
+    }
+}

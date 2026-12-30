@@ -200,4 +200,40 @@ final class PlaybackGateTests: XCTestCase {
         gate.markPlaying()
         XCTAssertEqual(gate.phase, .playing)
     }
+
+    func testFailedStartCanRetryAfterBudgetExhausted() {
+        var gate = PlaybackGate()
+        XCTAssertTrue(gate.userStartedPlay())
+        for _ in 0..<PlaybackGate.maxRetries {
+            gate.noteReopenFailure()
+        }
+        XCTAssertEqual(gate.phase, .starting)
+        XCTAssertFalse(gate.allowsReopen(engineRunning: false))
+        XCTAssertTrue(gate.userStartedPlay())
+        XCTAssertEqual(gate.retries, 0)
+        XCTAssertTrue(gate.allowsReopen(engineRunning: false))
+        XCTAssertTrue(gate.allowsDecoderResume(outputOpened: true))
+    }
+}
+
+final class TrackLoadLockTests: XCTestCase {
+    func testLaterLoadKeepsLockWhenEarlierLoadFinishes() {
+        var lock = TrackLoadLock()
+        let first = lock.begin()
+        let second = lock.begin()
+        XCTAssertTrue(lock.inFlight)
+        XCTAssertFalse(lock.finish(first))
+        XCTAssertTrue(lock.inFlight)
+        XCTAssertTrue(lock.finish(second))
+        XCTAssertFalse(lock.inFlight)
+    }
+
+    func testCurrentLoadReleasesItsOwnLock() {
+        var lock = TrackLoadLock()
+        let load = lock.begin()
+        XCTAssertTrue(lock.inFlight)
+        XCTAssertTrue(lock.finish(load))
+        XCTAssertFalse(lock.inFlight)
+        XCTAssertFalse(lock.finish(load))
+    }
 }
