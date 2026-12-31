@@ -795,13 +795,20 @@ impl HiFiApp {
         };
         // No nested ScrollArea — caller (settings) owns scrolling.
         ui.spacing_mut().item_spacing.y = 4.0;
-        changed |= ui
+        let mut volume_pos = volume_curve_pos(self.dsp.volume);
+        if ui
             .add(
-                egui::Slider::new(&mut self.dsp.volume, 0.0..=1.0)
+                egui::Slider::new(&mut volume_pos, 0.0..=1.0)
                     .text(bright(&tr.t("volume")))
-                    .text_color(theme::TEXT_BRIGHT()),
+                    .text_color(theme::TEXT_BRIGHT())
+                    .custom_formatter(|pos, _| volume_slider_text(pos))
+                    .custom_parser(volume_slider_parse),
             )
-            .changed();
+            .changed()
+        {
+            self.dsp.volume = volume_from_curve_pos(volume_pos);
+            changed = true;
+        }
         changed |= ui
             .add(
                 egui::Slider::new(&mut self.dsp.preamp_db, -24.0..=12.0)

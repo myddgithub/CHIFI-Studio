@@ -206,6 +206,34 @@ pub(super) fn fold_section(
         .show(ui, add);
 }
 
+/// Volume sliders use a cubic position curve: stored volume is still linear
+/// amplitude, but the lower end of the travel gets much finer control for
+/// high-sensitivity headphones and USB-C dongles without a system volume.
+pub(super) fn volume_curve_pos(volume: f32) -> f32 {
+    volume.clamp(0.0, 1.0).cbrt()
+}
+
+pub(super) fn volume_from_curve_pos(position: f32) -> f32 {
+    let p = position.clamp(0.0, 1.0);
+    p * p * p
+}
+
+pub(super) fn volume_slider_text(position: f64) -> String {
+    let v = volume_from_curve_pos(position as f32);
+    if v <= 1e-6 {
+        "−∞ dB".to_string()
+    } else {
+        format!("{:.1} dB", 20.0 * v.log10())
+    }
+}
+
+pub(super) fn volume_slider_parse(text: &str) -> Option<f64> {
+    let raw = text.trim().trim_end_matches("dB").trim();
+    let db: f64 = raw.parse().ok()?;
+    let gain = 10f64.powf(db / 20.0).clamp(0.0, 1.0);
+    Some(gain.cbrt())
+}
+
 #[derive(Clone, Copy)]
 enum LibraryNav {
     Up,
@@ -5348,7 +5376,8 @@ impl HiFiApp {
     }
 
     fn nudge_volume(&mut self, delta: f32) {
-        let v = (self.dsp.volume + delta).clamp(0.0, 1.0);
+        let position = volume_curve_pos(self.dsp.volume) + delta;
+        let v = volume_from_curve_pos(position);
         if (v - self.dsp.volume).abs() > f32::EPSILON {
             self.dsp.volume = v;
             self.apply_dsp();
@@ -8654,13 +8683,14 @@ impl HiFiApp {
                         .max_rect(right_r)
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                     |ui| {
-                        let mut vol = self.dsp.volume;
+                        let mut vol = volume_curve_pos(self.dsp.volume);
                         ui.add_sized(
                             [100.0, 18.0],
                             egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false),
                         );
-                        if (vol - self.dsp.volume).abs() > f32::EPSILON {
-                            self.dsp.volume = vol;
+                        let new_volume = volume_from_curve_pos(vol);
+                        if (new_volume - self.dsp.volume).abs() > f32::EPSILON {
+                            self.dsp.volume = new_volume;
                             self.apply_dsp();
                         }
                         ui.label(
