@@ -78,6 +78,11 @@ opt-level = 3
 strip = true
 panic = "abort"
 
+[patch.crates-io]
+# Local macOS fix: cpal 0.15.3 leaks every non-default output Stream through a
+# strong reference cycle in its device-disconnect listener. Upstream 0.15.3
+# is vendored here with only that listener changed to a Weak reference.
+cpal = { path = "vendor/cpal" }
 
 
 
