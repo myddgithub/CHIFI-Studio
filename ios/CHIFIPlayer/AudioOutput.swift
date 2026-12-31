@@ -28,10 +28,19 @@ final class AudioOutput {
             )
         }
         if let output = outputs.first {
+            // Some USB-C DACs and headphone amps (for example the
+            // CX31993+MAX97220) are reported by iOS as wired headphones
+            // rather than as the `.usbAudio` port type. They are still a
+            // digital output that can honour a preferred sample rate, so
+            // treat wired headphone/headset outputs as rate-capable too.
+            let rateCapable = output.portType == .usbAudio
+                || output.portType == .headphones
+                || output.portType == .headsetMic
+                || output.portType == .lineOut
             return OutputRoute(
                 deviceName: output.portName.isEmpty ? output.portType.rawValue : output.portName,
                 portLabel: label(for: output.portType),
-                usbAudio: false,
+                usbAudio: rateCapable,
                 sessionRate: session.sampleRate
             )
         }

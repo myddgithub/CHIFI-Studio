@@ -1,6 +1,6 @@
 [package]
 name = "chifi_ios_engine"
-version = "0.6.18"
+version = "0.6.20"
 edition = "2021"
 description = "CHIFI iPhone player engine: SMB library, decode, DSP"
 license = "MIT"
