@@ -41,7 +41,10 @@ final class CurrentTrackMarker: ObservableObject {
 
 @MainActor
 final class PlayerModel: ObservableObject {
-    static let standardRates: [UInt32] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000]
+    static let maxDacRate: UInt32 = 384_000
+    static let standardRates: [UInt32] = [
+        44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+    ]
 
     @Published var host = UserDefaults.standard.string(forKey: "nas.host") ?? ""
     @Published var share = UserDefaults.standard.string(forKey: "nas.share") ?? "Music"
@@ -67,14 +70,11 @@ final class PlayerModel: ObservableObject {
     @Published var eqGains: [Float] = PlayerModel.loadEqGains()
     @Published var replayGain = UserDefaults.standard.bool(forKey: "player.replayGain")
     @Published var followRate: Bool = {
-        if let stored = UserDefaults.standard.object(forKey: "player.followRate") as? Bool {
-            return stored
-        }
-        if let stored = UserDefaults.standard.object(forKey: "dac.followSource") as? Bool {
-            return stored
-        }
-        if let stored = UserDefaults.standard.object(forKey: "output.followRate") as? Bool {
-            return stored
+        let defaults = UserDefaults.standard
+        for key in ["player.followRate", "dac.followSource", "output.followRate"] {
+            if defaults.object(forKey: key) != nil {
+                return defaults.bool(forKey: key)
+            }
         }
         return true
     }()
@@ -84,7 +84,7 @@ final class PlayerModel: ObservableObject {
     }()
     @Published var dacMaxRate: UInt32 = {
         let stored = UserDefaults.standard.integer(forKey: "dac.maxRate")
-        return stored > 0 ? min(UInt32(stored), 192_000) : 192_000
+        return stored > 0 ? min(UInt32(stored), PlayerModel.maxDacRate) : PlayerModel.maxDacRate
     }()
     @Published var outputDeviceName = "系统输出"
     @Published var outputPortLabel = "未连接"
@@ -162,6 +162,16 @@ final class PlayerModel: ObservableObject {
     private var interruptionObserver: NSObjectProtocol?
 
     init() {
+        // The previous release offered only 44.1–192 kHz, so an existing
+        // 192 kHz cap is the old default rather than a deliberate ceiling.
+        // Raise it once; later user choices (including 192) are preserved.
+        if !UserDefaults.standard.bool(forKey: "dac.maxRate384Migrated") {
+            UserDefaults.standard.set(true, forKey: "dac.maxRate384Migrated")
+            if dacMaxRate == 192_000 {
+                dacMaxRate = Self.maxDacRate
+                UserDefaults.standard.set(Int(dacMaxRate), forKey: "dac.maxRate")
+            }
+        }
         if sources.isEmpty, !host.isEmpty, !share.isEmpty {
             sources = [NasSource(host: host, share: share, user: user, root: root)]
         }

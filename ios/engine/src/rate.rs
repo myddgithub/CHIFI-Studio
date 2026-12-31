@@ -3,18 +3,18 @@
 //! iOS shares one session rate with the system mixer. The app can ask for a
 //! preferred rate, then has to play at whatever `AVAudioSession.sampleRate`
 //! actually becomes. USB-C DAC / headphone-amp dongles are the only route
-//! where asking for the file rate (up to 192 kHz) is useful. Speaker,
+//! where asking for the file rate (up to 384 kHz) is useful. Speaker,
 //! Bluetooth and the built-in jack stay on the session rate.
 
-pub const USB_MAX_RATE: u32 = 192_000;
+pub const USB_MAX_RATE: u32 = 384_000;
 pub const MIN_RATE: u32 = 8_000;
 pub const FALLBACK_RATE: u32 = 48_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RatePolicy {
-    /// Ask for the file PCM rate, limited by `max_rate` and 192 kHz.
+    /// Ask for the file PCM rate, limited by `max_rate` and 384 kHz.
     FollowSource,
-    /// Ask for `fixed_rate`, limited by `max_rate` and 192 kHz.
+    /// Ask for `fixed_rate`, limited by `max_rate` and 384 kHz.
     Fixed,
 }
 
@@ -45,8 +45,8 @@ pub fn clamp_fixed(rate: u32, max_rate: u32) -> u32 {
 /// Rate the app should request from the iOS session.
 ///
 /// The decoder later resamples to the rate the session actually opened, so a
-/// 192 kHz file with a 96 kHz cap is downsampled even if the dongle could go
-/// higher. Rates above 192 kHz are never requested.
+/// 384 kHz file with a 192 kHz cap is downsampled even if the dongle could go
+/// higher. Rates above 384 kHz are never requested.
 pub fn requested_rate(req: OutputRequest) -> u32 {
     let session = if req.session_rate == 0 {
         FALLBACK_RATE
@@ -104,10 +104,12 @@ mod tests {
     }
 
     #[test]
-    fn usb_follow_source_stops_at_192k() {
-        assert_eq!(usb_follow(96_000, 192_000), 96_000);
+    fn usb_follow_source_stops_at_384k() {
+        assert_eq!(usb_follow(96_000, 384_000), 96_000);
         assert_eq!(usb_follow(192_000, 192_000), 192_000);
-        assert_eq!(usb_follow(384_000, 192_000), 192_000);
+        assert_eq!(usb_follow(352_800, 384_000), 352_800);
+        assert_eq!(usb_follow(384_000, 384_000), 384_000);
+        assert_eq!(usb_follow(768_000, 384_000), 384_000);
         assert_eq!(usb_follow(176_400, 192_000), 176_400);
     }
 
@@ -133,9 +135,9 @@ mod tests {
     }
 
     #[test]
-    fn cap_never_exceeds_192k() {
-        assert_eq!(clamp_cap(384_000), 192_000);
-        assert_eq!(clamp_cap(0), 192_000);
+    fn cap_never_exceeds_384k() {
+        assert_eq!(clamp_cap(768_000), 384_000);
+        assert_eq!(clamp_cap(0), 384_000);
         assert_eq!(clamp_fixed(384_000, 192_000), 192_000);
     }
 
