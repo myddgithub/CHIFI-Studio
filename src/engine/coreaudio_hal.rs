@@ -80,6 +80,12 @@ fn device_ids() -> Result<Vec<AudioDeviceID>> {
     Ok(ids)
 }
 
+/// All CoreAudio device ids in the same kAudioHardwarePropertyDevices order
+/// that cpal's `Host::devices()` uses.
+pub fn all_device_ids() -> Vec<AudioDeviceID> {
+    device_ids().unwrap_or_default()
+}
+
 fn cfstring_to_string(cf: CFStringRef) -> Option<String> {
     if cf.is_null() {
         return None;
@@ -206,6 +212,11 @@ pub fn output_device_names() -> Vec<String> {
 
 pub fn output_channels_for_name(name: &str) -> Option<u32> {
     output_device_id_named(name).map(output_channels)
+}
+
+/// True when this CoreAudio object id is a device with at least one output channel.
+pub fn is_output_device_id(id: u32) -> bool {
+    output_channels(id as AudioDeviceID) > 0
 }
 
 fn nominal_rate_ranges(id: AudioDeviceID) -> Vec<(f64, f64)> {

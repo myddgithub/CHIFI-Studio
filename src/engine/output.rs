@@ -187,30 +187,20 @@ impl OutputDevice {
         let default = {
             #[cfg(target_os = "macos")]
             {
-                match device.default_output_config() {
-                    Ok(config) => config,
-                    Err(err) => {
-                        // Some USB-C DACs reject cpal's format query although
-                        // cpal can still build a stream for them. Synthesize
-                        // the default config from the HAL's nominal rate and
-                        // output channel count.
-                        let rate =
-                            super::coreaudio_hal::nominal_rate_for_name(&name).unwrap_or(48_000);
-                        let channels = super::coreaudio_hal::output_channels_for_name(&name)
-                            .unwrap_or(2)
-                            .clamp(1, u16::MAX as u32)
-                            as u16;
-                        eprintln!(
-                            "Core Audio default format unavailable for {name} ({err}); using {rate} Hz / {channels} ch F32"
-                        );
-                        cpal::SupportedStreamConfig::new(
-                            channels,
-                            cpal::SampleRate(rate),
-                            cpal::SupportedBufferSize::Unknown,
-                            SampleFormat::F32,
-                        )
-                    }
-                }
+                // Querying cpal here would create a temporary AUHAL unit on
+                // the device; repeated temporary units race with the real
+                // stream when tracks change rate. HAL already has the rate
+                // and output channel count.
+                let rate = super::coreaudio_hal::nominal_rate_for_name(&name).unwrap_or(48_000);
+                let channels = super::coreaudio_hal::output_channels_for_name(&name)
+                    .unwrap_or(2)
+                    .clamp(1, u16::MAX as u32) as u16;
+                cpal::SupportedStreamConfig::new(
+                    channels,
+                    cpal::SampleRate(rate),
+                    cpal::SupportedBufferSize::Unknown,
+                    SampleFormat::F32,
+                )
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -219,7 +209,7 @@ impl OutputDevice {
         };
         let (config, sample_rate) = pick_stream_config(&device, &default, requested_rate);
         #[cfg(target_os = "macos")]
-        let mut build_default = default.clone();
+        let build_default = default.clone();
         #[cfg(target_os = "macos")]
         let mut hal_rate_changed = false;
         // cpal 0.15 cannot set a rate that the device reports inside a
@@ -232,9 +222,6 @@ impl OutputDevice {
             match super::coreaudio_hal::set_nominal_rate_for_name(&name, sample_rate) {
                 Ok(true) => {
                     hal_rate_changed = true;
-                    build_default = device
-                        .default_output_config()
-                        .unwrap_or_else(|_| default.clone());
                 }
                 Ok(false) => {}
                 Err(e) => eprintln!("Core Audio nominal rate change failed ({e:#})"),
@@ -363,13 +350,16 @@ fn with_sample_rate(
 
 fn supported_rates(device: &cpal::Device) -> Vec<u32> {
     let mut rates = Vec::new();
-    if let Ok(configs) = device.supported_output_configs() {
-        for cfg in configs {
-            rates.push(cfg.min_sample_rate().0);
-            rates.push(cfg.max_sample_rate().0);
-            for &choice in super::mac_rate::MAC_RATE_CHOICES {
-                if choice >= cfg.min_sample_rate().0 && choice <= cfg.max_sample_rate().0 {
-                    rates.push(choice);
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(configs) = device.supported_output_configs() {
+            for cfg in configs {
+                rates.push(cfg.min_sample_rate().0);
+                rates.push(cfg.max_sample_rate().0);
+                for &choice in super::mac_rate::MAC_RATE_CHOICES {
+                    if choice >= cfg.min_sample_rate().0 && choice <= cfg.max_sample_rate().0 {
+                        rates.push(choice);
+                    }
                 }
             }
         }
@@ -500,18 +490,6 @@ fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Devi
     fallback
 }
 
-#[cfg(target_os = "macos")]
-fn cpal_device_has_output(device: &cpal::Device, name: &str) -> bool {
-    match device.supported_output_configs() {
-        Ok(mut configs) => configs.next().is_some(),
-        // Some USB-C DACs reject cpal's format query with
-        // "Invalid property value" although the HAL reports output channels
-        // and cpal can open a stream for them. The input endpoint with the
-        // same name returns Ok(empty) and stays filtered out.
-        Err(_) => super::coreaudio_hal::output_device_id_named(name).is_some(),
-    }
-}
-
 /// cpal's own device enumeration calls supported_output_configs on every
 /// device, which creates and destroys an AUHAL audio unit for each one. On a
 /// running USB DAC (for example the Sony PHA-3) polling that once a second
@@ -520,43 +498,28 @@ fn cpal_device_has_output(device: &cpal::Device, name: &str) -> bool {
 /// a name (such as a USB DAC with both input and output endpoints).
 #[cfg(target_os = "macos")]
 fn mac_output_candidates(host: &cpal::Host) -> Vec<(String, cpal::Device)> {
-    let outputs = super::coreaudio_hal::output_device_names();
-    if outputs.is_empty() {
-        return host
-            .output_devices()
-            .map(|devs| {
-                devs.filter_map(|d| {
-                    let name = d.name().ok()?.trim().to_string();
-                    Some((name, d))
-                })
-                .collect()
-            })
-            .unwrap_or_default();
-    }
-    let all: Vec<(String, cpal::Device)> = host
+    // cpal's macOS device iterator walks kAudioHardwarePropertyDevices in
+    // order. Pair each cpal Device with the same-position HAL id so output
+    // capability is known without calling supported_output_configs (which
+    // creates and destroys a temporary AUHAL AudioUnit on every open).
+    let ids = super::coreaudio_hal::all_device_ids();
+    let devices: Vec<cpal::Device> = host
         .devices()
-        .map(|devs| {
-            devs.filter_map(|d| {
-                let name = d.name().ok()?.trim().to_string();
-                Some((name, d))
-            })
-            .collect()
-        })
+        .map(|iter| iter.collect())
         .unwrap_or_default();
-    let mut counts = std::collections::HashMap::<String, usize>::new();
-    for (name, _) in &all {
-        *counts.entry(name.to_lowercase()).or_default() += 1;
-    }
-    all.into_iter()
-        .filter(|(name, device)| {
-            if !outputs
-                .iter()
-                .any(|output| output.eq_ignore_ascii_case(name))
+    devices
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, device)| {
+            if !ids
+                .get(index)
+                .copied()
+                .is_some_and(super::coreaudio_hal::is_output_device_id)
             {
-                return false;
+                return None;
             }
-            counts.get(&name.to_lowercase()).copied().unwrap_or(0) == 1
-                || cpal_device_has_output(device, name)
+            let name = device.name().ok()?.trim().to_string();
+            Some((name, device))
         })
         .collect()
 }

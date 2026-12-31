@@ -215,7 +215,7 @@ fn output_loop(rx: Receiver<OutputRequest>) {
             } => {
                 exclusive.stop();
                 hold = None;
-                thread::sleep(Duration::from_millis(80));
+                thread::sleep(Duration::from_millis(200));
                 let result = open_exclusive_now(
                     buffer,
                     preferred_name.as_deref(),
@@ -243,8 +243,9 @@ fn output_loop(rx: Receiver<OutputRequest>) {
                 }
                 exclusive.stop();
                 hold = None;
-                // Brief settle after close — some WASAPI stacks need it.
-                thread::sleep(Duration::from_millis(80));
+                // Settle after close — some WASAPI/USB stacks need it before
+                // a new stream may start on the same device.
+                thread::sleep(Duration::from_millis(200));
                 let opened = {
                     #[cfg(target_os = "macos")]
                     {
