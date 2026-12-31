@@ -625,6 +625,7 @@ fn retarget_output(
         };
         (pos, (b.playing && !b.finished) || force_playing)
     };
+    let old_device = snap.lock().device_name.clone();
     buffer.lock().playing = false;
     // Let the still-running old stream feed silence for a few device periods
     // before the hardware nominal rate changes. Without this, samples already
@@ -666,7 +667,10 @@ fn retarget_output(
     *shared_needs_reopen = false;
     *stall_ticks = 0;
     *stall_cursor = usize::MAX;
-    let paused_for_rate_change = cfg!(target_os = "macos") && was_playing && *pcm_sr != old_sr;
+    let new_device = snap.lock().device_name.clone();
+    let device_changed = !old_device.eq_ignore_ascii_case(&new_device);
+    let paused_for_output_change =
+        cfg!(target_os = "macos") && was_playing && (*pcm_sr != old_sr || device_changed);
     if *pcm_sr != old_sr {
         *primed_next = None;
         *prime_rx = None;
@@ -694,7 +698,7 @@ fn retarget_output(
                     );
                     let frame = (pos.max(0.0) * *pcm_sr as f64) as usize;
                     let dev = snap.lock().device_name.clone();
-                    let resume_playing = was_playing && !paused_for_rate_change;
+                    let resume_playing = was_playing && !paused_for_output_change;
                     {
                         let mut b = buffer.lock();
                         b.samples = decoded.samples;
@@ -731,8 +735,12 @@ fn retarget_output(
                     } else {
                         base
                     };
-                    if paused_for_rate_change {
-                        status.push_str(" · 采样率已切换，点播放继续");
+                    if paused_for_output_change {
+                        status.push_str(if *pcm_sr != old_sr {
+                            " · 采样率已切换，点播放继续"
+                        } else {
+                            " · 输出设备已切换，点播放继续"
+                        });
                     }
                     s.status = status;
                 }
@@ -760,7 +768,11 @@ fn retarget_output(
             *decoded_sr,
             *pcm_sr,
         );
-        if was_playing {
+        if paused_for_output_change {
+            let mut s = snap.lock();
+            s.playing = false;
+            s.status = format!("{new_device} · {} Hz · 输出设备已切换，点播放继续", *pcm_sr);
+        } else if was_playing {
             buffer.lock().playing = true;
         }
     }
