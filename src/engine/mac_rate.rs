@@ -21,6 +21,7 @@ pub fn clamp_max_rate(max_hz: u32) -> u32 {
 
 /// Expand Core Audio nominal-rate ranges into discrete integer rates.
 /// A range such as 44100–48000 contributes both ends when they differ.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn expand_rate_ranges(ranges: &[(f64, f64)]) -> Vec<u32> {
     let mut out = Vec::new();
     for &(lo, hi) in ranges {
