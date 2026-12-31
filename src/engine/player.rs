@@ -3448,7 +3448,7 @@ fn publish_page(
     if sr == 0 || duration <= 0.0 {
         return;
     }
-    let (slice, page_start, page_secs) = {
+    let (page, page_start, page_secs, start_f, base_frames, take_frames, have_end) = {
         let b = buffer.lock();
         let frames = b.samples.len() / 2;
         if frames == 0 {
@@ -3502,11 +3502,42 @@ fn publish_page(
         // page for a partial slice stretched the waveform/spectrogram and put
         // the playhead far ahead of the picture.
         let page_secs = (take_frames as f64 / sr as f64).max(0.05);
-        let slice = b.samples[start_f * 2..take * 2].to_vec();
-        *shown = Some((page, take_frames));
-        *complete = have_end;
-        (slice, page_start, page_secs)
+        (
+            page,
+            page_start,
+            page_secs,
+            start_f,
+            b.base_frames,
+            take_frames,
+            have_end,
+        )
     };
+    // Snapshot the page in short chunks instead of holding the playback lock
+    // for a whole 4 s extract. At 384 kHz that lock covered 12 MB, long enough
+    // to stall the real-time callback at the page boundary. Copying 0.125 s at
+    // a time keeps each lock hold small and lets the audio thread run between
+    // chunks. Only the engine thread mutates samples/base_frames, so the range
+    // stays valid while the audio thread advances its cursor.
+    let mut slice = Vec::with_capacity(take_frames * 2);
+    let copy_chunk = (sr as usize / 8).max(4096);
+    let mut copied = 0usize;
+    while copied < take_frames {
+        let n = copy_chunk.min(take_frames - copied);
+        {
+            let b = buffer.lock();
+            if b.base_frames != base_frames || b.samples.len() < (start_f + copied + n) * 2 {
+                return;
+            }
+            let from = (start_f + copied) * 2;
+            slice.extend_from_slice(&b.samples[from..from + n * 2]);
+        }
+        copied += n;
+        if copied < take_frames {
+            thread::yield_now();
+        }
+    }
+    *shown = Some((page, take_frames));
+    *complete = have_end;
     let wave = build_waveform(&slice, 384);
     // Spectrogram stays at the file rate so 96 kHz / 192 kHz extend to Nyquist.
     // Pitch stays near 32 kHz: F0 only needs a few kHz, and full-rate
