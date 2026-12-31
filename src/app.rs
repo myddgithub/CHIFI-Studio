@@ -390,7 +390,7 @@ pub struct HiFiApp {
     mac_hog_mode: bool,
     /// macOS: follow the file sample rate up to `max_output_rate`.
     follow_source_rate: bool,
-    /// macOS: highest output sample rate, never above 192 kHz.
+    /// macOS: highest output sample rate, never above 384 kHz.
     max_output_rate: u32,
     /// Bit-perfect direct output (exclusive + bypass DSP).
     direct: bool,
@@ -1649,6 +1649,7 @@ impl HiFiApp {
             },
             direct: self.direct,
             exclusive_migrated: true,
+            max_output_rate_384_migrated: true,
             cast_target: self
                 .cast_target
                 .as_ref()

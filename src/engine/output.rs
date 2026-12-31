@@ -1103,7 +1103,7 @@ mod tests {
         let opened = OutputDevice::start_macos(buffer, None, 96_000, false)
             .expect("default Core Audio output");
         assert!(
-            opened.sample_rate >= 44_100 && opened.sample_rate <= 192_000,
+            opened.sample_rate >= 44_100 && opened.sample_rate <= 384_000,
             "opened rate {}",
             opened.sample_rate
         );

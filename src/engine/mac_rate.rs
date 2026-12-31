@@ -1,16 +1,18 @@
 //! Output sample-rate choice for a USB DAC. No Core Audio calls — unit-tested
-//! without opening a device. The desktop Mac path caps playback at 192 kHz.
+//! without opening a device. The desktop Mac path caps playback at 384 kHz.
 
-/// USB-C DAC / headphone-amp dongles in this product are limited to 192 kHz.
-pub const MAC_DAC_MAX_HZ: u32 = 192_000;
+/// USB-C DAC / headphone-amp dongles in this product are limited to 384 kHz.
+pub const MAC_DAC_MAX_HZ: u32 = 384_000;
 
 /// Rates shown in the Mac max-rate menu, lowest first.
-pub const MAC_RATE_CHOICES: &[u32] = &[44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+pub const MAC_RATE_CHOICES: &[u32] = &[
+    44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+];
 
 /// DSD on Mac is converted to 88.2 kHz PCM before the output stage.
 pub const MAC_DSD_PCM_HZ: u32 = 88_200;
 
-/// Keep a saved or requested cap inside 44.1–192 kHz. 0 means the product max.
+/// Keep a saved or requested cap inside 44.1–384 kHz. 0 means the product max.
 pub fn clamp_max_rate(max_hz: u32) -> u32 {
     if max_hz == 0 {
         MAC_DAC_MAX_HZ
@@ -94,7 +96,7 @@ pub fn choose_output_rate(
     // DSD (and PCM at the same DSD-converted 88.2 kHz rate) has no exact
     // match on many USB-C DACs. Falling back to 48 kHz throws away most of
     // that bandwidth; use the highest supported rate within the cap instead
-    // (e.g. 176.4 kHz, or 192 kHz when 176.4 is unavailable).
+    // (e.g. 176.4, 192 or 384 kHz depending on the device and cap).
     if native_hz == MAC_DSD_PCM_HZ {
         if let Some(rate) = allowed.iter().copied().max() {
             return rate;
@@ -162,19 +164,23 @@ pub fn direct_output_applied(
 mod tests {
     use super::*;
 
-    const DAC: &[u32] = &[44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+    const DAC: &[u32] = &[
+        44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+    ];
 
     #[test]
-    fn follows_file_rate_up_to_192k() {
-        assert_eq!(choose_output_rate(44_100, 192_000, DAC, 48_000), 44_100);
-        assert_eq!(choose_output_rate(96_000, 192_000, DAC, 48_000), 96_000);
-        assert_eq!(choose_output_rate(192_000, 192_000, DAC, 48_000), 192_000);
+    fn follows_file_rate_up_to_384k() {
+        assert_eq!(choose_output_rate(44_100, 384_000, DAC, 48_000), 44_100);
+        assert_eq!(choose_output_rate(96_000, 384_000, DAC, 48_000), 96_000);
+        assert_eq!(choose_output_rate(192_000, 384_000, DAC, 48_000), 192_000);
+        assert_eq!(choose_output_rate(352_800, 384_000, DAC, 48_000), 352_800);
+        assert_eq!(choose_output_rate(384_000, 384_000, DAC, 48_000), 384_000);
     }
 
     #[test]
-    fn caps_and_downsamples_above_192k() {
-        assert_eq!(choose_output_rate(352_800, 192_000, DAC, 48_000), 192_000);
+    fn caps_and_downsamples_above_384k() {
         assert_eq!(choose_output_rate(384_000, 192_000, DAC, 48_000), 192_000);
+        assert_eq!(choose_output_rate(768_000, 384_000, DAC, 48_000), 384_000);
         assert_eq!(choose_output_rate(384_000, 96_000, DAC, 48_000), 96_000);
     }
 
@@ -234,6 +240,10 @@ mod tests {
             192_000
         );
         assert_eq!(
+            choose_output_rate(MAC_DSD_PCM_HZ, 384_000, &usb_dongle, 48_000),
+            384_000
+        );
+        assert_eq!(
             choose_output_rate(MAC_DSD_PCM_HZ, 96_000, &usb_dongle, 48_000),
             96_000
         );
@@ -244,20 +254,23 @@ mod tests {
     }
 
     #[test]
-    fn clamp_treats_zero_as_192k_and_never_exceeds_it() {
-        assert_eq!(clamp_max_rate(0), 192_000);
-        assert_eq!(clamp_max_rate(384_000), 192_000);
+    fn clamp_treats_zero_as_384k_and_never_exceeds_it() {
+        assert_eq!(clamp_max_rate(0), 384_000);
+        assert_eq!(clamp_max_rate(768_000), 384_000);
+        assert_eq!(clamp_max_rate(384_000), 384_000);
         assert_eq!(clamp_max_rate(96_000), 96_000);
         assert_eq!(clamp_max_rate(8_000), 44_100);
     }
 
     #[test]
     fn expand_ranges_includes_common_dac_rates() {
-        let rates = expand_rate_ranges(&[(44_100.0, 44_100.0), (48_000.0, 192_000.0)]);
+        let rates = expand_rate_ranges(&[(44_100.0, 44_100.0), (48_000.0, 384_000.0)]);
         assert!(rates.contains(&44_100));
         assert!(rates.contains(&48_000));
         assert!(rates.contains(&96_000));
         assert!(rates.contains(&192_000));
+        assert!(rates.contains(&352_800));
+        assert!(rates.contains(&384_000));
     }
 
     #[test]

@@ -68,6 +68,10 @@ pub struct AppState {
     /// saved before the flag existed.
     #[serde(default)]
     pub exclusive_migrated: bool,
+    /// One-time migration marker: the old default Mac USB DAC cap was
+    /// 192 kHz before 0.6.20 raised the product cap to 384 kHz.
+    #[serde(default)]
+    pub max_output_rate_384_migrated: bool,
     /// Bit-perfect direct output: exclusive at the file rate with DSP bypassed.
     #[serde(default)]
     pub direct: bool,
@@ -75,7 +79,7 @@ pub struct AppState {
     /// Missing in older saves, which then follow the source (the new default).
     #[serde(default = "default_true")]
     pub follow_source_rate: bool,
-    /// macOS: highest output rate in Hz. 0 or missing means 192 kHz.
+    /// macOS: highest output rate in Hz. 0 or missing means the product max.
     #[serde(default = "default_max_output_rate")]
     pub max_output_rate: u32,
     /// macOS: try Core Audio hog mode. Missing stays off so an older Windows
@@ -200,7 +204,7 @@ pub struct ListenProfile {
     /// macOS: follow the file sample rate. Missing in older profiles means on.
     #[serde(default = "default_true")]
     pub follow_source_rate: bool,
-    /// macOS: highest output rate. Missing means 192 kHz.
+    /// macOS: highest output rate. Missing means the product cap.
     #[serde(default = "default_max_output_rate")]
     pub max_output_rate: u32,
     /// macOS hog mode. Separate from Windows `prefer_exclusive`.
@@ -734,6 +738,25 @@ pub fn repair_library_text(library: &mut Library) -> bool {
     repaired
 }
 
+/// Raise the old implicit 192 kHz Mac cap once. New builds can reach 384 kHz;
+/// a later deliberate 192 kHz choice is kept because the marker is already set.
+fn migrate_max_output_rate(state: &mut AppState) -> bool {
+    if state.max_output_rate_384_migrated {
+        return false;
+    }
+    state.max_output_rate_384_migrated = true;
+    const OLD_DEFAULT: u32 = 192_000;
+    if state.max_output_rate == OLD_DEFAULT {
+        state.max_output_rate = crate::engine::mac_rate::MAC_DAC_MAX_HZ;
+    }
+    for profile in &mut state.profiles {
+        if profile.max_output_rate == OLD_DEFAULT {
+            profile.max_output_rate = crate::engine::mac_rate::MAC_DAC_MAX_HZ;
+        }
+    }
+    true
+}
+
 pub fn load() -> Option<AppState> {
     let path = state_path();
     let state = match read_state_file(&path) {
@@ -782,6 +805,7 @@ pub fn load() -> Option<AppState> {
     let migrate_settings = !state.settings_split;
     let mut state = with_saved_settings(state, read_settings(&settings_path()));
     state.settings_split = true;
+    let settings_dirty = migrate_max_output_rate(&mut state);
     // Do NOT call Path::is_file / exists here — on slow / offline / network
     // volumes a large library can stall startup for a minute+. Missing files
     // are pruned later via `prune_missing_tracks` on a background thread.
@@ -813,7 +837,7 @@ pub fn load() -> Option<AppState> {
             eprintln!("folder metadata: could not save library: {e:#}");
         }
     }
-    if migrate_settings {
+    if migrate_settings || settings_dirty {
         if let Err(e) = save_settings(&mut state) {
             eprintln!("could not write settings.json: {e:#}");
         }
@@ -1008,6 +1032,7 @@ mod tests {
             cue_ratings: HashMap::new(),
             prefer_exclusive: false,
             exclusive_migrated: true,
+            max_output_rate_384_migrated: true,
             direct: false,
             follow_source_rate: true,
             max_output_rate: 192_000,
@@ -1077,6 +1102,7 @@ mod tests {
             cue_ratings: HashMap::new(),
             prefer_exclusive: true,
             exclusive_migrated: true,
+            max_output_rate_384_migrated: true,
             direct: false,
             follow_source_rate: true,
             max_output_rate: 192_000,
@@ -1138,7 +1164,10 @@ mod tests {
         let back: AppState = serde_json::from_value(value).unwrap();
         assert!(!back.prefer_exclusive);
         assert!(back.follow_source_rate);
-        assert_eq!(back.max_output_rate, 192_000);
+        assert_eq!(
+            back.max_output_rate,
+            crate::engine::mac_rate::MAC_DAC_MAX_HZ
+        );
         assert!(!back.mac_hog_mode);
         assert!(back.profiles.is_empty());
         assert!(back.active_profile.is_empty());
@@ -1168,8 +1197,47 @@ mod tests {
         let back: ListenProfile = serde_json::from_value(value).unwrap();
         assert!(back.prefer_exclusive);
         assert!(back.follow_source_rate);
-        assert_eq!(back.max_output_rate, 192_000);
+        assert_eq!(
+            back.max_output_rate,
+            crate::engine::mac_rate::MAC_DAC_MAX_HZ
+        );
         assert!(!back.mac_hog_mode);
+    }
+
+    #[test]
+    fn old_192k_cap_is_raised_once_to_384k() {
+        let mut state = sample_state(0);
+        state.max_output_rate_384_migrated = false;
+        state.max_output_rate = 192_000;
+        state.profiles = vec![ListenProfile {
+            name: "desk".into(),
+            dsp: crate::engine::dsp::DspSettings::default(),
+            eq_preset: None,
+            output_device: String::new(),
+            prefer_exclusive: false,
+            follow_source_rate: true,
+            max_output_rate: 192_000,
+            mac_hog_mode: false,
+            dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
+        }];
+
+        assert!(migrate_max_output_rate(&mut state));
+        assert!(state.max_output_rate_384_migrated);
+        assert_eq!(
+            state.max_output_rate,
+            crate::engine::mac_rate::MAC_DAC_MAX_HZ
+        );
+        assert_eq!(
+            state.profiles[0].max_output_rate,
+            crate::engine::mac_rate::MAC_DAC_MAX_HZ
+        );
+
+        // A later deliberate 192 kHz choice is not overridden on the next load.
+        state.max_output_rate = 192_000;
+        state.profiles[0].max_output_rate = 192_000;
+        assert!(!migrate_max_output_rate(&mut state));
+        assert_eq!(state.max_output_rate, 192_000);
+        assert_eq!(state.profiles[0].max_output_rate, 192_000);
     }
 
     /// The save path streams to a temp file, syncs, then rotates the previous

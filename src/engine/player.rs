@@ -64,7 +64,7 @@ pub enum EngineCommand {
     SetDirect(bool),
     /// macOS: follow the file sample rate, capped by `SetMaxOutputRate`.
     SetFollowSourceRate(bool),
-    /// macOS: highest output rate. Values above 192 kHz are stored as 192 kHz.
+    /// macOS: highest output rate. Values above 384 kHz are stored as 384 kHz.
     SetMaxOutputRate(u32),
     /// `None` plays on this PC. A target is used on the next `LoadAndPlay`.
     SetCast(Option<crate::cast::CastTarget>),
