@@ -462,19 +462,7 @@ fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Devi
         let mut named: Vec<(String, cpal::Device)> = {
             #[cfg(target_os = "macos")]
             {
-                host.devices()
-                    .map(|devs| {
-                        devs.filter_map(|d| {
-                            let name = d.name().ok()?.trim().to_string();
-                            if cpal_device_has_output(&d, &name) {
-                                Some((name, d))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                    })
-                    .unwrap_or_default()
+                mac_output_candidates(host)
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -522,6 +510,55 @@ fn cpal_device_has_output(device: &cpal::Device, name: &str) -> bool {
         // same name returns Ok(empty) and stays filtered out.
         Err(_) => super::coreaudio_hal::output_device_id_named(name).is_some(),
     }
+}
+
+/// cpal's own device enumeration calls supported_output_configs on every
+/// device, which creates and destroys an AUHAL audio unit for each one. On a
+/// running USB DAC (for example the Sony PHA-3) polling that once a second
+/// resets the I/O proc and makes the audio stutter/noise. Use the HAL's output
+/// channel list for unique names, and only ask cpal when two endpoints share
+/// a name (such as a USB DAC with both input and output endpoints).
+#[cfg(target_os = "macos")]
+fn mac_output_candidates(host: &cpal::Host) -> Vec<(String, cpal::Device)> {
+    let outputs = super::coreaudio_hal::output_device_names();
+    if outputs.is_empty() {
+        return host
+            .output_devices()
+            .map(|devs| {
+                devs.filter_map(|d| {
+                    let name = d.name().ok()?.trim().to_string();
+                    Some((name, d))
+                })
+                .collect()
+            })
+            .unwrap_or_default();
+    }
+    let all: Vec<(String, cpal::Device)> = host
+        .devices()
+        .map(|devs| {
+            devs.filter_map(|d| {
+                let name = d.name().ok()?.trim().to_string();
+                Some((name, d))
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    let mut counts = std::collections::HashMap::<String, usize>::new();
+    for (name, _) in &all {
+        *counts.entry(name.to_lowercase()).or_default() += 1;
+    }
+    all.into_iter()
+        .filter(|(name, device)| {
+            if !outputs
+                .iter()
+                .any(|output| output.eq_ignore_ascii_case(name))
+            {
+                return false;
+            }
+            counts.get(&name.to_lowercase()).copied().unwrap_or(0) == 1
+                || cpal_device_has_output(device, name)
+        })
+        .collect()
 }
 
 /// Windows device enumerator names for a Bluetooth audio endpoint.
@@ -719,38 +756,41 @@ impl FromSampleLocal for u16 {
 /// OS render endpoints already exposed to the default host (WASAPI / CoreAudio).
 /// No separate Bluetooth inquiry — a paired headset shows up here only after the OS lists it.
 pub fn list_output_devices() -> Vec<String> {
-    let host = cpal::default_host();
-    let mut names: Vec<String> = host
-        .output_devices()
-        .map(|devs| {
-            devs.filter_map(|d| d.name().ok())
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    #[cfg(windows)]
-    {
-        for name in super::wasapi::active_render_names() {
-            if !names.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
-                names.push(name);
-            }
-        }
-    }
     #[cfg(target_os = "macos")]
     {
-        // cpal's HostTrait::output_devices drops a device when
-        // supported_output_configs fails. Add every HAL device that has
-        // output channels so USB-C DACs remain selectable.
-        for name in super::coreaudio_hal::output_device_names() {
-            if !names.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
-                names.push(name);
+        // Do not call cpal::HostTrait::output_devices here. It queries every
+        // device's supported configs, creating a temporary AUHAL unit per
+        // device; doing that in the once-a-second hotplug poll interrupts a
+        // running USB DAC. HAL enumeration only reads properties.
+        let mut names = super::coreaudio_hal::output_device_names();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        return names;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let host = cpal::default_host();
+        let mut names: Vec<String> = host
+            .output_devices()
+            .map(|devs| {
+                devs.filter_map(|d| d.name().ok())
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        #[cfg(windows)]
+        {
+            for name in super::wasapi::active_render_names() {
+                if !names.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
+                    names.push(name);
+                }
             }
         }
+        names.sort_by_key(|a| a.to_lowercase());
+        names.dedup();
+        names
     }
-    names.sort_by_key(|a| a.to_lowercase());
-    names.dedup();
-    names
 }
 
 pub fn default_output_name() -> Option<String> {
