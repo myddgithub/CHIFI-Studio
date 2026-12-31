@@ -90,6 +90,17 @@ impl HiFiApp {
                         ],
                     ),
                     (
+                        "USB-C DAC sample rates (macOS)",
+                        &[
+                            "Choose the USB-C DAC or headphone amp in Settings → Output. macOS follows the file sample rate, capped by Maximum output sample rate (up to 384 kHz).",
+                            "Support for 384 kHz does not mean every rate up to 384 kHz is available. Some dongles list 44.1/48/96/192/384 kHz but do not list 88.2, 176.4 or 352.8 kHz.",
+                            "Playback uses a rate the device lists. If the file rate is unavailable, it falls back to the highest listed rate at or below the file rate. For example, a 352.8 kHz file on a dongle that lists 192 and 384 kHz plays at 192 kHz.",
+                            "DSD is converted to 88.2 kHz PCM. If the device does not list 88.2 kHz, the highest listed rate within the cap is used.",
+                            "Maximum output sample rate is a ceiling, not a request to upsample ordinary PCM. Direct bit-perfect output also requires the exclusive stream to open at the file's own rate.",
+                            "The Settings line shows the rate that actually opened. Bit depth is negotiated by Core Audio and the DAC; there is no separate 16/24/32-bit switch.",
+                        ],
+                    ),
+                    (
                         "Waveform, spectrogram and spectrum",
                         &[
                             "With lyrics off, the centre panel shows Spectrogram, Pitch or Staff.",
@@ -255,6 +266,17 @@ impl HiFiApp {
                             "两条 DSD 路径都不可用时，DSD 会解码成 PCM。多声道会下混成立体声。",
                             "可直接播放：MP3、FLAC、WAV、OGG/Opus、M4A/AAC、AIFF、DSF、DFF 和 SACD ISO。",
                             "WMA、WavPack、APE、TTA、Musepack 等格式会用 ffmpeg 转成缓存 WAV，只转一次。",
+                        ],
+                    ),
+                    (
+                        "USB-C 解码器采样率（macOS）",
+                        &[
+                            "在设置 → 输出里选择 USB-C 解码器或耳放。macOS 默认跟随文件采样率，并由「最高输出采样率」限制上限（最高 384 kHz）。",
+                            "支持 384 kHz 不代表支持 384 kHz 以下的每一档。有些转接头只列出 44.1/48/96/192/384 kHz，却没有 88.2、176.4 或 352.8 kHz。",
+                            "播放只使用设备实际列出的速率。文件速率不可用时，退回不超过文件速率的最高已列出速率。例如只列出 192 和 384 kHz 的转接头播放 352.8 kHz 文件时，会以 192 kHz 播放。",
+                            "DSD 会先转成 88.2 kHz PCM；设备没有 88.2 kHz 时，使用上限内设备列出的最高速率。",
+                            "「最高输出采样率」是上限，不是强制上采样；普通 PCM 不会因此从 352.8 kHz 升到 384 kHz。直出还要求独占流按文件自身的速率打开。",
+                            "设置栏显示实际打开的速率。位深由 Core Audio 和解码器协商，没有单独的 16/24/32-bit 开关。",
                         ],
                     ),
                     (
