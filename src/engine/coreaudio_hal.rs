@@ -124,9 +124,9 @@ fn device_name(id: AudioDeviceID) -> Option<String> {
     if status != 0 || cf.is_null() {
         return None;
     }
-    let name = cfstring_to_string(cf);
+    let name = cfstring_to_string(cf).map(|name| name.trim().to_string());
     unsafe { CFRelease(cf as _) };
-    name
+    name.filter(|name| !name.is_empty())
 }
 
 /// HAL id whose output name matches `want`, ignoring ASCII case.

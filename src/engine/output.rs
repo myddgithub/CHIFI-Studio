@@ -165,7 +165,11 @@ impl OutputDevice {
     ) -> Result<Self> {
         let (device, fell_back) = pick_device(&host, preferred)
             .ok_or_else(|| anyhow!("no output device on {backend}"))?;
-        let name = device.name().unwrap_or_else(|_| backend.into());
+        let name = device
+            .name()
+            .unwrap_or_else(|_| backend.into())
+            .trim()
+            .to_string();
         #[cfg(target_os = "macos")]
         let hog_guard = if hog {
             match super::coreaudio_hal::HogGuard::acquire_named(&name) {
@@ -461,7 +465,7 @@ fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Devi
                 host.devices()
                     .map(|devs| {
                         devs.filter_map(|d| {
-                            let name = d.name().ok()?;
+                            let name = d.name().ok()?.trim().to_string();
                             if cpal_device_has_output(&d, &name) {
                                 Some((name, d))
                             } else {
@@ -477,7 +481,7 @@ fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Devi
                 host.output_devices()
                     .map(|devs| {
                         devs.filter_map(|d| {
-                            let name = d.name().ok()?;
+                            let name = d.name().ok()?.trim().to_string();
                             Some((name, d))
                         })
                         .collect()
@@ -718,7 +722,12 @@ pub fn list_output_devices() -> Vec<String> {
     let host = cpal::default_host();
     let mut names: Vec<String> = host
         .output_devices()
-        .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
+        .map(|devs| {
+            devs.filter_map(|d| d.name().ok())
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
     #[cfg(windows)]
     {
@@ -882,7 +891,10 @@ pub fn decide_hotplug(
 /// Empty preference means "OS default" and returns `None`.
 pub fn resolve_output_name(names: &[String], preferred: Option<&str>) -> Option<String> {
     let want = preferred.map(str::trim).filter(|s| !s.is_empty())?;
-    names.iter().find(|n| n.eq_ignore_ascii_case(want)).cloned()
+    names
+        .iter()
+        .find(|n| n.trim().eq_ignore_ascii_case(want))
+        .map(|n| n.trim().to_string())
 }
 
 /// Whether this binary was built with `--features asio`.
