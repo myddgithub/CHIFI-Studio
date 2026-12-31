@@ -32,6 +32,13 @@ final class PlaybackState: ObservableObject {
     @Published var queueIndexes: [Int] = []
 }
 
+/// Only the current-track marker. Library rows observe this small object
+/// instead of the frequent playback-position updates.
+@MainActor
+final class CurrentTrackMarker: ObservableObject {
+    @Published var key = ""
+}
+
 @MainActor
 final class PlayerModel: ObservableObject {
     static let standardRates: [UInt32] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000]
@@ -84,6 +91,10 @@ final class PlayerModel: ObservableObject {
     @Published var usbAudioConnected = false
     @Published var sessionRate: UInt32 = 48_000
     @Published var requestedRate: UInt32 = 48_000
+    /// Host/share/path of the loaded track. Kept separate from the playback
+    /// position so large library rows do not
+    /// redraw for every refresh tick.
+    let currentTrack = CurrentTrackMarker()
     @Published var shuffle = UserDefaults.standard.bool(forKey: "player.shuffle")
     @Published var repeatMode = UserDefaults.standard.object(forKey: "player.repeat") as? Int ?? 1
     @Published var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "player.favorites") ?? [])
@@ -103,8 +114,9 @@ final class PlayerModel: ObservableObject {
     @Published var busy = false
     @Published var scanning = false
     /// True while a track load or skip is in flight. Connect and scan stay
-    /// disabled for that interval without sharing the load lock.
-    @Published var trackLoading = false
+    /// disabled for that interval without sharing the load lock. No view
+    /// displays this flag, so changing it must not invalidate a large library.
+    private var trackLoading = false
 
     private let engineQueue = DispatchQueue(label: "studio.chifi.engine")
     private let audio = AudioOutput()
@@ -112,8 +124,17 @@ final class PlayerModel: ObservableObject {
     private var timer: Timer?
     private var refreshing = false
     private var lastCoverPath = ""
+    private var lastSavedPlaybackPath = ""
+    private var lastSavedPlaybackAt = Date.distantPast
+    private var lastNowPlayingKey = ""
+    private var lastNowPlayingAt = Date.distantPast
     private var scanTask: UIBackgroundTaskIdentifier = .invalid
     private var applyingRoute = false
+    /// Last output request actually applied to the audio engine. Recomputing
+    /// the same request every refresh must not call setPreferredSampleRate or
+    /// mute/unmute the mixer again.
+    private var lastAppliedOutputRequest: UInt32?
+    private var lastAppliedOutputRoute: String?
     /// Generation of the latest queued rate operation; an older completion
     /// must not unmute or report a failure over a newer one.
     private var rateOpGeneration: UInt64 = 0
@@ -183,7 +204,10 @@ final class PlayerModel: ObservableObject {
                 }
             }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        // The rich library views are much heavier than the single-screen
+        // player. Five state updates per second keep the progress/lyrics
+        // responsive without continuously driving the whole interface.
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refresh()
             }
@@ -409,7 +433,9 @@ final class PlayerModel: ObservableObject {
         }
         pendingQueueStart = (indexes, start)
         let load = beginTrackLoad()
-        errorText = ""
+        if !errorText.isEmpty {
+            errorText = ""
+        }
         engineQueue.async {
             let prepared = Engine.prepare(trackIndex)
             Task { @MainActor in
@@ -1063,6 +1089,10 @@ final class PlayerModel: ObservableObject {
         track.artist.isEmpty ? "未知艺术家" : track.artist
     }
 
+    static func trackKey(host: String?, share: String?, path: String) -> String {
+        "\(host ?? "")\u{1e}\(share ?? "")\u{1e}\(path)"
+    }
+
     static func displayAlbum(_ track: LibraryTrack) -> String {
         track.album.isEmpty ? "未知专辑" : track.album
     }
@@ -1202,6 +1232,8 @@ final class PlayerModel: ObservableObject {
     private func handleRateSwitchFailure() {
         playback.status.playing = false
         gate.userPaused()
+        lastAppliedOutputRequest = nil
+        lastAppliedOutputRoute = nil
         errorText = "切换采样率失败，请重试"
     }
 
@@ -1211,7 +1243,9 @@ final class PlayerModel: ObservableObject {
             pendingPlay.clear()
             pendingQueueStart = nil
         }
-        playback.status.playing = false
+        if playback.status.playing {
+            playback.status.playing = false
+        }
         enqueuePause()
     }
 
@@ -1297,11 +1331,25 @@ final class PlayerModel: ObservableObject {
             dacFixedRate,
             dacMaxRate
         )
-        requestedRate = requested
-        rateOpGeneration &+= 1
-        let op = rateOpGeneration
+        if requestedRate != requested {
+            requestedRate = requested
+        }
         let wasRunning = audio.isRunning
         let oldRate = audio.openedRate
+        let routeKey = "\(outputDeviceName)\u{1e}\(outputPortLabel)\u{1e}\(usbAudioConnected)"
+        // The session may open a nearby rate instead of the exact request
+        // (for example 88.2 kHz requested, 96 kHz opened). Once the current
+        // session rate matches the opened engine rate, repeating the same
+        // request is a no-op and would otherwise mute/unmute the mixer every
+        // refresh tick.
+        if wasRunning,
+           lastAppliedOutputRequest == requested,
+           lastAppliedOutputRoute == routeKey,
+           abs(oldRate - Double(sessionHz)) < 1 {
+            return true
+        }
+        rateOpGeneration &+= 1
+        let op = rateOpGeneration
         let mutes = wasRunning && (
             abs(Double(requested) - oldRate) >= 1 ||
             abs(Double(sessionHz) - oldRate) >= 1
@@ -1313,20 +1361,27 @@ final class PlayerModel: ObservableObject {
             audio.setMuted(true)
         }
         let applied = audio.apply(requestedRate: Double(requested), usbAudio: usbAudioConnected)
-        sessionRate = UInt32(applied.rate.rounded())
+        let appliedHz = UInt32(applied.rate.rounded())
+        if sessionRate != appliedHz {
+            sessionRate = appliedHz
+        }
         guard applied.started else {
             if mutes, muteGeneration == muteToken {
                 audio.setMuted(false)
             }
             gate.noteReopenFailure()
-            errorText = "无法重新打开音频输出"
+            if errorText != "无法重新打开音频输出" {
+                errorText = "无法重新打开音频输出"
+            }
             return false
         }
         gate.noteReopenSuccess()
+        lastAppliedOutputRequest = requested
+        lastAppliedOutputRoute = routeKey
         if errorText == "无法重新打开音频输出" {
             errorText = ""
         }
-        let actualHz = sessionRate
+        let actualHz = appliedHz
         let epoch = commandEpoch.current()
         let keepPaused = gate.keepsDecoderPaused
         engineQueue.async {
@@ -1357,7 +1412,10 @@ final class PlayerModel: ObservableObject {
             var tracks: UInt32 = 0
             var skipped: UInt32 = 0
             _ = chifi_scan_progress(&folders, &tracks, &skipped)
-            statusText = "正在导入… 已看 \(folders) 个文件夹，找到 \(tracks) 首"
+            let progress = "正在导入… 已看 \(folders) 个文件夹，找到 \(tracks) 首"
+            if statusText != progress {
+                statusText = progress
+            }
             return
         }
         if let deadline = sleepDeadline, Date() >= deadline {
@@ -1379,6 +1437,10 @@ final class PlayerModel: ObservableObject {
                     // status overwrite the remembered last track/position.
                     let hasLoadedTrack = decoded.sourceRate > 0 || decoded.pcmRate > 0
                     if hasLoadedTrack {
+                        let key = Self.trackKey(host: decoded.host, share: decoded.share, path: decoded.path)
+                        if self.currentTrack.key != key {
+                            self.currentTrack.key = key
+                        }
                         let titleChanged = decoded.title != self.playback.status.title || decoded.path != self.playback.status.path
                         let wasPlaying = self.playback.status.playing
                         self.playback.status = decoded
@@ -1537,11 +1599,20 @@ final class PlayerModel: ObservableObject {
     /// pause before any reopen can start playback on the speaker.
     private func syncRoute() {
         let route = audio.currentRoute()
-        outputDeviceName = route.deviceName
-        outputPortLabel = route.portLabel
-        usbAudioConnected = route.usbAudio
+        if outputDeviceName != route.deviceName {
+            outputDeviceName = route.deviceName
+        }
+        if outputPortLabel != route.portLabel {
+            outputPortLabel = route.portLabel
+        }
+        if usbAudioConnected != route.usbAudio {
+            usbAudioConnected = route.usbAudio
+        }
         if route.sessionRate > 0 {
-            sessionRate = UInt32(route.sessionRate.rounded())
+            let current = UInt32(route.sessionRate.rounded())
+            if sessionRate != current {
+                sessionRate = current
+            }
         }
         if gate.noteRoute(routeKind(route)) {
             pausePlayback(userInitiated: false)
@@ -1586,6 +1657,15 @@ final class PlayerModel: ObservableObject {
     }
 
     private func updateNowPlaying() {
+        let key = [
+            playback.status.path, playback.status.title, playback.status.artist,
+            playback.status.album, "\(playback.status.durationSecs)",
+            "\(playback.status.playing)", "\(playback.coverImage != nil)",
+        ].joined(separator: "\u{1e}")
+        let now = Date()
+        guard key != lastNowPlayingKey || now.timeIntervalSince(lastNowPlayingAt) >= 1 else { return }
+        lastNowPlayingKey = key
+        lastNowPlayingAt = now
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: playback.status.title,
             MPMediaItemPropertyArtist: playback.status.artist,
@@ -1686,6 +1766,11 @@ final class PlayerModel: ObservableObject {
 
     private func saveLastPlayback(_ status: PlayerStatus) {
         guard !status.path.isEmpty, status.sourceRate > 0 else { return }
+        let now = Date()
+        guard status.path != lastSavedPlaybackPath
+            || now.timeIntervalSince(lastSavedPlaybackAt) >= 1 else { return }
+        lastSavedPlaybackPath = status.path
+        lastSavedPlaybackAt = now
         UserDefaults.standard.set(status.path, forKey: "player.lastPath")
         UserDefaults.standard.set(status.host ?? "", forKey: "player.lastHost")
         UserDefaults.standard.set(status.share ?? "", forKey: "player.lastShare")

@@ -11,6 +11,7 @@ struct ContentView: View {
                 .tabItem { Label("连接", systemImage: "externaldrive.connected.to.line.below") }
             NavigationStack { LibraryView() }
                 .environmentObject(model.playback)
+                .environmentObject(model.currentTrack)
                 .tabItem { Label("曲库", systemImage: "music.note.list") }
             NavigationStack { NowPlayingView() }
                 .environmentObject(model.playback)
@@ -418,7 +419,7 @@ struct TrackListView: View {
 
 struct TrackRow: View {
     @EnvironmentObject private var model: PlayerModel
-    @EnvironmentObject private var playback: PlaybackState
+    @EnvironmentObject private var currentTrack: CurrentTrackMarker
     let index: Int
     let queue: [Int]
     @State private var showEdit = false
@@ -429,6 +430,11 @@ struct TrackRow: View {
     var body: some View {
         if model.tracks.indices.contains(index) {
             let track = model.tracks[index]
+            let isCurrent = currentTrack.key == PlayerModel.trackKey(
+                host: track.host,
+                share: track.share,
+                path: track.path
+            )
             HStack(alignment: .top, spacing: 10) {
                 Button {
                     if let start = queue.firstIndex(of: index) {
@@ -437,7 +443,7 @@ struct TrackRow: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title)
-                            .foregroundStyle(playback.status.path == track.path && (playback.status.host ?? "") == track.sourceHost && (playback.status.share ?? "") == track.sourceShare ? Color.accentColor : Color.primary)
+                            .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
                         Text([track.artist, track.album].filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.caption)
                             .foregroundStyle(.secondary)
