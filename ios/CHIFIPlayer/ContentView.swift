@@ -533,37 +533,40 @@ struct NowPlayingView: View {
     @State private var lyricTitle = ""
     @State private var lyricArtist = ""
     @State private var lyricSource = LyricsSource.auto
+    @AppStorage("player.lyricsFocus") private var lyricsFocus = false
 
     var body: some View {
-        VStack(spacing: 12) {
-            if let cover = playback.coverImage {
-                Image(uiImage: cover)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxHeight: 180)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
-            Text(playback.status.title.isEmpty ? "还没有在播放" : playback.status.title)
-                .font(.title2)
-                .multilineTextAlignment(.center)
-            Text([playback.status.artist, playback.status.album].filter { !$0.isEmpty }.joined(separator: " · "))
-                .foregroundStyle(.secondary)
-            if let track = currentTrack {
-                HStack(spacing: 8) {
-                    ForEach(1...5, id: \.self) { stars in
-                        Button {
-                            model.setRating(track, stars: model.rating(for: track) == stars ? 0 : stars)
-                        } label: {
-                            Image(systemName: model.rating(for: track) >= stars ? "star.fill" : "star")
-                                .foregroundStyle(model.rating(for: track) >= stars ? Color.yellow : Color.secondary)
+        VStack(spacing: lyricsFocus ? 8 : 12) {
+            if !lyricsFocus {
+                if let cover = playback.coverImage {
+                    Image(uiImage: cover)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 180)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                Text(playback.status.title.isEmpty ? "还没有在播放" : playback.status.title)
+                    .font(.title2)
+                    .multilineTextAlignment(.center)
+                Text([playback.status.artist, playback.status.album].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .foregroundStyle(.secondary)
+                if let track = currentTrack {
+                    HStack(spacing: 8) {
+                        ForEach(1...5, id: \.self) { stars in
+                            Button {
+                                model.setRating(track, stars: model.rating(for: track) == stars ? 0 : stars)
+                            } label: {
+                                Image(systemName: model.rating(for: track) >= stars ? "star.fill" : "star")
+                                    .foregroundStyle(model.rating(for: track) >= stars ? Color.yellow : Color.secondary)
+                            }
                         }
                     }
                 }
-            }
-            if playback.status.outputRate > 0 {
-                Text("源 \(playback.status.sourceRate) Hz · 输出 \(playback.status.outputRate) Hz")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if playback.status.outputRate > 0 {
+                    Text("源 \(playback.status.sourceRate) Hz · 输出 \(playback.status.outputRate) Hz")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Slider(
                 value: Binding(
@@ -626,6 +629,14 @@ struct NowPlayingView: View {
         }
         .padding()
         .navigationTitle("正在播放")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(lyricsFocus ? "显示信息" : "歌词模式") {
+                    withAnimation(.easeInOut(duration: 0.2)) { lyricsFocus.toggle() }
+                }
+                .accessibilityHint(lyricsFocus ? "显示封面和歌曲信息" : "隐藏封面和歌曲信息，给歌词留出空间")
+            }
+        }
         .sheet(isPresented: $showLyricSearch) {
             NavigationStack {
                 Form {
@@ -834,27 +845,78 @@ struct NowPlayingView: View {
     }
 }
 
+private struct SettingsVolumeSection: View {
+    @EnvironmentObject private var model: PlayerModel
+    @State private var draft: Float?
+
+    var body: some View {
+        Section("音量") {
+            Slider(
+                value: Binding(
+                    get: { draft ?? model.volume },
+                    set: { value in
+                        draft = value
+                        // Hear the change while dragging without publishing
+                        // the whole library model on every movement.
+                        model.previewVolume(value)
+                    }
+                ),
+                in: 0...1,
+                onEditingChanged: { editing in
+                    guard !editing else { return }
+                    let value = draft ?? model.volume
+                    model.volume = value
+                    model.applyVolume()
+                    draft = nil
+                }
+            )
+        }
+    }
+}
+
+private struct SettingsLyricsSizeSection: View {
+    @EnvironmentObject private var model: PlayerModel
+    @State private var draft: Double?
+
+    var body: some View {
+        Section("歌词") {
+            let size = draft ?? model.lyricsFontSize
+            HStack {
+                Text("字号")
+                Slider(
+                    value: Binding(
+                        get: { draft ?? model.lyricsFontSize },
+                        set: { draft = $0 }
+                    ),
+                    in: 12...36,
+                    step: 1,
+                    onEditingChanged: { editing in
+                        guard !editing else { return }
+                        let value = draft ?? model.lyricsFontSize
+                        model.lyricsFontSize = value
+                        model.applyLyricsFont()
+                        draft = nil
+                    }
+                )
+                Text("\(Int(size))")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 28, alignment: .trailing)
+            }
+            Text("播放页也可以用 A− / A+ 调整。时间偏移按曲目记住：+0.5 让歌词提前，−0.5 让歌词延后，长按微调 0.1 秒。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var model: PlayerModel
     private let labels = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
 
     var body: some View {
         Form {
-            Section("音量") {
-                Slider(value: $model.volume, in: 0...1) { _ in model.applyVolume() }
-            }
-            Section("歌词") {
-                HStack {
-                    Text("字号")
-                    Slider(value: $model.lyricsFontSize, in: 12...36, step: 1) { _ in model.applyLyricsFont() }
-                    Text("\(Int(model.lyricsFontSize))")
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 28, alignment: .trailing)
-                }
-                Text("播放页也可以用 A− / A+ 调整。时间偏移按曲目记住：+0.5 让歌词提前，−0.5 让歌词延后，长按微调 0.1 秒。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            SettingsVolumeSection()
+            SettingsLyricsSizeSection()
             Section("ReplayGain") {
                 Toggle("按曲目增益播放", isOn: $model.replayGain)
                     .onChange(of: model.replayGain) { _, _ in model.applyReplayGain() }

@@ -899,6 +899,14 @@ final class PlayerModel: ObservableObject {
         engineQueue.async { chifi_set_volume(volume) }
     }
 
+    /// Live slider feedback while dragging. The published `volume` value is
+    /// committed only when the gesture ends, so dragging does not invalidate
+    /// every screen that observes the library model.
+    func previewVolume(_ value: Float) {
+        let clamped = min(1, max(0, value))
+        engineQueue.async { chifi_set_volume(clamped) }
+    }
+
     func applyEq() {
         let enabled = eqOn
         let gains = eqGains
