@@ -20,7 +20,7 @@ impl HiFiApp {
             compact_panel_style(ui);
 
             // DSP / EQ first (merged from former DSP tab).
-            fold_section(ui, "settings_dsp", bright(&tr.t("dsp")), true, |ui| {
+            fold_section(ui, "settings_dsp", bright(&tr.t("dsp")), false, |ui| {
                 self.draw_dsp_panel(ui);
             });
 
